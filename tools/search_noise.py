@@ -67,6 +67,7 @@ A smoke (a minute on a GPU): ``--budget 64:8`` with the same arguments.
 from __future__ import annotations
 
 import argparse
+import ctypes
 import hashlib
 import itertools
 import json
@@ -75,6 +76,7 @@ import os
 import statistics
 import sys
 import time
+from contextlib import suppress
 from pathlib import Path
 
 PHASES = ("all", "initial", "main")
@@ -109,16 +111,30 @@ def _clock(seconds: float) -> str:
     return f"{seconds // 3600}:{seconds % 3600 // 60:02d}:{seconds % 60:02d}"
 
 
-def _memory() -> str:
-    """This process's resident memory and the box's available memory, in GB."""
-    rss = available = 0
+def _resident() -> int:
+    """This process's resident memory, in bytes."""
     for line in Path("/proc/self/status").read_text().splitlines():
         if line.startswith("VmRSS:"):
-            rss = int(line.split()[1])
+            return int(line.split()[1]) * 1024
+    return 0
+
+
+def _memory() -> str:
+    """This process's resident memory and the box's available memory, in GB."""
+    available = 0
     for line in Path("/proc/meminfo").read_text().splitlines():
         if line.startswith("MemAvailable:"):
             available = int(line.split()[1])
-    return f"rss {rss / 2**20:.1f} GB, available {available / 2**20:.1f} GB"
+    return f"rss {_resident() / 2**30:.1f} GB, available {available / 2**20:.1f} GB"
+
+
+def _trim() -> None:
+    """Hand the freed trees' memory back to the system. A tree is millions of small blocks
+    freed on the engine's threads; glibc keeps them in those threads' arenas, where the next
+    chunk's threads do not find them (16 searches of 131,072 simulations went from 15 GB to
+    17 GB resident in five chunks)."""
+    with suppress(OSError, AttributeError):
+        ctypes.CDLL("libc.so.6").malloc_trim(0)
 
 
 # ------------------------------------------------------------------ positions
@@ -255,7 +271,9 @@ def run_budget(agent, pools: list, pipeline, positions: list[dict], sims: int, a
     from catanrl.seeding import derive_seed
 
     pending = agent.config.max_pending
-    in_flight = args.in_flight or max(2, min(args.max_in_flight, int(args.memory_gb * 2**30 / (sims * args.bytes_per_sim))))
+    _trim()
+    room = args.memory_gb * 2**30 - _resident()  # the positions and the earlier budgets' rows are held too
+    in_flight = args.in_flight or max(2, min(args.max_in_flight, int(room / (sims * args.bytes_per_sim))))
     chunk = max(1, in_flight // 2)
     todo = [p for p in positions if str(p["row"]["decision_seed"]) not in done]
     print(f"[sims={sims}] {len(positions)} positions, {len(positions) - len(todo)} resumed, "
@@ -285,6 +303,7 @@ def run_budget(agent, pools: list, pipeline, positions: list[dict], sims: int, a
                     pool.cancel()
                 for sid in list(pool.ids):
                     pool.remove(sid)
+            _trim()
         finished += len(batch)
         progress.update(finished, memory)
         if time.monotonic() - saved > args.save_every:
@@ -439,8 +458,10 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--seeds", type=int, nargs=2, default=(1, 2), metavar=("A", "B"))
     parser.add_argument("--in-flight", type=int, default=0, help="searches in flight (0: from --memory-gb)")
     parser.add_argument("--max-in-flight", type=int, default=256)
-    parser.add_argument("--memory-gb", type=float, default=12.0, help="memory the trees in flight may take")
-    parser.add_argument("--bytes-per-sim", type=float, default=5800.0, help="tree memory per simulation (95 MB at 16,384)")
+    parser.add_argument("--memory-gb", type=float, default=13.0,
+                        help="resident memory the process may take: the searches in flight are sized to what is left of it")
+    parser.add_argument("--bytes-per-sim", type=float, default=5800.0,
+                        help="tree memory per simulation (740 MB a search of 131,072)")
     parser.add_argument("--groups", type=int, default=2,
                         help="pipeline groups the searches in flight are dealt over (1: one round at a time)")
     parser.add_argument("--device", default="cuda")
