@@ -1374,15 +1374,15 @@ catanrl eval --suite heldout-2p-fr --boards 1000 --num-envs 256 --threads 12 --i
   "BELIEF:ckpt=ppo-2p-fr3/full@e4350#43eca7ffdd41:worlds=16"
 ```)
 
-=== A wider leg from `2p-graph-m-3`: twice the learning steps, a longer temperature schedule, four times the boards: `az-2p-graph-m-uniform/main+1500-wide` #chip("running") <exp:az-graph-m-wide>
+=== A wider leg from `2p-graph-m-3`: twice the learning steps, a longer temperature schedule, four times the boards: `az-2p-graph-m-uniform/main+1500-wide` #chip("done") <exp:az-graph-m-wide>
 #meta(
-  dates: "2026-11-27 16:19 – (running)",
+  dates: "2026-11-27 16:19 – 2026-11-28 14:26",
   owner: "Marco (2026-11-27: \"im down to to do 128 updates, longer temp, and more boards\"; the values were proposed by Claude and approved: \"go with those values\")",
   config: "configs/experiments/az-2p-graph-m-uniform.yaml, forked with the overrides below",
   wandb: (("az-2p-graph-m-uniform-main-1500-wide-df3d8cb7", "az-2p-graph-m-uniform/main+1500-wide"),),
-  records: ("00823d23",),
+  records: ("00823d23", "e24359e6", "5340d1ac"),
 )
-#tldr[Leg three repeated leg two's settings for 600 iterations and added nothing (@exp:az-graph-m-deeper). This leg starts again from `2p-graph-m-3` (iteration 1,800) for 600 iterations with three changes, all Marco's picks from the options left on the table: 128 learning steps per iteration (64), moves sampled from the search over a game's first 60 decisions (30), and 16,384 training boards (4,096). *Running since 2026-11-27 16:19.* First iterations: 120 s against leg three's 114 s (+6%, all of it the learning step); tree reuse, cache hits and game length unchanged. Expected end of self-play about 2026-11-28 13:00, then one 2,000-game row to pair with `2p-graph-m-3`'s 70.10%.]
+#tldr[Leg three repeated leg two's settings for 600 iterations and added nothing (@exp:az-graph-m-deeper). This leg starts again from `2p-graph-m-3` (iteration 1,800) for 600 iterations with three changes, all Marco's picks from the options left on the table: 128 learning steps per iteration (64), moves sampled from the search over a game's first 60 decisions (30), and 16,384 training boards (4,096). *No gain:* after 20.7 h of self-play the last checkpoint scores 70.55% in the 1,024-sim search against `2p-graph-m-3`'s 70.10% on the same 2,000 games (+0.45 pp, p = 0.74). The net moved more than in leg three (agreement with the iteration-900 net fell 2.7 points against 1.1) without getting stronger. Not registered; `2p-graph-m-3` stays best-2p. The changes cost 5% in time, all of it the learning step.]
 
 *Question.* Does `2p-graph-m-3` gain from 600 more iterations when each position is learned from twice as often and the games cover more openings and more boards? Leg three's 600 iterations on the old settings did not gain (69.00% against 70.10%, p = 0.37).
 
@@ -1432,7 +1432,27 @@ catanrl eval --suite heldout-2p-fr --boards 1000 --num-envs 256 --threads 12 --i
 - *Health as at the start of leg three.* Too early to see the changes in the losses: the replay still holds the parent's rows.
 - *Memory:* 8.9 GB of RAM left free during self-play, at most 3.2 GB on the GPU.
 
-*Next.* The row at the end, paired with `00823d23`. A new named net only if it wins.
+#lead[Result: no gain] (600 iterations, 2026-11-27 16:19 to 2026-11-28 13:00 at 122 s an iteration, 100,665 games; the row took 85 minutes, 6% of the run's time).
+#figure(
+  btable(
+    columns: (1fr, auto, auto, auto),
+    align: (left, right, right, right),
+    header: ([Net in the 1,024-sim search, half-precision kernels], [Score against fr3's fair raw bot], [95% interval], [Record]),
+    [*`2p-graph-m-3`* (iteration 1,800, the start)], [*70.10%*], [#ci[68.1][72.1]], [`00823d23`],
+    [Leg three's end (the old settings)], [69.00%], [#ci[66.9][71.0]], [`5340d1ac`],
+    [This leg's end (iteration 2,400)], [70.55%], [#ci[68.5][72.5]], [`e24359e6`],
+  ),
+  caption: [The same 2,000 held-out games on the rules of 2026-11-24. Paired by game with `2p-graph-m-3`: 297 won only by this leg's net, 288 only by `2p-graph-m-3`, +0.45 pp, exact McNemar p = 0.74. With leg three's end: 312 against 281, +1.55 pp, p = 0.22.],
+) <tab:az-graph-m-wide-result>
+- *No gain the row can see.* The row detects a paired difference of about 2.7 pp; +0.45 pp is inside its noise. The three changes together did not do what leg two's learning rate did.
+- *Not worse than leg three, not shown better:* 1.55 pp above leg three's end on the same games, p = 0.22.
+- *The net moved more, to no effect.* Agreement with the iteration-900 net fell from 82.6% to 79.9% over the leg (25-iteration means, first to last); leg three: 82.7% to 81.6%. Twice the learning steps changed the net about twice as much, and the row did not move.
+- *Health steady:* policy loss 0.382 to 0.388 with the entropy of its targets (0.317 to 0.328 nats), value loss 0.491 to 0.492, the search's top move differing from the net's on 8% of full searches, no truncated games.
+- *Speed as in the first iterations:* 121.7 s an iteration over the whole leg against leg three's 116.0 s (+5%); tree reuse 45.6% and cache hits 20.9%, both leg three's. Games were not longer (81.5 turns against 81.0).
+- *Not registered.* `2p-graph-m-3` stays best-2p and the baseline row. The checkpoint is kept (`az-2p-graph-m-uniform/main+1500-wide@e2400#8712de5dbbba`).
+- *Taken with leg three:* two legs of 600 iterations from `2p-graph-m-3`, 40 h of self-play, 4,000 held-out games, and neither is above it. On this recipe (the net's size, 1,600-sim recorded searches, learning rate 5e-5) the row has stopped moving since iteration 1,800.
+
+*Next.* Nothing queued. What to change next is Marco's call.
 
 #repro(```sh
 catanrl fork az-2p-graph-m-uniform/main+900 --as main+1500-wide --set train.iterations=2400 \
