@@ -188,9 +188,33 @@ trainer state (:mod:`catanrl.train.dice_probe`).
 
 Every iteration also logs :class:`Monitors` (``oos/*``, ``search/overrule``
 and friends, ``target/*`` with ``policy_target: gumbel`` or ``pruned``,
-``drift/*``):
+``drift/*``, and at every checkpoint ``units/dead_*``, the graph network's ReLU
+units that never fire on the probe):
 logging-only health checks that read the network, the searched rows and
 replay and feed nothing back.
+
+**Reviving dead units** (``train.revive_dead_units``, optional; a graph network).
+A long run leaves many hidden ReLU units that never fire and so never learn
+again. With the key, the first launch of a continued run (``catanrl fork RUN --as
+NAME --set train.revive_dead_units=true``) restarts them before it plays a game
+(:mod:`catanrl.train.revive`): the units of the head MLPs, the robber block and
+the trunk's node, tile and edge input projections that are dead on
+:data:`~catanrl.train.revive.SAMPLE_ROWS` positions evenly spaced over the
+parent's replay get new incoming weights (seeded by the run's seed, the epoch
+and the site) and a bias that makes them fire as often as their live
+neighbours, and outgoing weights of exactly 0, so every output is what the
+parent's was (checked on the sample, to 1e-5) and the first updates decide
+what the units become. The optimizer's moments of the changed weights are
+reset with them. Logged with that launch's first iteration: ``revive/units``,
+per group ``revive/inputs``, ``revive/policy``, ``revive/value``,
+``revive/outcome`` and ``revive/soft_policy``, ``revive/max_output_diff`` and
+``revive/positions``; the launch log has one line of the same. It happens while
+the trainer state is the parent's: a launch that stops before its first commit
+does it again at the next one, from the same state to the same weights, and a
+resume after a commit does nothing. A fork of the fork takes the key along and
+revives at its own first launch (``--set train.revive_dead_units=false``
+continues without). A run that starts fresh has no replay to find dead units
+on: the key is refused there.
 """
 
 from __future__ import annotations
@@ -222,6 +246,7 @@ from catanrl.search import BatchEvaluator, make_pool, run_pools, search_config
 from catanrl.search.pipeline import Group, Pipeline, run_groups
 from catanrl.search.pool import DIRICHLET_ALPHA, NetworkCache
 from catanrl.seeding import derive_seed, determinism, rng_state, seed_everything, set_rng_state
+from catanrl.train import revive
 from catanrl.train.dice_probe import PROBE_ROWS as DICE_PROBE_ROWS
 from catanrl.train.dice_probe import DiceProbe
 from catanrl.train.puffer import build_policy_model, check_bindable, resolve_device, starts_fresh
@@ -297,6 +322,9 @@ ALPHAZERO_OPTIONAL.update({
 })
 #: The share of the fast-searched moves that record_fast: true stores (1.0: all of them, no draw).
 ALPHAZERO_OPTIONAL["record_fast_prob"] = 1.0
+#: A continued run's first launch restarts the network's dead ReLU units (the module docstring;
+#: catanrl.train.revive).
+ALPHAZERO_OPTIONAL["revive_dead_units"] = False
 #: The replay's search labels (value_search_blend, surprise_weight): the full search's value
 #: per slot, whether the position has one, and its policy surprise.
 SEARCH_LABELS = ("search_value", "has_search_value", "surprise")
@@ -350,6 +378,9 @@ def check_train(train: Mapping[str, Any]) -> dict[str, Any]:
         raise ValueError("train.reuse keeps one tree per game on the true game (dets: 0); sampled worlds "
                          "hold one seat's knowledge and do not carry over to the next seat's decision")
     check_root_exploration(train)
+    revived = train.get("revive_dead_units", ALPHAZERO_OPTIONAL["revive_dead_units"])
+    if revived is not True and revived is not False:
+        raise ValueError(f"train.revive_dead_units must be true or false, not {revived!r}")
     for key in ("outcome_vp_coef", "outcome_turns_coef"):
         value = train.get(key, 0.0)
         if isinstance(value, bool) or not isinstance(value, (int, float)) or value < 0.0:
@@ -1446,6 +1477,11 @@ class Monitors:
       the starting network plays with its raw policy (sampled), in their own VecEnv and RNG, with
       the starting network's masked log-policy on them. It is drawn once when a run starts and
       kept in the trainer state; a state without one (an older run) logs no drift.
+    * ``units/*`` (after learn(), at the iterations that end in a checkpoint): the graph
+      network's hidden ReLU units that never fire on the probe set, ``dead_trunk`` (the
+      message-passing layers), ``dead_inputs`` (the node, tile and edge projections) and per head
+      ``dead_policy``, ``dead_value``, ``dead_outcome`` and ``dead_soft_policy``
+      (:func:`catanrl.train.revive.dead_units`). None without a probe or for another network.
 
     Nothing reads them back: the RNG streams, VecEnv, searches, targets, replay and updates are
     the same with or without them (test_monitors_are_logging_only).
@@ -1586,6 +1622,15 @@ class Monitors:
         self.seconds += time.time() - start
         return logs
 
+    def dead_units(self) -> dict[str, float]:
+        """``units/*``: the network's never-firing units on the probe."""
+        if self.probe is None:
+            return {}
+        start = time.time()
+        logs = revive.dead_units(self.model, self.probe["obs"])
+        self.seconds += time.time() - start
+        return logs
+
     # ------------------------------------------------------------ the probe
 
     def capture(self, plan: Any, *, seed: int, threads: int) -> None:
@@ -1678,6 +1723,9 @@ def _train(cfg: Mapping[str, Any], writer: Any, train: dict[str, Any], runtime: 
     if (float(train.get("soft_policy_coef", 0.0)) > 0.0) != bool(getattr(model, "soft_policy", False)):
         raise ValueError("train.soft_policy_coef weighs the soft policy head's loss: it is above 0 exactly when "
                          "the network has the head (model.args.soft_policy)")
+    if train.get("revive_dead_units") and (cfg.get("init_from") or {}).get("restore") != "weights+optimizer":
+        raise ValueError("train.revive_dead_units restarts the dead units of a continued run at its first launch "
+                         "(catanrl fork); a run that starts fresh has no replay to find them on")
     device = resolve_device(runtime.get("device", "auto"))
     model.to(device).eval()
     optimizer = torch.optim.AdamW(model.parameters(), lr=float(train["learning_rate"]),
@@ -1697,6 +1745,7 @@ def _train(cfg: Mapping[str, Any], writer: Any, train: dict[str, Any], runtime: 
     selector = Selector((cfg.get("eval") or {}).get("select"), writer, eval_runtime,
                         monitors=(cfg.get("eval") or {}).get("monitor"))
     iteration = 0
+    revived: dict[str, float] = {}  # revive/*, for the first iteration's log of the launch that revived
 
     def save() -> None:
         ref = writer.save_checkpoint(model, epoch=iteration, agent_steps=selfplay.decisions)
@@ -1723,6 +1772,13 @@ def _train(cfg: Mapping[str, Any], writer: Any, train: dict[str, Any], runtime: 
         replay.restore(state["replay"])
         iteration = int(state["epoch"])
         selfplay.decisions, selfplay.games = int(state["decisions"]), int(state["games"])
+        if train.get("revive_dead_units") and parents_state(cfg, state):
+            # revive_dead_units: the parent's network, optimizer and replay are in place and nothing of the
+            # fork's is committed. Its own generator: the RNG streams restored below never see it
+            revival = revive.revive(model, optimizer, revive.sample(replay.obs, replay.size),
+                                    seed=derive_seed(seed, "revive", iteration))
+            revived = revival.logs()
+            print(f"{writer.ref}: {revival.summary()}", flush=True)
         set_rng_state(state["rng"])
         selfplay.refresh()
         if monitors is not None:
@@ -1771,6 +1827,8 @@ def _train(cfg: Mapping[str, Any], writer: Any, train: dict[str, Any], runtime: 
             health.update(dice_probe.metrics(model))
         if monitors is not None:
             health.update(monitors.drift())
+            if (iteration + 1) % int(train["checkpoint_interval"]) == 0:
+                health.update(monitors.dead_units())  # units/*: of the network the checkpoint below stores
             health["throughput/monitor_s"] = monitors.seconds
         iteration += 1
         new = selfplay.decisions - decisions
@@ -1814,6 +1872,9 @@ def _train(cfg: Mapping[str, Any], writer: Any, train: dict[str, Any], runtime: 
             # search ran (a re-rooted one on top of the visits it carried)
             logs["selfplay/decided"] = stats.get("decided", 0.0) / max(new, 1)
             logs["selfplay/sims_per_decision"] = stats.get("simulations", 0.0) / max(new, 1)
+        if revived:
+            logs.update(revived)
+            revived = {}
         writer.log(logs, selfplay.decisions)
         # one line per iteration; the ETA is this launch's pace (checkpoints and selects included)
         # over the iterations left, or the time limit if that comes first
