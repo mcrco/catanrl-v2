@@ -886,7 +886,7 @@ python tools/eval_cache_check.py --config runs/az-2p-graph-m-uniform/main+300/co
   caption: [The four GPU runs: 1.638 and 1.631 s a step before, 1.573 and 1.571 after.],
 ) <tab:az-bitboard>
 - *The engine alone is nearly twice as fast; self-play is 4% faster.* With a real network a step waits on the GPU's forwards and on the main thread's packing and bookkeeping, and the trees were already freed on the worker threads (@exp:az-free-trees). An iteration of the continued runs goes from about 116 s to about 112 s.
-- *Where it matters more:* anything that searches with a cheap evaluator or on the CPU alone. The search evals' speed was not measured here; the next standard row will show it (23 games a minute before).
+- *Where it matters more:* anything that searches with a cheap evaluator or on the CPU alone. The search evals: the next standard row (@exp:az-graph-m-revive) ran at 24.5 games a minute against 23.6 and 23.3 for the two rows before it, about 1.04×; different nets, so not a clean pair.
 - *Cost:* a game object grew from 3,232 to 7,920 bytes because the storage is inline. A 256-simulation tree takes 1.74 MB against 1.64 MB at 2 players and 1.86 against 1.93 MB at 4.
 - *Provenance:* the engine's code hash changes, so records and caches made after the merge carry a new hash for identical play.
 
@@ -1578,7 +1578,7 @@ catanrl run az-2p-graph-m-uniform/main+1500-wide     # 600 iterations, then the 
 - *Not registered.* The file is kept: `runs/_averages/2p-graph-m-wide-mean24-e1825-e2400.pt#1eee6e524e89`.
 - *Limits.* One window, one leg; a mean across legs and a decaying average kept during training were not tried.
 
-*Next* (Marco, 2026-11-28). A leg from `2p-graph-m-3` at a constant learning rate of 1.5e-5 with the heads' dead units revived: running (@exp:az-graph-m-revive).
+*Next* (Marco, 2026-11-28). A leg from `2p-graph-m-3` at a constant learning rate of 1.5e-5 with the heads' dead units revived: done, no gain either (69.30%, p = 0.51; @exp:az-graph-m-revive).
 
 #repro(```sh
 refs=$(for e in $(seq 1825 25 2400); do printf "az-2p-graph-m-uniform/main+1500-wide@e%d " $e; done)
@@ -1596,7 +1596,7 @@ catanrl eval --suite heldout-2p-fr --boards 1000 --device cuda --num-envs 256 --
   config: "train.revive_dead_units (off unless set); src/catanrl/train/revive.py; tools/revive_check.py",
   records: (),
 )
-#tldr[The dice inputs added on 2026-11-17 are in use: every dice feature that varies in a 1v1 game has non-zero weights. But *a fifth of the network's head and input units never fire* on any stored position, and the count has grown through training: 1,237 of 5,696 on `2p-graph-m-3`. A ReLU unit that never fires gets no gradient, so it stays dead. A fork can now restart them at its first launch without changing a single output (`train.revive_dead_units`). Whether dead units cost strength is not shown; the next leg tests it together with a lower learning rate.]
+#tldr[The dice inputs added on 2026-11-17 are in use: every dice feature that varies in a 1v1 game has non-zero weights. But *a fifth of the network's head and input units never fire* on any stored position, and the count has grown through training: 1,237 of 5,696 on `2p-graph-m-3`. A ReLU unit that never fires gets no gradient, so it stays dead. A fork can now restart them at its first launch without changing a single output (`train.revive_dead_units`). A leg with them restarted and a lower learning rate kept them alive and played the same (@exp:az-graph-m-revive): no sign that they cost strength.]
 
 *Question.* Did the inputs added to the PPO net work, and has the net lost units since?
 
@@ -1638,7 +1638,7 @@ The readers of a revived unit get a gradient at the first update, and the unit's
 
 #lead[Monitoring.] Every AlphaZero run now logs its dead units at each checkpoint (`units/dead_trunk`, `units/dead_inputs`, `units/dead_policy`, `units/dead_value`, `units/dead_outcome`, `units/dead_soft_policy`), and a revival logs `revive/units` and `revive/max_output_diff`. An existing config's hash does not change.
 
-*Next* (Marco, 2026-11-28). The revive goes into the next leg from `2p-graph-m-3` (@exp:az-graph-m-revive).
+*Used* (Marco, 2026-11-28) in the leg from `2p-graph-m-3` at learning rate 1.5e-5 (@exp:az-graph-m-revive): the units stayed alive (73 dead after 300 iterations, from 1,237) and the net scored the same, 69.30% against 70.10% (p = 0.51).
 
 #repro(```sh
 # what a revival would do to a checkpoint, without doing it
@@ -1649,15 +1649,15 @@ catanrl fork az-2p-graph-m-uniform/main+900 --as NAME --set train.revive_dead_un
 pytest tests/test_revive.py
 ```)
 
-=== A leg from `2p-graph-m-3` at a third of the learning rate, with the dead units revived: `az-2p-graph-m-uniform/main+1200-revive` #chip("running") <exp:az-graph-m-revive>
+=== A leg from `2p-graph-m-3` at a third of the learning rate, with the dead units revived: `az-2p-graph-m-uniform/main+1200-revive` #chip("done") <exp:az-graph-m-revive>
 #meta(
-  dates: "2026-11-28 19:21 – (self-play should end about 04:30 on 2026-11-29, the row about 06:00)",
+  dates: "2026-11-28 19:21 – 2026-11-29 06:18",
   owner: "Marco (2026-11-28: \"yeah we should revive the weights\" and \"down for the constant lr\"); the lower learning rate follows a second opinion by Gemini",
   config: "fork of az-2p-graph-m-uniform/main+900 at iteration 1,800; config hash 3b83b060",
   wandb: (("az-2p-graph-m-uniform-main-1200-revive-3b83b060", "az-2p-graph-m-uniform/main+1200-revive"),),
-  records: ("00823d23",),
+  records: ("ac1961e1", "00823d23"),
 )
-#tldr[Two legs of 600 iterations from `2p-graph-m-3` at learning rate 5e-5 and the mean of one leg's checkpoints all score within 1.6 pp of it. This leg starts from `2p-graph-m-3` again with two changes: *the learning rate is 1.5e-5* (5e-5), constant, and *the 1,237 dead units are restarted* at the launch (@exp:az-revive). 300 iterations, about 9 hours, then one standard row. Running; the first iterations match leg three's.]
+#tldr[Two legs of 600 iterations from `2p-graph-m-3` at learning rate 5e-5 and the mean of one leg's checkpoints all score within 1.6 pp of it. This leg starts from `2p-graph-m-3` again with two changes: *the learning rate is 1.5e-5* (5e-5), constant, and *the 1,237 dead units are restarted* at the launch (@exp:az-revive). After 300 iterations (9.4 h): *69.30%, no gain* against `2p-graph-m-3`'s 70.10% on the same 2,000 games (p = 0.51). The revived units stayed alive (73 dead at the end, on the same count) and the net plays the same. Not registered; `2p-graph-m-3` stays best-2p.]
 
 *Question.* Does `2p-graph-m-3` get stronger in the search when it trains on with smaller steps and with every head unit alive?
 
@@ -1669,7 +1669,7 @@ pytest tests/test_revive.py
 
 #lead[Eval.] One standard row at the end, run by the run itself: the 1,024-sim search on the half-precision kernels, two search groups, against fr3's fair raw bot on the lineage's 2,000 held-out games, paired by game with `2p-graph-m-3`'s row (`00823d23`, 70.10%). #sym.plus.minus 2.0 pp; a paired difference of about 2.7 pp is detectable. No in-run selects.
 
-#lead[Cost.] About 110 s an iteration, so 9.2 h of self-play and learning, plus the row's 85 minutes: 13% of the wall-clock is evaluation. Local GPU, no rented time.
+#lead[Planned cost.] About 110 s an iteration, so 9.2 h of self-play and learning, plus the row's 85 minutes: 13% of the wall-clock is evaluation. Local GPU, no rented time.
 
 #lead[First iterations.] Iterations 1,801 to 1,804. The games are leg three's (same seed and start), so the numbers can be read side by side:
 #figure(
@@ -1688,11 +1688,75 @@ pytest tests/test_revive.py
 ) <tab:az-graph-m-revive-start>
 - *Healthy:* no truncated games, losses where the parent left them, policy entropy 0.37.
 - *3% faster than leg three* on the same games: the bit-mask engine.
-- `units/dead_*` are logged every 25 iterations; the first value comes at iteration 1,825.
+
+#lead[Result: no gain.]
+#figure(
+  btable(
+    columns: (1fr, auto, auto, auto, auto),
+    align: (left, right, right, right, right),
+    header: ([Net in the 1,024-sim search], [Score], [95% interval], [Games only this leg won / only that net], [Record]),
+    [*This leg's end* (iteration 2,100)], [*69.30%*], [#ci[67.2][71.3]], [], [`ac1961e1`],
+    [`2p-graph-m-3`], [70.10%], [#ci[68.1][72.1]], [247 / 263, p = 0.51], [`00823d23`],
+    [Wider leg's end], [70.55%], [#ci[68.5][72.5]], [289 / 314, p = 0.33], [`e24359e6`],
+    [Mean of the wider leg's checkpoints], [70.05%], [#ci[68.0][72.0]], [255 / 270, p = 0.54], [`b17cbdb6`],
+    [Leg three's end], [69.00%], [#ci[66.9][71.0]], [269 / 263, p = 0.83], [`5340d1ac`],
+  ),
+  caption: [Scores against fr3's fair raw bot on the same 2,000 held-out games, each net paired by game with this leg's end (exact McNemar).],
+) <tab:az-graph-m-revive>
+- *Five nets within 1.6 pp.* `2p-graph-m-3` and everything trained from it since score 69.0% to 70.6% on these games: 600 iterations on the same recipe, 600 with a wider dose, their mean, and now 300 at a third of the learning rate with the dead units restarted.
+- *By seat:* 72.0% moving first, 66.6% second. No truncated or forfeited games.
+- *Not registered.* The checkpoint is `az-2p-graph-m-uniform/main+1200-revive@e2100#89064894d389`.
+
+#lead[The revived units stayed alive.] Counted as at the launch, on 8,192 positions spread over the replay:
+#figure(
+  btable(
+    columns: (1fr, auto, auto, auto),
+    align: (left, right, right, right),
+    header: ([Never-firing units], [Of], [`2p-graph-m-3`], [This leg's end]),
+    [Input projections], [576], [175], [5],
+    [Policy head], [1,792], [263], [25],
+    [Value head], [512], [120], [4],
+    [Outcome head], [1,024], [184], [17],
+    [Soft policy head], [1,792], [495], [22],
+    [*All*], [*5,696*], [*1,237*], [*73*],
+  ),
+  caption: [`tools/revive_check.py` on each checkpoint with its own run's replay. Message-passing layers: 7 and 6 of 2,304.],
+) <tab:az-graph-m-revive-units>
+- On the run's own probe positions (a smaller, fixed set) the count went from 110 at iteration 1,825 to 122 at 2,100: a few units die again, slowly.
+- *So the dead units were not what held the net back,* at least not within 300 iterations: 1,164 more units fire and the search with the net wins as often.
+
+#lead[Training numbers at the end.] Means over each leg's iterations 2,051 to 2,100, beside `2p-graph-m-3`'s last 50:
+#figure(
+  btable(
+    columns: (1fr, auto, auto, auto, auto),
+    align: (left, right, right, right, right),
+    header: ([Measure], [`2p-graph-m-3`], [Leg three], [Wider leg], [This leg]),
+    [Value loss on the iteration's new positions], [0.495], [0.503], [0.502], [0.493],
+    [KL from the search's target to the net, new positions], [0.646], [0.648], [0.668], [0.670],
+    [Final-VP error (VP)], [1.84], [1.83], [1.85], [1.83],
+    [Turns-left error (turns)], [7.10], [7.05], [7.02], [7.04],
+    [Policy loss on the replay], [0.382], [0.384], [0.384], [0.372],
+    [Policy entropy on the replay (nats)], [0.370], [0.374], [0.376], [0.364],
+    [Top-move agreement with the iteration-900 net (probe)], [82.9%], [82.3%], [81.2%], [81.9%],
+  ),
+  caption: [New positions are scored before the net trains on them. A leg's 50-iteration means of the value loss wander by about 0.005.],
+) <tab:az-graph-m-revive-train>
+- *Nothing out of sample moved beyond the wobble.* The value loss on new positions ends lowest (0.493), inside the range leg three's windows cover (0.494 to 0.503). The search's targets sit as far from the net as in the wider leg.
+- *The replay is fit slightly better* (policy loss 0.372 against 0.382 to 0.384), which the smaller steps would explain; it does not carry over to new positions or to play.
+- *The net moved about as far as in leg three* despite a third of the step size (agreement 81.9% against 82.3%); the restarted units are a likely part of that, not separated.
+
+#lead[Cost.] 300 iterations in 9.38 h (112.6 s each; leg three's same iterations took 115.8 s), 50,532 games and 2.28M recorded positions. The row took 81.6 minutes at 24.5 games a minute. 10.9 h in all, 12% of it evaluation.
+
+#lead[Limits.] One row against one opponent at one search size. Two changes at once and neither helped, so they are not separated. 300 iterations is half the earlier legs' length.
+
+*Next.* Open, for Marco: four attempts to improve `2p-graph-m-3` by training it on (same recipe, wider dose, averaging, smaller steps with revived units) all land within the row's noise.
 
 #repro(```sh
 catanrl fork az-2p-graph-m-uniform/main+900 --as main+1200-revive --set train.iterations=2100 \
   --set train.learning_rate=1.5e-5 --set train.revive_dead_units=true \
   --set 'eval.final=[{suite: {name: heldout-2p-fr, boards: 1000}, lineup: ["MCTS:ckpt=az-2p-graph-m-uniform/main+1200-revive@latest:sims=1024:dets=1:pending=64:reuse=true:transpositions=true:kernels=fused16:groups=2", "BELIEF:ckpt=ppo-2p-fr3/full@e4350#43eca7ffdd41:worlds=16"]}]'
 catanrl run az-2p-graph-m-uniform/main+1200-revive     # 300 iterations, then the row
+# the dead units at the end, counted as at the launch
+python tools/revive_check.py az-2p-graph-m-uniform/main+1200-revive@e2100 \
+  runs/az-2p-graph-m-uniform/main+1200-revive/trainer_state.pt --device cuda
 ```)
