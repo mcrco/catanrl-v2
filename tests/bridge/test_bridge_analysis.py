@@ -99,6 +99,29 @@ def test_onnx_runtime_reviews_as_torch_does():
     assert len(fast["moves"]) == len(plain["moves"]) and same >= 0.9 * len(plain["moves"])
 
 
+
+def test_int8_onnx_runtime_stays_close_to_torch():
+    import pytest
+
+    pytest.importorskip("onnxruntime")
+    import numpy as np
+
+    from catanrl.bridge.analysis import OnnxEvaluator
+
+    record, _ = _record()
+    analyst = Analyst(tiny_agent("MCTS", "full", DIMS, sims=16, dets=1), label="tiny", onnx=None, recheck=None)
+    analyst.analyze(record)
+    torch_eval = getattr(analyst.agent.native.evaluator, "evaluator", analyst.agent.native.evaluator)
+    rows = np.random.default_rng(0).random((32, torch_eval.obs_size), dtype=np.float32)
+    int8 = OnnxEvaluator(torch_eval, threads=1, quantize="int8")
+    logits, values = int8(rows)
+    expected_logits, expected_values = torch_eval(rows)
+    assert int8.checked and np.array_equal(np.isfinite(logits), np.isfinite(expected_logits))
+    assert float(np.abs(values - expected_values).max()) < 0.15
+    with pytest.raises(ValueError, match="quantize"):
+        OnnxEvaluator(torch_eval, quantize="fp8")
+
+
 class _Refusing:
     """A pool whose first ``n`` adds refuse the position as likely worlds do."""
 

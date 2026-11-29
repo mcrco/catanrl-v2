@@ -5,7 +5,8 @@
 # Specs are pinned by weights sha: a new @best fails loudly at startup instead of swapping bots.
 # Every table seats the strongest raw network (no search) measured for its setting (Marco,
 # 2026-11-18); since 2026-11-28 the 1v1 and 4p tables search with it instead (Marco), in the
-# evaluator's fast mode (`mode: fast`: a search's pending leaves in one forward). `trades: true` lets the person and the bots trade with each other (room config
+# evaluator's fast mode (`mode: fast`: a search's pending leaves in one forward), 2,048
+# simulations a move since 2026-11-29 with the network in ONNX Runtime on 4 threads (`onnx`). `trades: true` lets the person and the bots trade with each other (room config
 # `trades`, catanatron 2026-11-23 or later on the server): the bots answer, confirm and propose
 # by their own value head (catanrl.bridge.trading; or a dict of TradeJudge keywords).
 # `bots: 1` with `add_bots: true` opens each room with one bot: people join it, and anyone
@@ -17,14 +18,17 @@ think_s: 0.8
 tables:
   # OpenHex's 1v1 rules (catanrl's base-2p-fr), which graph-m-2p-lr trained on: 15 points,
   # discard above 9, OpenHex's friendly robber (public points only) and its balanced dice.
-  # graph-m searches 512 simulations from the mover's information (one sampled world, Gumbel
-  # root): 56.05% [53.9, 58.2] over 2,000 games against its own fair raw bot (BELIEF over 16
-  # sampled hands, which beat ppo-2p-fr3 55.0%), record f2cbb6de (site-fast-search). About
-  # 2.0 s a move on the VM (2.5 s at most over 25 moves).
+  # graph-m searches from the mover's information (one sampled world, Gumbel root): at 512
+  # simulations 56.05% [53.9, 58.2] over 2,000 games against its own fair raw bot (BELIEF over
+  # 16 sampled hands, which beat ppo-2p-fr3 55.0%), record f2cbb6de (site-fast-search); 2,048
+  # here (not played on the GPU; every 4x in sims has added points so far). int8 weights (one
+  # scale per output channel): a 2,048-sim search's root value within 0.8 points of fp32's on
+  # average, less than a reseed moves it. About 2.2 s a move on the VM (2.5 s at most over 15).
   - name: graph-m-2p
     label: graph-m
-    spec: "MCTS:ckpt=graph-m-2p-lr/main@e22711#673425d606b5:sims=512:dets=1:root=gumbel:c_puct=0.75:gumbel_m=16:pending=64"
+    spec: "MCTS:ckpt=graph-m-2p-lr/main@e22711#673425d606b5:sims=2048:dets=1:root=gumbel:c_puct=0.75:gumbel_m=16:pending=64"
     mode: fast
+    onnx: {threads: 4, quantize: int8}
     room:
       name: 1v1 OpenHex rules vs graph-m
       config: {num_players: 2, vps_to_win: 15, discard_limit: 9, robber_mode: friendly_public,
@@ -43,13 +47,15 @@ tables:
     trades: true
     bots: 1
     add_bots: true
-  # At 4p gen-base searches 256 simulations: 29.9% [27.9, 31.9] over 2,000 games against three
-  # of its raw policy (parity 25, no trades; record 1d8eef39, site-fast-search). About 0.7 s a
-  # move on the VM. The 3p table keeps the raw policy (search untested at 3p).
+  # At 4p gen-base searches: at 256 simulations 29.9% [27.9, 31.9] over 2,000 games against
+  # three of its raw policy (parity 25, no trades; record 1d8eef39, site-fast-search); 2,048
+  # here, full precision, about 1.6 s a move on the VM (1.8 s at most over 15). The 3p table
+  # keeps the raw policy (search untested at 3p).
   - name: gen-base-4p
     label: gen-base
-    spec: "MCTS:ckpt=gen-base-2/main@e3800#ac792590f9f1:sims=256:dets=1:root=gumbel:c_puct=0.75:gumbel_m=16:pending=64"
+    spec: "MCTS:ckpt=gen-base-2/main@e3800#ac792590f9f1:sims=2048:dets=1:root=gumbel:c_puct=0.75:gumbel_m=16:pending=64"
     mode: fast
+    onnx: {threads: 4}
     room:
       name: 4p vs gen-base
       config: {num_players: 4, decision_timeout_ms: 120000}

@@ -74,6 +74,9 @@ class Table:
     #: The network's evaluator mode: ``"strict"`` (one row a forward, reproducible) or
     #: ``"fast"`` (a search's pending leaves in one forward: several times faster on the CPU).
     mode: str = "strict"
+    #: Run the network in ONNX Runtime on the CPU: its threads, or ``{"threads": n,
+    #: "quantize": "int8"}`` (:class:`~catanrl.bridge.analysis.OnnxEvaluator`). None: torch.
+    onnx: Any = None
 
     def room_config(self, seed: int) -> dict:
         """The config of the next room: ``room.config``, with a board drawn by ``seed``."""
@@ -143,6 +146,11 @@ class House:
             state.agent = t.spec if isinstance(t.spec, ViewAgent) else ViewAgent(
                 t.spec, device=self.device, max_games=8 * t.max_games * t.max_bot_seats, trades=t.trades,
                 mode=t.mode)
+            if t.onnx and not isinstance(t.spec, ViewAgent):
+                from catanrl.bridge.analysis import _use_onnx
+
+                onnx = t.onnx if isinstance(t.onnx, Mapping) else {"threads": t.onnx}
+                _use_onnx(state.agent.native, int(onnx.get("threads", 2)), onnx.get("quantize"))
             logger.info("table %s: %s, %d bot seats%s, up to %d games", t.name, state.agent.label, t.bot_seats,
                         f" (up to {t.max_bot_seats} on request)" if t.add_bots else "", t.max_games)
         await asyncio.gather(*(self._keep_open(state) for state in self.states))
@@ -301,7 +309,7 @@ def load_tables(path: str | os.PathLike) -> tuple[dict, list[Table]]:
     """(settings, tables) from a YAML file: ``server``, ``server_key``,
     ``think_s`` and a list of ``tables`` (``name``, ``spec``, ``room``,
     ``max_games``, optional ``bots``, ``add_bots``, ``label``, ``map``,
-    ``trades`` and ``mode``)."""
+    ``trades``, ``mode`` and ``onnx``)."""
     import yaml
 
     data = yaml.safe_load(Path(path).read_text())

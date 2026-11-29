@@ -221,7 +221,9 @@ def test_load_tables_reads_the_map_key(tmp_path):
 def test_load_tables_reads_the_evaluator_mode(tmp_path):
     path = tmp_path / "house.yaml"
     path.write_text("server: ws://x\ntables:\n"
-                    "  - {name: s, spec: 'MCTS:x', mode: fast, room: {name: s, config: {num_players: 2}}}\n"
+                    "  - {name: s, spec: 'MCTS:x', mode: fast, onnx: {threads: 4, quantize: int8},\n"
+                    "     room: {name: s, config: {num_players: 2}}}\n"
                     "  - {name: p, spec: 'POLICY:x', room: {name: p, config: {num_players: 2}}}\n")
     _, (search, policy) = load_tables(path)
     assert search.mode == "fast" and policy.mode == "strict"
+    assert search.onnx == {"threads": 4, "quantize": "int8"} and policy.onnx is None

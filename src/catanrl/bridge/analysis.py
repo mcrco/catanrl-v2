@@ -210,9 +210,15 @@ class OnnxEvaluator:
     torch's speed on a small batch, the same outputs to float rounding. Exported from the
     torch evaluator's model at start (``torch.onnx.export``), and its first batch is held
     against torch's. ``model`` stays the torch module (the engine's evaluation cache keys
-    on its weights)."""
+    on its weights).
 
-    def __init__(self, evaluator: Any, *, threads: int = 2, chunk: int = 256, tolerance: float = 1e-3) -> None:
+    ``quantize="int8"``: weights in int8, one scale per output channel, activations
+    quantized on the fly (ONNX Runtime's dynamic quantization): about 1.8x on batches of a
+    Neoverse-N1, values within about a point of win chance on average (several points on
+    single rows), so the first batch is held to ``int8_tolerance`` on values only."""
+
+    def __init__(self, evaluator: Any, *, threads: int = 2, chunk: int = 256, tolerance: float = 1e-3,
+                 quantize: str | None = None, int8_tolerance: float = 0.15) -> None:
         import io
 
         import onnxruntime as ort
@@ -228,7 +234,10 @@ class OnnxEvaluator:
         self.mode = "fast"
         self.infer_rows = int(chunk)
         self.chunk = int(chunk)
-        self.tolerance = float(tolerance)
+        if quantize not in (None, "int8"):
+            raise ValueError(f"quantize: None or 'int8', not {quantize!r}")
+        self.quantize = quantize
+        self.tolerance = float(int8_tolerance if quantize else tolerance)
         self.checked = False
         self.rows = 0
         self.forwards = 0
@@ -248,13 +257,16 @@ class OnnxEvaluator:
             torch.onnx.export(Heads(model), (torch.zeros(2, self.obs_size),), buffer, input_names=["obs"],
                               output_names=["logits", "values"], opset_version=18, dynamo=False,
                               dynamic_axes={"obs": {0: "n"}, "logits": {0: "n"}, "values": {0: "n"}})
+        model_bytes = buffer.getvalue()
+        if quantize == "int8":
+            model_bytes = _int8(model_bytes)
         options = ort.SessionOptions()
         options.intra_op_num_threads = int(threads)
         options.inter_op_num_threads = 1
         options.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
         # No spinning between calls: the analyst shares its cores with the house's bots.
         options.add_session_config_entry("session.intra_op.allow_spinning", "0")
-        self.session = ort.InferenceSession(buffer.getvalue(), options, providers=["CPUExecutionProvider"])
+        self.session = ort.InferenceSession(model_bytes, options, providers=["CPUExecutionProvider"])
 
     def __call__(self, observations: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
         observations = np.ascontiguousarray(observations, dtype=np.float32)
@@ -280,6 +292,13 @@ class OnnxEvaluator:
         finite = np.isfinite(expected_logits) & np.isfinite(logits)
         if not np.array_equal(np.isfinite(expected_logits), np.isfinite(logits)):
             raise RuntimeError("ONNX Runtime masks other actions than torch")
+        if self.quantize:  # int8 logits move by more than float rounding: hold the values only
+            gap = float(np.abs(expected_values - values).max(initial=0.0))
+            if gap > self.tolerance:
+                raise RuntimeError(f"ONNX Runtime's int8 values differ from torch's by {gap:.2e}")
+            self.checked = True
+            logger.info("ONNX Runtime (int8) matches torch's values to %.1e", gap)
+            return
         gap = max(float(np.abs(np.where(finite, expected_logits - logits, 0.0)).max(initial=0.0)),
                   float(np.abs(expected_values - values).max(initial=0.0)))
         if gap > self.tolerance:
@@ -288,14 +307,30 @@ class OnnxEvaluator:
         logger.info("ONNX Runtime matches torch to %.1e", gap)
 
 
-def _use_onnx(native: Any, threads: int) -> None:
+def _int8(model_bytes: bytes) -> bytes:
+    """An exported model with int8 weights (one scale per output channel)."""
+    import os
+    import tempfile
+
+    from onnxruntime.quantization import QuantType, quantize_dynamic
+
+    with tempfile.TemporaryDirectory() as directory:
+        source, target = os.path.join(directory, "f32.onnx"), os.path.join(directory, "int8.onnx")
+        with open(source, "wb") as file:
+            file.write(model_bytes)
+        quantize_dynamic(source, target, weight_type=QuantType.QInt8, per_channel=True)
+        with open(target, "rb") as file:
+            return file.read()
+
+
+def _use_onnx(native: Any, threads: int, quantize: str | None = None) -> None:
     """Swap the network under a native agent's evaluator (inside its dedup wrapper, if any)
     for ONNX Runtime."""
     outer = native.evaluator
     if hasattr(outer, "evaluator"):
-        outer.evaluator = OnnxEvaluator(outer.evaluator, threads=threads)
+        outer.evaluator = OnnxEvaluator(outer.evaluator, threads=threads, quantize=quantize)
     else:
-        native.evaluator = OnnxEvaluator(outer, threads=threads)
+        native.evaluator = OnnxEvaluator(outer, threads=threads, quantize=quantize)
 
 
 def onnx_available() -> bool:
