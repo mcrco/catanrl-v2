@@ -1452,7 +1452,7 @@ catanrl eval --suite heldout-2p-fr --boards 1000 --num-envs 256 --threads 12 --i
 - *Not registered.* `2p-graph-m-3` stays best-2p and the baseline row. The checkpoint is kept (`az-2p-graph-m-uniform/main+1500-wide@e2400#8712de5dbbba`).
 - *Taken with leg three:* two legs of 600 iterations from `2p-graph-m-3`, 40 h of self-play, 4,000 held-out games, and neither is above it. On this recipe (the net's size, 1,600-sim recorded searches, learning rate 5e-5) the row has stopped moving since iteration 1,800.
 
-*Next.* Nothing queued. What to change next is Marco's call.
+*Next.* The mean of this leg's checkpoints was played: no gain (@exp:az-graph-m-average).
 
 #repro(```sh
 catanrl fork az-2p-graph-m-uniform/main+900 --as main+1500-wide --set train.iterations=2400 \
@@ -1460,4 +1460,65 @@ catanrl fork az-2p-graph-m-uniform/main+900 --as main+1500-wide --set train.iter
   --set 'env.scenarios=[{game: base-2p-fr, turn_limit: 1000, maps: 16384}]' \
   --set 'eval.final=[{suite: {name: heldout-2p-fr, boards: 1000}, lineup: ["MCTS:ckpt=az-2p-graph-m-uniform/main+1500-wide@latest:sims=1024:dets=1:pending=64:reuse=true:transpositions=true:kernels=fused16:groups=2", "BELIEF:ckpt=ppo-2p-fr3/full@e4350#43eca7ffdd41:worlds=16"]}]'
 catanrl run az-2p-graph-m-uniform/main+1500-wide     # 600 iterations, then the row
+```)
+
+=== The mean of the wider leg's checkpoints: `2p-graph-m-wide-mean24` #chip("done") <exp:az-graph-m-average>
+#meta(
+  dates: "2026-11-28 17:18 – 18:44",
+  owner: "Marco (2026-11-28: \"yeah let's try averaging\", which reverses the no of 2026-11-17); the idea came from a second opinion by Gemini; the window was picked by Claude from the offline table below",
+  config: "no training; tools/average_checkpoints.py",
+  records: ("b17cbdb6", "00823d23", "e24359e6", "5340d1ac"),
+)
+#tldr[Two legs of 600 iterations from `2p-graph-m-3` at a constant learning rate added nothing, and the wider leg fits its replay better while its error on fresh positions rose. If the weights circle a good point, their mean over the leg should sit closer to it. The mean of the wider leg's 24 checkpoints (iterations 1,825 to 2,400) fits unseen positions better than any single checkpoint, but *in the search it scores 70.05%*, level with `2p-graph-m-3` (70.10%, p = 1.0) and the leg's end (70.55%, p = 0.68). Not registered.]
+
+*Question.* Is the plain mean of the wider leg's checkpoints a stronger net in the search than `2p-graph-m-3`?
+
+#lead[Setup.] Every weight is the mean over the checkpoints; no training, no change to the search. Which checkpoints: picked offline on 4,096 evenly spaced positions of leg three's replay, which the wider leg never trained on (the two legs share only the start).
+#figure(
+  btable(
+    columns: (1fr, auto, auto),
+    align: (left, right, right),
+    header: ([Net, on leg three's replay], [Value loss (BCE)], [KL from the search's policy]),
+    [`2p-graph-m-3` (iteration 1,800)], [0.4982], [0.1282],
+    [Wider leg, iteration 2,400], [0.4986], [0.1337],
+    [Mean of its last 3 checkpoints], [0.4977], [0.1297],
+    [Mean of its last 9 (Gemini's proposal)], [0.4973], [0.1258],
+    [Mean of its last 17], [0.4977], [0.1167],
+    [*Mean of all 24 (iterations 1,825 to 2,400)*], [*0.4978*], [*0.1090*],
+  ),
+  caption: [Offline fit of the wider leg's nets on positions from the other leg. The search policies are leg three's own, so the KL also counts how far the two legs' searches differ.],
+) <tab:az-graph-m-average-offline>
+- *The policy fit improves with every checkpoint added* (0.134 to 0.109, below both ends of the leg); the value loss does not move (0.4973 to 0.4986 for every net in the table). The longest window was played.
+- *Leg three's own checkpoints gain nothing from averaging* on the wider leg's replay: 0.1289 for its end, 0.126 to 0.128 for every window.
+- *Means across the two legs were not judged:* each leg trained on its own replay, so no stored position is unseen by both.
+
+#lead[Eval.] The standard row: the 1,024-sim search on the half-precision kernels, two search groups, against fr3's fair raw bot on the lineage's 2,000 held-out games, paired by game (exact McNemar). #sym.plus.minus 2.0 pp; a paired difference of about 2.7 pp is detectable. 86 minutes on the local GPU.
+
+#lead[Result: no gain.]
+#figure(
+  btable(
+    columns: (1fr, auto, auto, auto, auto),
+    align: (left, right, right, right, right),
+    header: ([Net in the 1,024-sim search], [Score], [95% interval], [Games only the mean won / only this net], [Record]),
+    [*Mean of the wider leg's 24 checkpoints*], [*70.05%*], [#ci[68.0][72.0]], [], [`b17cbdb6`],
+    [`2p-graph-m-3`], [70.10%], [#ci[68.1][72.1]], [252 / 253, p = 1.0], [`00823d23`],
+    [Wider leg's end], [70.55%], [#ci[68.5][72.5]], [240 / 250, p = 0.68], [`e24359e6`],
+    [Leg three's end], [69.00%], [#ci[66.9][71.0]], [277 / 256, p = 0.39], [`5340d1ac`],
+  ),
+  caption: [Scores against fr3's fair raw bot on the same 2,000 held-out games (rules of 2026-11-24), each net paired by game with the mean.],
+) <tab:az-graph-m-average>
+- *The better offline fit does not show in play.* A policy 18% closer to another leg's search targets, and the search with it wins the same games in number (1,401 of 2,000).
+- *Four nets within 1.6 pp.* `2p-graph-m-3`, both legs' ends and the mean score 69.0% to 70.6% on these games. Whatever separates them is below what 2,000 games resolve.
+- *Not registered.* The file is kept: `runs/_averages/2p-graph-m-wide-mean24-e1825-e2400.pt#1eee6e524e89`.
+- *Limits.* One window, one leg; a mean across legs and a decaying average kept during training were not tried.
+
+*Next* (Marco, 2026-11-28). A leg from `2p-graph-m-3` at a constant learning rate of 1.5e-5 with the heads' dead units revived.
+
+#repro(```sh
+refs=$(for e in $(seq 1825 25 2400); do printf "az-2p-graph-m-uniform/main+1500-wide@e%d " $e; done)
+python tools/average_checkpoints.py runs/_averages/2p-graph-m-wide-mean24-e1825-e2400.pt $refs \
+  --score runs/az-2p-graph-m-uniform/main+1500/trainer_state.pt
+catanrl eval --suite heldout-2p-fr --boards 1000 --device cuda --num-envs 256 --threads 12 --infer-rows 512 \
+  "MCTS:ckpt=runs/_averages/2p-graph-m-wide-mean24-e1825-e2400.pt#1eee6e524e89:sims=1024:dets=1:pending=64:reuse=true:transpositions=true:kernels=fused16:groups=2" \
+  "BELIEF:ckpt=ppo-2p-fr3/full@e4350#43eca7ffdd41:worlds=16"
 ```)
