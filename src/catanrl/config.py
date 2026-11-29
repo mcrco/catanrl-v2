@@ -39,7 +39,9 @@ its ``train.soft_policy_coef`` / ``soft_policy_temperature`` with the optional
 ``model.args.soft_policy`` (the soft policy head), and its ``train.value_search_blend``
 / ``value_blend_iterations``, ``train.surprise_weight`` / ``surprise_cap`` and
 ``train.decided_value`` / ``decided_lookback`` / ``decided_full_search_prob`` /
-``decided_fast_sims`` and ``train.record_fast_prob`` (:func:`check_alphazero_kata`).
+``decided_fast_sims`` and ``train.record_fast_prob`` (:func:`check_alphazero_kata`),
+and its ``train.revive_dead_units`` (a continued run's first launch restarts the network's
+dead ReLU units: :mod:`catanrl.train.revive`).
 ``runtime.search_groups`` is optional too (``runtime`` is not hashed; unset,
 the AlphaZero trainer takes its default), and ``runtime.eval_cache_mb`` (unset:
 self-play's searches have no evaluation cache). So is ``obs.dice_state``
@@ -171,6 +173,9 @@ TRAIN_OPTIONAL["alphazero"].update({
     "decided_fast_sims": 0,
     "record_fast_prob": 1.0,
 })
+#: ``revive_dead_units`` (AlphaZero): the first launch of a continued run (catanrl fork) restarts
+#: the graph network's dead ReLU units without changing its outputs (catanrl.train.revive).
+TRAIN_OPTIONAL["alphazero"]["revive_dead_units"] = False
 RESTORE = ("weights", "weights+optimizer")
 #: Execution keys: set by the runner from ``runtime``, never under ``train``.
 EXECUTION_KEYS = {"device", "seed", "data_dir", "compile", "compile_mode", "cpu_offload", "torch_deterministic",
@@ -456,6 +461,7 @@ def _check_train(train: Any) -> dict:
     if algo == "alphazero":
         _check_alphazero_targets(out, base)
         _check_alphazero_reuse(out)
+        _check_alphazero_revive(out)
         _check_alphazero_root(out)
         _check_alphazero_outcome(out)
     if algo == "distill":
@@ -506,6 +512,14 @@ def _check_alphazero_reuse(train: Mapping[str, Any]) -> None:
     if reuse and train["dets"] > 0:
         raise ConfigError("train.reuse keeps one tree per game on the true game (dets: 0); sampled worlds "
                           "hold one seat's knowledge and do not carry over to the next seat's decision")
+
+
+def _check_alphazero_revive(train: Mapping[str, Any]) -> None:
+    """train.revive_dead_units (optional, hashed when true): a bool. :func:`_check_revive` has
+    what it needs of the rest of the config."""
+    revive = train.get("revive_dead_units", False)
+    if not isinstance(revive, bool):
+        raise ConfigError(f"train.revive_dead_units: expected bool, got {type(revive).__name__}")
 
 
 def _check_alphazero_root(train: dict) -> None:
@@ -658,6 +672,23 @@ def check_alphazero_kata(train: dict) -> None:
                           "fast_sims (leave decided_fast_sims out)")
 
 
+def _check_revive(cfg: Mapping[str, Any]) -> None:
+    """``train.revive_dead_units`` restarts dead units at the first launch of a continued run
+    (catanrl fork: ``init_from.restore: weights+optimizer``), where the parent's replay shows
+    which units are dead and its optimizer state is there to settle; a run that starts fresh
+    has neither, and its units are not dead yet. The units are the graph network's
+    (:mod:`catanrl.train.revive`)."""
+    if cfg.get("kind") != "train" or not (cfg.get("train") or {}).get("revive_dead_units", False):
+        return
+    if (cfg.get("init_from") or {}).get("restore") != "weights+optimizer":
+        raise ConfigError("train.revive_dead_units restarts the dead units of a continued run at its first "
+                          "launch (catanrl fork RUN --as NAME --set train.revive_dead_units=true); this config "
+                          "starts a run of its own (leave it out)")
+    if (cfg.get("model") or {}).get("class") != "graph":
+        raise ConfigError("train.revive_dead_units restarts the dead units of the graph network (model.class: "
+                          f"graph), not of a {(cfg.get('model') or {}).get('class')} network")
+
+
 def _check_kata(cfg: Mapping[str, Any]) -> None:
     """``model.args.soft_policy`` (the soft policy head) and ``train.soft_policy_coef`` come
     together, with the AlphaZero trainer only (as the outcome head and its weights do); and the
@@ -776,6 +807,7 @@ def _check_semantics(cfg: dict) -> None:
     _check_obs(cfg)
     _check_outcome(cfg)
     _check_kata(cfg)
+    _check_revive(cfg)
     select = cfg["eval"]["select"]
     if select is not None and ("suite" not in select or "lineup" not in select):
         raise ConfigError("eval.select needs suite and lineup")

@@ -658,10 +658,11 @@ def test_monitors_are_logging_only(target):
     assert torch.equal(a["rng"]["torch"], b["rng"]["torch"]) and a["rng"]["python"] == b["rng"]["python"]
     assert [c.weights_sha256 for c in on.checkpoints()] == [c.weights_sha256 for c in off.checkpoints()]
     added = ("oos/", "search/overrule", "search/target_entropy", "search/net_entropy", "search/kl_target_net",
-             "target/", "drift/", "throughput/", "selfplay/decisions_per_s", "selfplay/leaves_per_s",
+             "target/", "drift/", "units/", "throughput/", "selfplay/decisions_per_s", "selfplay/leaves_per_s",
              "selfplay/games_per_hour")
     for x, y in zip(on.metrics(), off.metrics(), strict=True):
         assert "train/policy_loss" in x and "drift/kl_init" in x and "search/overrule" in x
+        assert "units/dead_policy" in x  # every checkpoint (here every iteration): catanrl.train.revive
         assert ("target/entropy" in x) == ("target/kl_net" in x) == bool(target)
         assert ("target/pruned" in x) == (target.get("policy_target") == "pruned")
         assert {k: v for k, v in x.items() if not k.startswith(added)} == {
