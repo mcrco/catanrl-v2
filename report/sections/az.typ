@@ -653,7 +653,7 @@ pytest tests/test_search_pipeline.py tests/test_alphazero.py tests/test_graph_ke
 - *A GPU simulator* is not supported by these numbers: the time goes to tree bookkeeping on one thread, not to stepping games.
 - *Limits.* 5 iterations and 8 epochs a cell; this box was measured with other processes on the CPU (load average 3.0 before the self-play benchmark); Modal's cores are 0.83× this box's on one thread; `graph-m` in self-play (@exp:az-graph-m) was not measured.
 
-*Next* (Claude's suggestions). Free trees on the worker threads, a small engine change that leaves results as they are: built, 1.22× (@exp:az-free-trees). Keep the board's sets as bit masks, a larger change that removes most allocations: not queued.
+*Next* (Claude's suggestions). Free trees on the worker threads, a small engine change that leaves results as they are: built, 1.22× (@exp:az-free-trees). Keep the board's sets as bit masks, a larger change that removes most allocations: built at Marco's request, 1.04× on the GPU (@exp:az-bitboard).
 
 #repro(```sh
 # from the wt/modal worktree
@@ -833,6 +833,72 @@ python tools/eval_cache_check.py --config runs/az-2p-graph-m-uniform/main+300/co
   --ckpt runs/az-2p-graph-m-uniform/main/checkpoints/e000900.pt --cache-mb 0 256 --out OUT.json
 # the bit check: add --mode strict --kernels fused --steps 8
 # in a run: catanrl fork ... --set runtime.eval_cache_mb=256
+```)
+
+=== The board's sets as bit masks: a copy of the game allocates twice, not 77 times #chip("done") <exp:az-bitboard>
+#meta(
+  dates: "2026-11-28",
+  owner: "Marco (2026-11-28: \"have we implemented bitboard yet? would also be interested in that\"); Claude's suggestion in @exp:az-hardware; built by a subagent in a worktree",
+  config: "engine v2 at 73eb978, main at the merge of wt/bitboard; tools/bench_game_copy.cpp, tools/eval_cache_check.py",
+  wandb: (),
+  records: (),
+)
+#tldr[Every node of a search tree holds its own copy of the game. The board kept its buildings, roads and road networks in `std::map` and `std::set`, so one copy made 77 heap allocations. They are now fixed-size slot arrays and bit masks inside the game: *2 allocations and 309 ns a copy instead of 2,101 ns*. A CPU-only search with a stand-in network runs 1.9× as fast. *Self-play on the GPU gains 4%* (1.63 → 1.57 s a step): the network and the rest of the main thread set its pace. Every game is identical to the old engine's. Merged.]
+
+*Question.* How much of self-play's time goes to copying games, and does removing the allocations show up on the GPU?
+
+#lead[What changed.] Only the engine; its Python interface is byte-identical.
+#figure(
+  btable(
+    columns: (1fr, 1fr, 1fr),
+    align: (left, left, left),
+    header: ([Held per game], [Before], [Now]),
+    [Buildings, roads], [`std::map`, a heap node each], [one optional value per node or edge slot],
+    [Each colour's road networks], [`std::vector` of `std::set<int>`], [up to 4 bit masks over the node slots, inline],
+    [Buildable spots], [`std::set<int>`], [one bit mask],
+    [Seats, pieces, deck, discards, trade answers], [`std::vector`], [inline arrays sized by the rules' limits],
+    [Legal actions], [`std::vector`], [unchanged (the second allocation)],
+  ),
+  caption: [The inline storage covers 128 land nodes and 192 land edges (the base map has 54 and 72); a larger map, a ninth city or a fifth road network falls back to the heap.],
+) <tab:az-bitboard-members>
+
+#lead[Proof that play is unchanged.]
+- *Old build against new, 2,500 seeded games* over 25 configurations (maps of 24 to 216 land nodes, 2 to 6 players, base, extension and OpenHex rules, seats that leave): identical digests of 2,646,102 decisions with their ordered legal actions and state, 3,227,464 observations and 10,692 batched searches (visits, chosen action, values, policy targets).
+- *The check can fail:* a build that drops nodes when two road networks merge changes 9 of 25 one-game digests.
+- *Tests:* the engine's 693 Python tests and 6 C++ binaries pass (GCC 16, Clang 22, and under the address and undefined-behaviour sanitizers); the repo's CPU suite passed once on the new build (1,376 passed). One game per configuration is pinned as a golden test recorded on the old build.
+- *On the GPU:* old and new self-play search the same 4,851,083 leaves in 64 steps (fast mode) and the same 600,504 in 8 strict-mode steps.
+
+#lead[Result.] CPU numbers are medians of 15 interleaved old and new pairs on 2-player base games, GCC 16 (Clang, which builds the Python extension, gives 5.8× and 1.9×). The GPU rows are two interleaved pairs of 64 self-play steps with `2p-graph-m-3` at the continued runs' settings (512 games, 1,600-sim recorded searches, half-precision kernels, 256 MB cache).
+#figure(
+  btable(
+    columns: (1fr, auto, auto, auto),
+    align: (left, right, right, right),
+    header: ([Measure], [Before], [Now], [Ratio]),
+    [Allocations per copy of a mid-game game], [77], [2], [],
+    [Copy and destroy (ns)], [2,101], [309], [6.5×],
+    [A child node: copy, play a move, destroy (ns)], [2,501], [688], [3.6×],
+    [Allocations per simulation], [210], [30], [],
+    [Search with a stand-in network, 1 thread (sims/s)], [69,145], [131,355], [1.9×],
+    [The same, pool of 4 threads (sims/s)], [127,886], [222,885], [1.9× (noisy: 1.4 to 2.3)],
+    [*Self-play on the GPU (s per step)*], [*1.635*], [*1.572*], [*1.04×*],
+    [Self-play decisions per second], [313.2], [325.7], [1.04×],
+  ),
+  caption: [The four GPU runs: 1.638 and 1.631 s a step before, 1.573 and 1.571 after.],
+) <tab:az-bitboard>
+- *The engine alone is nearly twice as fast; self-play is 4% faster.* With a real network a step waits on the GPU's forwards and on the main thread's packing and bookkeeping, and the trees were already freed on the worker threads (@exp:az-free-trees). An iteration of the continued runs goes from about 116 s to about 112 s.
+- *Where it matters more:* anything that searches with a cheap evaluator or on the CPU alone. The search evals' speed was not measured here; the next standard row will show it (23 games a minute before).
+- *Cost:* a game object grew from 3,232 to 7,920 bytes because the storage is inline. A 256-simulation tree takes 1.74 MB against 1.64 MB at 2 players and 1.86 against 1.93 MB at 4.
+- *Provenance:* the engine's code hash changes, so records and caches made after the merge carry a new hash for identical play.
+
+#repro(```sh
+# engine: copy cost and CPU search, old against new
+cmake --build build-bench --target cppanatron_copy_bench cppanatron_search_bench
+build-bench/cppanatron_copy_bench 2 11 32 256 1
+build-bench/cppanatron_search_bench pool 2 256 256 4
+pytest engine/cppanatron/tests/python      # golden trajectories among them
+# self-play on the GPU, run once in a checkout of each engine
+python tools/eval_cache_check.py --config runs/az-2p-graph-m-uniform/main+1500/config.json \
+  --ckpt runs/az-2p-graph-m-uniform/main+900/checkpoints/e001800.pt --cache-mb 256
 ```)
 
 === Several self-play processes on one rented card, and what \$100 buys #chip("done") <exp:az-modal-scale>
@@ -1512,7 +1578,7 @@ catanrl run az-2p-graph-m-uniform/main+1500-wide     # 600 iterations, then the 
 - *Not registered.* The file is kept: `runs/_averages/2p-graph-m-wide-mean24-e1825-e2400.pt#1eee6e524e89`.
 - *Limits.* One window, one leg; a mean across legs and a decaying average kept during training were not tried.
 
-*Next* (Marco, 2026-11-28). A leg from `2p-graph-m-3` at a constant learning rate of 1.5e-5 with the heads' dead units revived.
+*Next* (Marco, 2026-11-28). A leg from `2p-graph-m-3` at a constant learning rate of 1.5e-5 with the heads' dead units revived: running (@exp:az-graph-m-revive).
 
 #repro(```sh
 refs=$(for e in $(seq 1825 25 2400); do printf "az-2p-graph-m-uniform/main+1500-wide@e%d " $e; done)
@@ -1521,4 +1587,112 @@ python tools/average_checkpoints.py runs/_averages/2p-graph-m-wide-mean24-e1825-
 catanrl eval --suite heldout-2p-fr --boards 1000 --device cuda --num-envs 256 --threads 12 --infer-rows 512 \
   "MCTS:ckpt=runs/_averages/2p-graph-m-wide-mean24-e1825-e2400.pt#1eee6e524e89:sims=1024:dets=1:pending=64:reuse=true:transpositions=true:kernels=fused16:groups=2" \
   "BELIEF:ckpt=ppo-2p-fr3/full@e4350#43eca7ffdd41:worlds=16"
+```)
+
+=== Dead units in the heads, and reviving them when a run is forked #chip("done") <exp:az-revive>
+#meta(
+  dates: "2026-11-28 16:37 – 18:53",
+  owner: "Marco (2026-11-28: \"can you check that when we did our weight modifications to include the new dice roll features … that the changes actually worked, and didn't lead to dead neurons?\"; then \"yeah we should revive the weights\"); built by a subagent in a worktree, reviewed by Claude",
+  config: "train.revive_dead_units (off unless set); src/catanrl/train/revive.py; tools/revive_check.py",
+  records: (),
+)
+#tldr[The dice inputs added on 2026-11-17 are in use: every dice feature that varies in a 1v1 game has non-zero weights. But *a fifth of the network's head and input units never fire* on any stored position, and the count has grown through training: 1,237 of 5,696 on `2p-graph-m-3`. A ReLU unit that never fires gets no gradient, so it stays dead. A fork can now restart them at its first launch without changing a single output (`train.revive_dead_units`). Whether dead units cost strength is not shown; the next leg tests it together with a lower learning rate.]
+
+*Question.* Did the inputs added to the PPO net work, and has the net lost units since?
+
+#lead[The dice inputs work.] `2p-graph-m-1` got its dice inputs as new columns that start at zero. In `2p-graph-m-3` all 51 global dice features and all 4 per-tile ones that can vary in a two-player game carry weights; the 60 columns still at zero (56 global, 4 per tile) describe seats 3 to 6. The norm of the global dice weights grew from 0 to 1.28.
+
+#lead[Dead units.] A unit is dead if its input to the ReLU is at or below zero on every sampled position and every valid node, tile or edge. Counted on 2,048 positions of the wider leg's replay:
+#figure(
+  btable(
+    columns: (1fr, auto, auto, auto, auto, auto, auto),
+    align: (left, right, right, right, right, right, right),
+    header: ([Where], [Units], [Start], [50], [900], [1,800], [2,400]),
+    [Message-passing layers], [2,304], [2], [3], [7], [7], [7],
+    [Edge input projection], [192], [134], [134], [134], [134], [134],
+    [Policy, other actions, layer 1], [256], [90], [119], [137], [151], [154],
+    [Policy, other actions, layer 2], [256], [11], [10], [39], [60], [70],
+    [Policy, roads, layer 2], [256], [22], [36], [48], [73], [81],
+    [Value, layer 1], [256], [27], [35], [36], [35], [36],
+    [Value, layer 2], [256], [129], [126], [111], [108], [104],
+    [Outcome head (VP and turns)], [1,024], [108], [133], [166], [204], [228],
+    [Soft policy, other actions, layer 1], [256], [90], [131], [138], [136], [139],
+    [Soft policy, other actions, layer 2], [256], [11], [198], [229], [230], [230],
+    [Soft policy, roads, layer 2], [256], [22], [102], [120], [124], [109],
+  ),
+  caption: [Units that never fire, by iteration of the `graph-m` search line. Start is `2p-graph-m-1` with its new inputs; 1,800 is `2p-graph-m-3`; 2,400 is leg three's end.],
+) <tab:az-dead-units>
+- *The trunk is healthy.* 7 of 2,304 units in the message-passing layers. The edge input projection has had 134 of 192 dead since the PPO run: an edge has few distinct inputs.
+- *The heads lose units as training goes on.* The policy head's first layer went from 90 to 154 dead of 256, the outcome head from 108 to 228 of 1,024. The soft policy head lost 187 units of its second layer in its first 50 iterations.
+- *The value head did not lose units* (156 to 140 over the line), so dead units are not why the value loss stopped falling.
+- *Not shown:* that any of this costs strength. A head with half its units can still be wide enough.
+
+#lead[The revive.] With `train.revive_dead_units: true` a fork's first launch, before its first game:
+- finds the dead units on 8,192 evenly spaced positions of the parent's replay, in the heads' hidden layers, the robber blocks and the node, tile and edge input projections (23 places; the message-passing layers are left alone and only counted);
+- gives each a new random input row at the median size of its layer's live rows, and a bias that makes it fire on as many positions as the layer's median live unit (kept between 5% and 50%);
+- *sets its outgoing weights to exactly zero*, so no output changes (checked on the sample; the launch stops above 1e-5), and resets its optimizer state to the layer's median;
+- does it once: a resume after the fork's first checkpoint does nothing; a run that is not a fork with the parent's optimizer is refused.
+The readers of a revived unit get a gradient at the first update, and the unit's own weights from the second.
+
+#lead[Dry run on `2p-graph-m-3`.] On the CPU in 2 min 18 s, nothing saved: *1,237 of 5,696 units revived* (input projections 175, policy 263, value 120, outcome 184, soft policy 495); none dead afterwards; the largest change of any output is 0.0; 1,232 of them get a gradient into their outgoing weights in one step.
+
+#lead[Monitoring.] Every AlphaZero run now logs its dead units at each checkpoint (`units/dead_trunk`, `units/dead_inputs`, `units/dead_policy`, `units/dead_value`, `units/dead_outcome`, `units/dead_soft_policy`), and a revival logs `revive/units` and `revive/max_output_diff`. An existing config's hash does not change.
+
+*Next* (Marco, 2026-11-28). The revive goes into the next leg from `2p-graph-m-3` (@exp:az-graph-m-revive).
+
+#repro(```sh
+# what a revival would do to a checkpoint, without doing it
+CUDA_VISIBLE_DEVICES= python tools/revive_check.py az-2p-graph-m-uniform/main+900@e1800 \
+  runs/az-2p-graph-m-uniform/main+900/trainer_state.pt
+# in a fork
+catanrl fork az-2p-graph-m-uniform/main+900 --as NAME --set train.revive_dead_units=true
+pytest tests/test_revive.py
+```)
+
+=== A leg from `2p-graph-m-3` at a third of the learning rate, with the dead units revived: `az-2p-graph-m-uniform/main+1200-revive` #chip("running") <exp:az-graph-m-revive>
+#meta(
+  dates: "2026-11-28 19:21 – (self-play should end about 04:30 on 2026-11-29, the row about 06:00)",
+  owner: "Marco (2026-11-28: \"yeah we should revive the weights\" and \"down for the constant lr\"); the lower learning rate follows a second opinion by Gemini",
+  config: "fork of az-2p-graph-m-uniform/main+900 at iteration 1,800; config hash 3b83b060",
+  wandb: (("az-2p-graph-m-uniform-main-1200-revive-3b83b060", "az-2p-graph-m-uniform/main+1200-revive"),),
+  records: ("00823d23",),
+)
+#tldr[Two legs of 600 iterations from `2p-graph-m-3` at learning rate 5e-5 and the mean of one leg's checkpoints all score within 1.6 pp of it. This leg starts from `2p-graph-m-3` again with two changes: *the learning rate is 1.5e-5* (5e-5), constant, and *the 1,237 dead units are restarted* at the launch (@exp:az-revive). 300 iterations, about 9 hours, then one standard row. Running; the first iterations match leg three's.]
+
+*Question.* Does `2p-graph-m-3` get stronger in the search when it trains on with smaller steps and with every head unit alive?
+
+#lead[Setup.] A fork of `2p-graph-m-3` (iteration 1,800) with its optimizer and its replay of 500,000 positions, to iteration 2,100. Everything else is leg two's recipe: 1,600-sim recorded searches on a tenth of the moves, 64 learning steps of 512 rows per iteration, moves sampled over a game's first 30 decisions, 4,096 training boards, weight decay 1e-4.
+- *Learning rate 1.5e-5, constant.* The reasoning: at 5e-5 the weights keep moving (the agreement with the iteration-900 net fell from 82.6% to 79.9% in the wider leg) without the row moving; smaller steps may let them settle. On this line the rate was used once before, in `main+300`, where the search settings changed at the same launch: no gain then (65.45% against 67.00%, p = 0.17).
+- *Revived units.* The launch log: "revived 1237 dead units on 8192 replay positions (inputs 175, policy 263, value 120, outcome 184, soft_policy 495); largest output change 0.0e+00".
+- *Two changes at once* (bundle first): a gain would not say which one earned it.
+- The engine is the bit-mask build (@exp:az-bitboard), merged before the launch.
+
+#lead[Eval.] One standard row at the end, run by the run itself: the 1,024-sim search on the half-precision kernels, two search groups, against fr3's fair raw bot on the lineage's 2,000 held-out games, paired by game with `2p-graph-m-3`'s row (`00823d23`, 70.10%). #sym.plus.minus 2.0 pp; a paired difference of about 2.7 pp is detectable. No in-run selects.
+
+#lead[Cost.] About 110 s an iteration, so 9.2 h of self-play and learning, plus the row's 85 minutes: 13% of the wall-clock is evaluation. Local GPU, no rented time.
+
+#lead[First iterations.] Iterations 1,801 to 1,804. The games are leg three's (same seed and start), so the numbers can be read side by side:
+#figure(
+  btable(
+    columns: (1fr, auto, auto),
+    align: (left, right, right),
+    header: ([Iterations 1,802 to 1,804], [Leg three (5e-5)], [This leg]),
+    [Seconds per iteration], [113.8], [110.2],
+    [Value loss], [0.4949], [0.4947],
+    [Policy loss], [0.3809], [0.3792],
+    [Soft policy loss], [1.1587], [1.1584],
+    [Truncated games], [0], [0],
+    [Positions answered from the cache], [20.7%], [20.6%],
+  ),
+  caption: [Means over three iterations. The first iteration of a launch is slower (134 s) and left out.],
+) <tab:az-graph-m-revive-start>
+- *Healthy:* no truncated games, losses where the parent left them, policy entropy 0.37.
+- *3% faster than leg three* on the same games: the bit-mask engine.
+- `units/dead_*` are logged every 25 iterations; the first value comes at iteration 1,825.
+
+#repro(```sh
+catanrl fork az-2p-graph-m-uniform/main+900 --as main+1200-revive --set train.iterations=2100 \
+  --set train.learning_rate=1.5e-5 --set train.revive_dead_units=true \
+  --set 'eval.final=[{suite: {name: heldout-2p-fr, boards: 1000}, lineup: ["MCTS:ckpt=az-2p-graph-m-uniform/main+1200-revive@latest:sims=1024:dets=1:pending=64:reuse=true:transpositions=true:kernels=fused16:groups=2", "BELIEF:ckpt=ppo-2p-fr3/full@e4350#43eca7ffdd41:worlds=16"]}]'
+catanrl run az-2p-graph-m-uniform/main+1200-revive     # 300 iterations, then the row
 ```)
