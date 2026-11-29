@@ -10,7 +10,9 @@ mover's view (its own hand, everything public), its hand tracker's worlds
 for the other hands, never their true cards. The search's root gives
 
 * the evaluation: every seat's win probability by the mover's search (the
-  eval bar), in per mille, and
+  eval bar), in per mille: the mover's is its best move's value (the root's own
+  value is a mean over every move the search tried, the bad ones too, and sat a
+  point or more under it), the others share the rest as the root values them, and
 * the move's grade: the root value of the action played against the action
   the search prefers (its most visited), as a loss in win probability.
 
@@ -27,9 +29,12 @@ The mover's information, not hindsight: the hidden hands are the worlds of the m
 tracker, so a move is judged on what its player could know. With ``world_choice=likely``
 those are the ``dets`` most likely deals, each weighted by its probability, not a couple
 of random draws; a position with too many deals to list (some 3- and 4-player ones) is
-searched on sampled worlds. A move graded ``inaccuracy`` or
-worse is searched again with ``recheck`` simulations (2048), and that grade stands: a
-single small search can call a fine move a blunder.
+searched on sampled worlds. With ``recheck``, a move graded ``inaccuracy`` or
+worse is searched again with that many simulations, and that grade stands: a
+single small search can call a fine move a blunder. That check is one-sided (it clears
+false alarms and finds no miss: on a site game 256 simulations graded ``best`` three moves
+that 2,048 call inaccuracies), so the site's engines search every decision at 2,048 and
+re-check nothing (deploy/analyst.yaml).
 
 The result is integers only (the lobby takes no floats)::
 
@@ -151,9 +156,10 @@ class _Searcher(ViewAgent):
     def _act(self, row: np.ndarray, mask: np.ndarray, seed: int, game: Any, tracker: Any) -> int:
         native = self.native
         if self._onnx is not None:
-            threads, self._onnx = self._onnx, None
+            onnx, self._onnx = self._onnx, None
+            options = onnx if isinstance(onnx, Mapping) else {"threads": onnx}
             try:
-                _use_onnx(native, threads)
+                _use_onnx(native, int(options.get("threads", 2)), options.get("quantize"))
             except Exception:
                 logger.exception("ONNX Runtime could not run the network: torch runs it")
         trackers = tracker.tracker if native.needs_trackers else None
@@ -345,15 +351,18 @@ class Analyst:
     """Analyzes archive records with one search spec (an ``MCTS:`` spec;
     ``root=gumbel`` recommended, see the module doc).
 
-    ``onnx``: run the network in ONNX Runtime with that many threads (None: torch; the
-    default when onnxruntime is installed). ``chunk``: decisions searched together.
+    ``onnx``: run the network in ONNX Runtime with that many threads, or a mapping
+    ``{threads, quantize}`` (``quantize: int8``, see :class:`OnnxEvaluator`); None: torch;
+    the default is 2 threads when onnxruntime is installed. ``chunk``: decisions searched
+    together (progress is reported a chunk at a time).
     With ``world_choice=likely`` in the spec, a position with too many deals to list is
     searched on sampled worlds instead (the same spec without it). ``recheck``: the
     simulations of a second, deeper search of every move graded ``recheck_from`` or
     worse, whose grade replaces the first (None: no second search)."""
 
     def __init__(self, spec: Any, *, label: str = "", device: str = "cpu", infer_rows: int = 256,
-                 onnx: int | None | str = "auto", chunk: int = 128, recheck: int | None = 2048,
+                 onnx: int | None | str | Mapping[str, Any] = "auto", chunk: int = 128,
+                 recheck: int | None = 2048,
                  recheck_from: str = "inaccuracy") -> None:
         if isinstance(spec, str) and not spec.startswith("MCTS:"):
             raise ValueError("an analysis searches: give an MCTS spec")
@@ -518,11 +527,12 @@ class Analyst:
         absolute = [0.0] * seats
         for k in range(seats):
             absolute[doc["colors"].index(_color(colors[(root + k) % seats]))] = float(value[k])
-        evaluation = [index, _per_mille(absolute)]
         actions = last["actions"]
         played = actions.get(_key(action))
         ranked = sorted(actions.values(), key=lambda a: (-a[2], -_finite(a[1])))
         best_action, best_q, _ = ranked[0]
+        mover = doc["colors"].index(_color(colors[root]))
+        evaluation = [index, _curve(absolute, mover, best_q, seats)]
         if played is None or not math.isfinite(played[1]):
             return evaluation, None  # not in the action space, or never visited
         is_best = _key(action) == action_key(best_action)
@@ -555,6 +565,20 @@ def _pm(p: float) -> int:
     return int(round(1000 * p))
 
 
+def _curve(values: Sequence[float], mover: int, best_q: float, seats: int) -> list:
+    """Every seat's win chance in per mille at a decision: the mover's is its best move's
+    value, the other seats share the rest in proportion to their root values (the root's
+    own value for the mover is a mean over every searched move, under the best one's)."""
+    if not math.isfinite(best_q):
+        return _per_mille(values)
+    top = _win(best_q, seats)
+    others = [max(0.0, float(v)) if i != mover else 0.0 for i, v in enumerate(values)]
+    rest = sum(others)
+    shares = [(1.0 - top) * v / rest if rest > 0 else (1.0 - top) / max(1, len(values) - 1) for v in others]
+    shares[mover] = top
+    return _per_mille(shares)
+
+
 def _per_mille(values: Sequence[float]) -> list:
     clipped = [max(0.0, float(v)) for v in values]
     total = sum(clipped) or 1.0
@@ -565,7 +589,10 @@ def _per_mille(values: Sequence[float]) -> list:
 def load_engines(path: str) -> tuple[dict, list[dict]]:
     """(settings, engines) from a YAML file: ``server``, ``poll_s`` and
     ``engines`` (each ``label``, ``spec`` and optional ``when``, a room
-    config subset it applies to; the first that matches analyzes a game)."""
+    config subset it applies to; the first that matches analyzes a game).
+    An engine may also set ``onnx`` (threads, or ``{threads, quantize: int8}``),
+    ``recheck`` (the simulations of the second search of moves graded
+    ``recheck_from`` or worse; null: none) and ``chunk`` (decisions searched together)."""
     from pathlib import Path
 
     import yaml
@@ -575,6 +602,9 @@ def load_engines(path: str) -> tuple[dict, list[dict]]:
     for engine in engines:
         if not str(engine.get("spec", "")).startswith("MCTS:"):
             raise ValueError(f"engine {engine.get('label')}: an analysis searches (an MCTS spec)")
+        onnx = engine.get("onnx")
+        if isinstance(onnx, Mapping) and onnx.get("quantize") not in (None, "int8"):
+            raise ValueError(f"engine {engine.get('label')}: onnx.quantize is int8 or absent")
     return data, engines
 
 
@@ -584,6 +614,15 @@ def engine_for(engines: Sequence[Mapping[str, Any]], config: Mapping[str, Any]) 
         if all(config.get(k) == v for k, v in when.items()):
             return engine
     return None
+
+
+def engine_options(engine: Mapping[str, Any]) -> dict:
+    """An engine entry's :class:`Analyst` keywords (``onnx_threads`` is ``onnx``'s old name)."""
+    options: dict = {"onnx": engine.get("onnx", engine.get("onnx_threads", "auto"))}
+    for key in ("recheck", "recheck_from", "chunk"):
+        if key in engine:
+            options[key] = engine[key]
+    return options
 
 
 class Service:
@@ -631,7 +670,7 @@ class Service:
         label = str(engine["label"])
         if label not in self._analysts:
             self._analysts[label] = Analyst(str(engine["spec"]), label=label, device=self.device,
-                                            onnx=engine.get("onnx_threads", "auto"))
+                                            **engine_options(engine))
         return self._analysts[label]
 
     def redo_all(self) -> int:

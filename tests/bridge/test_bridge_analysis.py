@@ -2,12 +2,14 @@
 
 import json
 
+import pytest
+
 from catanatron.models.player import Color
 from catanatron.players import register_builtins
 from catanatron.serialization import state_to_json
 from catanatron.server.config import GameConfig, new_game
 
-from catanrl.bridge.analysis import GRADES, Analyst, accuracy, grade, stakes
+from catanrl.bridge.analysis import GRADES, Analyst, _curve, accuracy, engine_options, grade, load_engines, stakes
 
 from tests.bridge.bridge_games import tiny_agent
 
@@ -46,6 +48,33 @@ def test_stakes_are_the_best_value_over_the_mean():
     split = {"a": (None, 0.60, 10), "b": (None, 0.40, 10), "c": (None, 0.20, 0)}
     assert stakes(alike, 2) == 0.0 and abs(stakes(split, 2) - 10.0) < 1e-9
     assert stakes({"a": (None, 0.9, 5)}, 2) == 0.0  # one searched option: no choice to weigh
+
+
+def test_the_curve_shows_the_movers_best_move():
+    # The mover's chance is its best move's value; the others share the rest as the root values them.
+    assert _curve([0.40, 0.60], 0, 0.45, 2) == [450, 550]
+    assert _curve([0.30, 0.20, 0.40], 2, 0.50, 3) == [300, 200, 500]
+    assert _curve([0.50, 0.0, 0.0], 0, 0.70, 3) == [700, 150, 150]  # nothing to share by: evenly
+    assert _curve([0.40, 0.60], 0, float("-inf"), 2) == [400, 600]  # no searched move: the root's values
+
+
+def test_an_engine_entry_sets_the_analysts_options(tmp_path):
+    path = tmp_path / "analyst.yaml"
+    path.write_text("""
+server: wss://example.test
+engines:
+  - {label: deep, spec: "MCTS:x", onnx: {threads: 2, quantize: int8}, recheck: null, chunk: 32}
+  - {label: old, spec: "MCTS:x", onnx_threads: 4}
+  - {label: plain, spec: "MCTS:x"}
+""")
+    _, engines = load_engines(str(path))
+    assert engine_options(engines[0]) == {"onnx": {"threads": 2, "quantize": "int8"}, "recheck": None, "chunk": 32}
+    assert engine_options(engines[1]) == {"onnx": 4} and engine_options(engines[2]) == {"onnx": "auto"}
+    path.write_text("engines:\n  - {label: bad, spec: 'MCTS:x', onnx: {quantize: fp8}}\n")
+    with pytest.raises(ValueError, match="quantize"):
+        load_engines(str(path))
+    _, live = load_engines("deploy/analyst.yaml")
+    assert all(engine_options(e)["recheck"] is None and ":sims=2048:" in e["spec"] for e in live)
 
 
 def test_an_archived_game_is_analyzed_move_by_move():

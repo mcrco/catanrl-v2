@@ -3,15 +3,27 @@
 # nets the house plays on the site (the VM's tree encodes rows as they were trained;
 # 2p-graph-m-3's newer rows need a newer tree, whose rules are OpenHex's, not the site's).
 # Mover's information: the 4 most likely deals of the hidden cards, each weighted by its
-# probability (sampled worlds where there are too many deals to list); moves graded inaccuracy or
-# worse are searched again with 2048 simulations.
-# Every decision of a game is searched together and the network runs in ONNX Runtime
-# (onnx_threads; "auto": 2 when onnxruntime is installed, else torch).
+# probability (sampled worlds where there are too many deals to list).
+# Every decision is searched at 2,048 simulations and nothing is re-checked (recheck: null): the
+# old setting (256, then 2,048 only for moves graded inaccuracy or worse) could clear a false
+# alarm and never find a miss. On site game 2ac20787 (172 decisions, the bot vm, 2 threads) it
+# flagged 3 moves in 146 s; 2,048 everywhere flags 7 (the same 7 on other seeds and in int8), in
+# 886 s fp32 and 506 s int8. Three of the four it missed it had graded `best`.
+# The network runs in ONNX Runtime on 2 threads (`onnx`, as on the house tables): int8 weights
+# for graph-m (1.75x here; same flagged moves, 10-13% of grades move against 9% from the seed
+# alone); gen-base stays fp32 (int8 gains it ~6%). `chunk`: decisions searched together (a
+# progress line per chunk).
 server: wss://catan.marcoya.ng
 poll_s: 30
 engines:
   - label: 2p-graph-m-1
     when: {num_players: 2}
-    spec: "MCTS:ckpt=graph-m-2p-lr/main@e22711#673425d606b5:sims=256:dets=4:world_choice=likely:root=gumbel:gumbel_m=64:threads=2"
+    spec: "MCTS:ckpt=graph-m-2p-lr/main@e22711#673425d606b5:sims=2048:dets=4:world_choice=likely:root=gumbel:gumbel_m=64:threads=2"
+    onnx: {threads: 2, quantize: int8}
+    recheck: null
+    chunk: 32
   - label: mix-graph-seat-s-2
-    spec: "MCTS:ckpt=gen-base-2/main@e3800#ac792590f9f1:sims=256:dets=4:world_choice=likely:root=gumbel:gumbel_m=64:threads=2"
+    spec: "MCTS:ckpt=gen-base-2/main@e3800#ac792590f9f1:sims=2048:dets=4:world_choice=likely:root=gumbel:gumbel_m=64:threads=2"
+    onnx: {threads: 2}
+    recheck: null
+    chunk: 32
