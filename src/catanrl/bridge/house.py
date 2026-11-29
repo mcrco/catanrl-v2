@@ -71,6 +71,9 @@ class Table:
     #: Domestic trades: ``True`` or the :class:`~catanrl.bridge.trading.TradeJudge` keywords.
     #: The rooms allow them (config ``trades``) and the bots answer, confirm and propose them.
     trades: Any = None
+    #: The network's evaluator mode: ``"strict"`` (one row a forward, reproducible) or
+    #: ``"fast"`` (a search's pending leaves in one forward: several times faster on the CPU).
+    mode: str = "strict"
 
     def room_config(self, seed: int) -> dict:
         """The config of the next room: ``room.config``, with a board drawn by ``seed``."""
@@ -138,7 +141,8 @@ class House:
                         raise ValueError(message) from error
             # One network per table, loaded once, shared by every seat.
             state.agent = t.spec if isinstance(t.spec, ViewAgent) else ViewAgent(
-                t.spec, device=self.device, max_games=8 * t.max_games * t.max_bot_seats, trades=t.trades)
+                t.spec, device=self.device, max_games=8 * t.max_games * t.max_bot_seats, trades=t.trades,
+                mode=t.mode)
             logger.info("table %s: %s, %d bot seats%s, up to %d games", t.name, state.agent.label, t.bot_seats,
                         f" (up to {t.max_bot_seats} on request)" if t.add_bots else "", t.max_games)
         await asyncio.gather(*(self._keep_open(state) for state in self.states))
@@ -296,8 +300,8 @@ def _error_of(task: asyncio.Task) -> str:
 def load_tables(path: str | os.PathLike) -> tuple[dict, list[Table]]:
     """(settings, tables) from a YAML file: ``server``, ``server_key``,
     ``think_s`` and a list of ``tables`` (``name``, ``spec``, ``room``,
-    ``max_games``, optional ``bots``, ``add_bots``, ``label``, ``map`` and
-    ``trades``)."""
+    ``max_games``, optional ``bots``, ``add_bots``, ``label``, ``map``,
+    ``trades`` and ``mode``)."""
     import yaml
 
     data = yaml.safe_load(Path(path).read_text())
