@@ -41,7 +41,8 @@ its ``train.soft_policy_coef`` / ``soft_policy_temperature`` with the optional
 ``train.decided_value`` / ``decided_lookback`` / ``decided_full_search_prob`` /
 ``decided_fast_sims`` and ``train.record_fast_prob`` (:func:`check_alphazero_kata`),
 and its ``train.revive_dead_units`` (a continued run's first launch restarts the network's
-dead ReLU units: :mod:`catanrl.train.revive`).
+dead ReLU units: :mod:`catanrl.train.revive`) and ``train.widen_from_parent`` (a continued
+run's first launch widens the parent's network into its own: :mod:`catanrl.train.widen`).
 ``runtime.search_groups`` is optional too (``runtime`` is not hashed; unset,
 the AlphaZero trainer takes its default), and ``runtime.eval_cache_mb`` (unset:
 self-play's searches have no evaluation cache). So is ``obs.dice_state``
@@ -176,6 +177,9 @@ TRAIN_OPTIONAL["alphazero"].update({
 #: ``revive_dead_units`` (AlphaZero): the first launch of a continued run (catanrl fork) restarts
 #: the graph network's dead ReLU units without changing its outputs (catanrl.train.revive).
 TRAIN_OPTIONAL["alphazero"]["revive_dead_units"] = False
+#: ``widen_from_parent`` (AlphaZero): the first launch of a continued run (catanrl fork) whose
+#: graph network is wider than its parent's starts it as the parent's function (catanrl.train.widen).
+TRAIN_OPTIONAL["alphazero"]["widen_from_parent"] = False
 RESTORE = ("weights", "weights+optimizer")
 #: Execution keys: set by the runner from ``runtime``, never under ``train``.
 EXECUTION_KEYS = {"device", "seed", "data_dir", "compile", "compile_mode", "cpu_offload", "torch_deterministic",
@@ -462,6 +466,7 @@ def _check_train(train: Any) -> dict:
         _check_alphazero_targets(out, base)
         _check_alphazero_reuse(out)
         _check_alphazero_revive(out)
+        _check_alphazero_widen(out)
         _check_alphazero_root(out)
         _check_alphazero_outcome(out)
     if algo == "distill":
@@ -520,6 +525,14 @@ def _check_alphazero_revive(train: Mapping[str, Any]) -> None:
     revive = train.get("revive_dead_units", False)
     if not isinstance(revive, bool):
         raise ConfigError(f"train.revive_dead_units: expected bool, got {type(revive).__name__}")
+
+
+def _check_alphazero_widen(train: Mapping[str, Any]) -> None:
+    """train.widen_from_parent (optional, hashed when true): a bool. :func:`_check_widen` has
+    what it needs of the rest of the config."""
+    widen = train.get("widen_from_parent", False)
+    if not isinstance(widen, bool):
+        raise ConfigError(f"train.widen_from_parent: expected bool, got {type(widen).__name__}")
 
 
 def _check_alphazero_root(train: dict) -> None:
@@ -689,6 +702,28 @@ def _check_revive(cfg: Mapping[str, Any]) -> None:
                           f"graph), not of a {(cfg.get('model') or {}).get('class')} network")
 
 
+def _check_widen(cfg: Mapping[str, Any]) -> None:
+    """``train.widen_from_parent`` widens the parent's network at the first launch of a continued
+    run (catanrl fork: ``init_from.restore: weights+optimizer``), whose copied state has the
+    parent's weights and the replay the two networks are compared on; a run that starts fresh
+    has no parent. The network is the graph network on a shared trunk, without an aux head
+    (:mod:`catanrl.train.widen`); ``catanrl fork`` compares its widths with the parent's."""
+    if cfg.get("kind") != "train" or not (cfg.get("train") or {}).get("widen_from_parent", False):
+        return
+    if (cfg.get("init_from") or {}).get("restore") != "weights+optimizer":
+        raise ConfigError("train.widen_from_parent widens the parent's network at the first launch of a "
+                          "continued run (catanrl fork RUN --as NAME --set model.args.hidden=... --set "
+                          "train.widen_from_parent=true); this config starts a run of its own (leave it out)")
+    model = cfg.get("model") or {}
+    if model.get("class") != "graph":
+        raise ConfigError("train.widen_from_parent widens the graph network (model.class: graph), not a "
+                          f"{model.get('class')} network")
+    args = model.get("args") or {}
+    if not args.get("shared", False) or args.get("aux", False):
+        raise ConfigError("train.widen_from_parent widens a graph network on a shared trunk without an aux head "
+                          "(model.args.shared: true, aux: false)")
+
+
 def _check_kata(cfg: Mapping[str, Any]) -> None:
     """``model.args.soft_policy`` (the soft policy head) and ``train.soft_policy_coef`` come
     together, with the AlphaZero trainer only (as the outcome head and its weights do); and the
@@ -808,6 +843,7 @@ def _check_semantics(cfg: dict) -> None:
     _check_outcome(cfg)
     _check_kata(cfg)
     _check_revive(cfg)
+    _check_widen(cfg)
     select = cfg["eval"]["select"]
     if select is not None and ("suite" not in select or "lineup" not in select):
         raise ConfigError("eval.select needs suite and lineup")

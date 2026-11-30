@@ -215,6 +215,39 @@ resume after a commit does nothing. A fork of the fork takes the key along and
 revives at its own first launch (``--set train.revive_dead_units=false``
 continues without). A run that starts fresh has no replay to find dead units
 on: the key is refused there.
+
+**Widening the network** (``train.widen_from_parent``, optional; a graph network
+on a shared trunk). A continued run may train a wider network than its parent:
+``catanrl fork RUN --as NAME --set model.args.hidden=384 --set
+model.args.global_hidden=192 --set model.args.head_hidden=512 --set
+train.widen_from_parent=true``. With the key, the fork may differ from its
+parent in those three widths (growing only, the trunk by a whole multiple:
+``catanrl fork`` checks), and its first launch builds the parent's network on
+the copied state's weights and widens it into the run's own before it plays a
+game (:mod:`catanrl.train.widen`): every wide unit is a copy of a narrow one,
+and what read a unit reads its copies with shares of the old weight that sum
+to 1, drawn per weight (seeded by the run's seed, the epoch and the tensor), so
+the wide network computes what the parent's did. That is checked on
+:data:`~catanrl.train.revive.SAMPLE_ROWS` positions evenly spaced over the
+parent's replay, in float64 before the weights are rounded (to 1e-9 of each
+output's scale) and in float32 (to :data:`~catanrl.train.widen.TOLERANCE`); a
+larger difference stops the launch. The replay, the probe positions and the
+iteration counter are the parent's as in every continued run; the optimizer is
+new, with the run's learning rate and weight decay (the parent's moments
+describe weights the wide network does not have). Logged with that launch's
+first iteration: ``widen/params_before``, ``widen/params_after``,
+``widen/max_output_diff`` (float32), ``widen/precise_output_diff`` (float64),
+``widen/same_move`` (the share of the positions where both networks prefer the
+same action) and ``widen/positions``; the launch log has one line of the same.
+Like a revival it happens while the trainer state is the parent's: a launch
+that stops before its first commit widens again at the next one, from the same
+state to the same weights, and a resume after a commit loads the wide network
+as any resume does. With ``train.revive_dead_units`` too, the wide network's
+dead units are revived after the widening (the copies of a dead unit are dead).
+Without the key a fork that changes ``model.args`` fails at its first launch,
+as before: the parent's weights do not fit its network. A fork of the widened
+run takes the key along and has nothing to widen: ``--set
+train.widen_from_parent=false`` continues it.
 """
 
 from __future__ import annotations
@@ -246,7 +279,7 @@ from catanrl.search import BatchEvaluator, make_pool, run_pools, search_config
 from catanrl.search.pipeline import Group, Pipeline, run_groups
 from catanrl.search.pool import DIRICHLET_ALPHA, NetworkCache
 from catanrl.seeding import derive_seed, determinism, rng_state, seed_everything, set_rng_state
-from catanrl.train import revive
+from catanrl.train import revive, widen
 from catanrl.train.dice_probe import PROBE_ROWS as DICE_PROBE_ROWS
 from catanrl.train.dice_probe import DiceProbe
 from catanrl.train.puffer import build_policy_model, check_bindable, resolve_device, starts_fresh
@@ -325,6 +358,9 @@ ALPHAZERO_OPTIONAL["record_fast_prob"] = 1.0
 #: A continued run's first launch restarts the network's dead ReLU units (the module docstring;
 #: catanrl.train.revive).
 ALPHAZERO_OPTIONAL["revive_dead_units"] = False
+#: A continued run's first launch widens the parent's network into the run's own without changing
+#: its outputs (the module docstring; catanrl.train.widen).
+ALPHAZERO_OPTIONAL["widen_from_parent"] = False
 #: The replay's search labels (value_search_blend, surprise_weight): the full search's value
 #: per slot, whether the position has one, and its policy surprise.
 SEARCH_LABELS = ("search_value", "has_search_value", "surprise")
@@ -381,6 +417,9 @@ def check_train(train: Mapping[str, Any]) -> dict[str, Any]:
     revived = train.get("revive_dead_units", ALPHAZERO_OPTIONAL["revive_dead_units"])
     if revived is not True and revived is not False:
         raise ValueError(f"train.revive_dead_units must be true or false, not {revived!r}")
+    widened = train.get("widen_from_parent", ALPHAZERO_OPTIONAL["widen_from_parent"])
+    if widened is not True and widened is not False:
+        raise ValueError(f"train.widen_from_parent must be true or false, not {widened!r}")
     for key in ("outcome_vp_coef", "outcome_turns_coef"):
         value = train.get(key, 0.0)
         if isinstance(value, bool) or not isinstance(value, (int, float)) or value < 0.0:
@@ -1726,6 +1765,9 @@ def _train(cfg: Mapping[str, Any], writer: Any, train: dict[str, Any], runtime: 
     if train.get("revive_dead_units") and (cfg.get("init_from") or {}).get("restore") != "weights+optimizer":
         raise ValueError("train.revive_dead_units restarts the dead units of a continued run at its first launch "
                          "(catanrl fork); a run that starts fresh has no replay to find them on")
+    if train.get("widen_from_parent") and (cfg.get("init_from") or {}).get("restore") != "weights+optimizer":
+        raise ValueError("train.widen_from_parent widens the parent's network at the first launch of a continued "
+                         "run (catanrl fork); a run that starts fresh has no parent to widen")
     device = resolve_device(runtime.get("device", "auto"))
     model.to(device).eval()
     optimizer = torch.optim.AdamW(model.parameters(), lr=float(train["learning_rate"]),
@@ -1746,6 +1788,7 @@ def _train(cfg: Mapping[str, Any], writer: Any, train: dict[str, Any], runtime: 
                         monitors=(cfg.get("eval") or {}).get("monitor"))
     iteration = 0
     revived: dict[str, float] = {}  # revive/*, for the first iteration's log of the launch that revived
+    widened: dict[str, float] = {}  # widen/*, the same for the launch that widened the parent's network
 
     def save() -> None:
         ref = writer.save_checkpoint(model, epoch=iteration, agent_steps=selfplay.decisions)
@@ -1763,17 +1806,42 @@ def _train(cfg: Mapping[str, Any], writer: Any, train: dict[str, Any], runtime: 
     if state is not None:
         if state.get("map_pool") != plan.pool["hash"] and not parents_state(cfg, state):
             raise RuntimeError("the map pool changed since the run started; refusing to resume")
-        model.load_state_dict(state["model"])
-        optimizer.load_state_dict(state["optimizer"])
-        # The stored state has the options it was saved under too: a continued run (catanrl fork with
-        # --set) learns at its own config's rate and weight decay, on the stored moments
-        for group in optimizer.param_groups:
-            group["lr"], group["weight_decay"] = float(train["learning_rate"]), float(train["weight_decay"])
+        narrow = None
+        if train.get("widen_from_parent") and parents_state(cfg, state):
+            # widen_from_parent: the state's weights are the parent's, a narrower network's. It is built
+            # here (its initial draws come before the RNG streams are restored below) and widened into
+            # the run's own once the replay is in place. The optimizer stays the new one built above:
+            # the parent's moments describe weights the wide network does not have
+            narrow = build_policy_model({**cfg, "model": widen.parent_spec(cfg["model"], state["model"])},
+                                        plan.dims).to(device).eval()
+            try:
+                narrow.load_state_dict(state["model"])
+            except RuntimeError as error:
+                raise RuntimeError("train.widen_from_parent: the parent's weights are not those of this run's "
+                                   "network at the parent's widths (a widened run differs from its parent in "
+                                   f"model.args.{{{', '.join(widen.WIDTHS)}}} only): {error}") from error
+        else:
+            model.load_state_dict(state["model"])
+            optimizer.load_state_dict(state["optimizer"])
+            # The stored state has the options it was saved under too: a continued run (catanrl fork with
+            # --set) learns at its own config's rate and weight decay, on the stored moments
+            for group in optimizer.param_groups:
+                group["lr"], group["weight_decay"] = float(train["learning_rate"]), float(train["weight_decay"])
         replay.restore(state["replay"])
         iteration = int(state["epoch"])
         selfplay.decisions, selfplay.games = int(state["decisions"]), int(state["games"])
+        if narrow is not None:
+            # Its own generators, as a revival's; a difference between the two networks' outputs raises
+            widening = widen.widen(narrow, model, revive.sample(replay.obs, replay.size),
+                                   seed=derive_seed(seed, "widen", iteration))
+            widened = widening.logs()
+            print(f"{writer.ref}: {widening.summary()}", flush=True)
+            narrow = None
+            if torch.device(device).type == "cuda":
+                torch.cuda.empty_cache()  # the check's float64 copies: their memory back to the card
         if train.get("revive_dead_units") and parents_state(cfg, state):
-            # revive_dead_units: the parent's network, optimizer and replay are in place and nothing of the
+            # revive_dead_units: the parent's network, optimizer and replay are in place (after a widening:
+            # the wide network and its new optimizer, which has no moments to settle) and nothing of the
             # fork's is committed. Its own generator: the RNG streams restored below never see it
             revival = revive.revive(model, optimizer, revive.sample(replay.obs, replay.size),
                                     seed=derive_seed(seed, "revive", iteration))
@@ -1872,6 +1940,9 @@ def _train(cfg: Mapping[str, Any], writer: Any, train: dict[str, Any], runtime: 
             # search ran (a re-rooted one on top of the visits it carried)
             logs["selfplay/decided"] = stats.get("decided", 0.0) / max(new, 1)
             logs["selfplay/sims_per_decision"] = stats.get("simulations", 0.0) / max(new, 1)
+        if widened:
+            logs.update(widened)
+            widened = {}
         if revived:
             logs.update(revived)
             revived = {}

@@ -420,6 +420,16 @@ def fork(ref: str, *, as_: str, overrides: Sequence[str] = ()) -> Variant:
             raw["eval"]["champion"] = parent.champion_ref
         raw["init_from"] = {"ckpt": str(target), "parts": ["actor", "critic"], "restore": "weights+optimizer"}
         cfg = resolve(raw, experiment=experiment, variant=name)
+        if (cfg.get("train") or {}).get("widen_from_parent"):
+            # train.widen_from_parent: the fork's network is the parent's with larger widths, which its
+            # first launch can only reach from these args (without the key nothing is compared here:
+            # a fork that changes model.args fails at that launch, on the parent's weights)
+            from catanrl.train import widen  # (here: the trainers import this module)
+
+            try:
+                widen.check_widths(parent.config["model"]["args"], cfg["model"]["args"])
+            except ValueError as error:
+                raise RunError(f"{experiment}/{name}: train.widen_from_parent: {error}") from None
         variant = Variant(experiment=experiment, name=name, stage=None, labels={"fork": parent.ref}, config=cfg,
                           config_hash=config_hash(cfg), depends_on=())
         _write_manifest(path, variant, source=None)
