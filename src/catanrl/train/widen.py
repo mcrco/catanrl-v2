@@ -84,7 +84,7 @@ TRUNK, GLOBAL, HEAD = WIDTHS
 SPREAD = 0.25
 #: The largest difference between the narrow and the wide network's float32 outputs on the
 #: sample. It is rounding, and grows with the outputs' size: 2p-graph-m-3 (policy logits up to
-#: 62) came out at most 1.2e-4 from itself over seven widenings (docs/experiments-implementation.md).
+#: 62) came out at most 1.4e-4 from itself over nine widenings (docs/experiments-implementation.md).
 TOLERANCE = 1e-3
 #: The same in float64 with the split weights before their rounding to float32, as a share of
 #: each raw output's largest absolute value on the chunk (at least 1).
