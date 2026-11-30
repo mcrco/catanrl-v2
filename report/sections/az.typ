@@ -1749,7 +1749,7 @@ pytest tests/test_revive.py
 
 #lead[Limits.] One row against one opponent at one search size. Two changes at once and neither helped, so they are not separated. 300 iterations is half the earlier legs' length.
 
-*Next.* Open, for Marco: four attempts to improve `2p-graph-m-3` by training it on (same recipe, wider dose, averaging, smaller steps with revived units) all land within the row's noise.
+*Next.* Four attempts to improve `2p-graph-m-3` by training it on (same recipe, wider dose, averaging, smaller steps with revived units) all land within the row's noise. Marco chose a wider net next (@exp:az-widen, @exp:az-graph-m-w384).
 
 #repro(```sh
 catanrl fork az-2p-graph-m-uniform/main+900 --as main+1200-revive --set train.iterations=2100 \
@@ -1759,4 +1759,125 @@ catanrl run az-2p-graph-m-uniform/main+1200-revive     # 300 iterations, then th
 # the dead units at the end, counted as at the launch
 python tools/revive_check.py az-2p-graph-m-uniform/main+1200-revive@e2100 \
   runs/az-2p-graph-m-uniform/main+1200-revive/trainer_state.pt --device cuda
+```)
+
+=== Widening a net without changing its outputs when a run is forked #chip("done") <exp:az-widen>
+#meta(
+  dates: "2026-11-29 07:30 – 22:10",
+  owner: "Marco (2026-11-29: \"yeah lets go with that\", on growing 2p-graph-m-3 wider); the idea came from a second opinion by Gemini; built by a subagent in a worktree, reviewed by Claude",
+  config: "train.widen_from_parent (off unless set); src/catanrl/train/widen.py; tools/widen_check.py",
+  records: (),
+)
+#tldr[A fork can now train *a wider net than its parent that starts as exactly the same player* (`train.widen_from_parent`). Every wide unit is a copy of a narrow one, and whatever read a unit reads its copies with shares of the old weight that sum to 1. The trunk can only grow by a whole multiple (192 to 384, not 288): its layers normalise across all of their channels. On `2p-graph-m-3` grown to trunk 384, heads 512 and global vector 192 (3.5M to 13.7M weights) the outputs differ by at most 1e-4, rounding only, and the best move is the same on all 8,192 positions checked. *The wide net costs 2.2 times the narrow one per iteration* on this card (244 s against 110 s), more than the 1.7 times predicted from forward times.]
+
+*Question.* Can `2p-graph-m-3` be made wider and still start where it is, so that a continued run tests width and nothing else?
+
+#lead[How.] For a width that grows from n to m units, wide unit c is a copy of narrow unit c mod n.
+- *Into a unit:* each copy gets the narrow unit's incoming weights and bias, so the copies compute the same value.
+- *Out of a unit:* a reader's weight on the narrow unit is shared among the copies. The shares sum to 1 and are drawn for every single weight (two copies: 0.5 + u and 0.5 − u, u uniform in ±0.25). With one share per unit the copies would get proportional gradients and stay copies; drawn per weight they part at the first steps.
+- *The trunk grows by a whole multiple only.* Its message-passing layers and input injections apply a LayerNorm over all trunk channels. With every channel copied the same number of times the mean and variance are unchanged; with 192 to 288 they are not, and no exact start exists. The heads and the global vector have no normalisation and can take any larger width.
+- *At a fork's first launch,* while the state is still the parent's: the run keeps the parent's replay and probe positions and gets a new optimizer (the parent's moments describe weights the wide net does not have). A resume loads the wide net as usual.
+- *Checked at the launch* on 8,192 replay positions: in float64 before the weights are rounded (bound 1e-9 of each output's scale) and in float32 (bound 1e-3); above either, the launch stops.
+- A config without the key keeps its hash. With `train.revive_dead_units` too, the dead units are restarted after the widening (@exp:az-revive).
+
+#lead[On `2p-graph-m-3`.] To trunk 384, global vector 192, heads 512: 3,483,177 to 13,671,305 weights, on 8,192 of the 500,000 replay positions.
+#figure(
+  btable(
+    columns: (1fr, auto, auto),
+    align: (left, right, right),
+    header: ([Output], [Largest difference, float32], [Float64, share of scale]),
+    [Policy logits (up to 62)], [9.5e-5], [4.8e-15],
+    [Value logits], [4.8e-5], [3.0e-15],
+    [Outcome head], [7.2e-7], [1.0e-15],
+    [Soft policy logits], [2.1e-5], [1.0e-14],
+  ),
+  caption: [Narrow against wide. The best move is the same on all 8,192 positions. Eight more widenings (four other seeds, and the widths 192/192/512, 576/96/256 and 384/150/300) give the same picture: at most 1.4e-4 in float32.],
+) <tab:az-widen-check>
+- *The half-precision kernels are no worse on the wide net:* against its own PyTorch module, logit gap 4.0e-2 (narrow 4.5e-2), same best move on 99.96% (narrow 99.96%), no chunk fell back to float32. The kernels build per trunk width; 384 needed no change.
+- *Dead units double* (1,237 to 2,474): a copy of a dead unit is dead.
+
+#lead[Cost.] Forward and learning-step times are for random-weight nets; the iteration times are 10 real iterations each, forked from `2p-graph-m-3` in a scratch runs directory with the revive leg's settings (median of iterations 4 to 10).
+#figure(
+  btable(
+    columns: (1fr, auto, auto, auto, auto, auto),
+    align: (left, right, right, right, right, right),
+    header: ([Trunk / global / heads], [Weights], [Forward, 512 rows], [Learning step], [Iteration], [GPU memory]),
+    [192 / 96 / 256 (today)], [3.5M], [10.1 ms], [96 ms], [109.9 s], [],
+    [192 / 192 / 512], [6.8M], [11.7 ms], [127 ms], [127.7 s], [4.0 GB],
+    [288 / 192 / 512 (no exact start)], [9.9M], [19.1 ms], [197 ms], [not run], [],
+    [384 / 192 / 512], [13.7M], [24.3 ms], [251 ms], [244.3 s], [5.9 GB],
+  ),
+  caption: [RTX 2070 Super. Forward: one replay of the half-precision kernels. Learning step: forward, backward and AdamW on 512 rows in float32. GPU memory: the peak, reached in the learning steps. The narrow net's iteration time is the revive leg's first ten.],
+) <tab:az-widen-cost>
+- *The prediction was too low.* From the forward times (2.4 times) and the CPU's share of an iteration (61 s of 113 s; @exp:az-gpu-profile) I predicted 188 s for trunk 384. Measured: 244 s, 224 s of it self-play. Leaves per second fell from 47,800 to 21,900.
+- *Widening only the heads and the global vector is cheap:* 16% more per iteration for twice the weights.
+
+#lead[Limits.]
+- Only the graph net on a shared trunk without an aux head.
+- The first learning steps run on a new optimizer, as in any run started from another net's weights.
+- The float32 difference (1e-4) is rounding of the shared weights, below the half-precision kernels' own error.
+
+*Used* by `az-2p-graph-m-uniform/main+1350-w384` (@exp:az-graph-m-w384).
+
+#repro(```sh
+# the check alone, on 2p-graph-m-3 (writes nothing)
+python tools/widen_check.py runs/az-2p-graph-m-uniform/main+900/checkpoints/e001800.pt \
+  runs/az-2p-graph-m-uniform/main+900/trainer_state.pt \
+  --hidden 384 --global-hidden 192 --head-hidden 512 --device cuda
+# in a run
+catanrl fork RUN --as NAME --set model.args.hidden=384 --set model.args.global_hidden=192 \
+  --set model.args.head_hidden=512 --set train.widen_from_parent=true
+pytest tests/test_widen.py
+```)
+
+=== A leg from `2p-graph-m-3` grown to twice the width: `az-2p-graph-m-uniform/main+1350-w384` #chip("running") <exp:az-graph-m-w384>
+#meta(
+  dates: "2026-11-29 22:15 – (self-play should end about 06:00 on 2026-12-01, the row about 09:00)",
+  owner: "Marco (2026-11-29: \"yeah lets go with that\" on the wider net, and \"i apporve the 31 hr for 384\"); widening was among the options of a second opinion by Gemini",
+  config: "fork of az-2p-graph-m-uniform/main+900 at iteration 1,800; config hash bd1abcbb",
+  wandb: (("az-2p-graph-m-uniform-main-1350-w384-bd1abcbb", "az-2p-graph-m-uniform/main+1350-w384"),),
+  records: ("00823d23",),
+)
+#tldr[Four ways of training `2p-graph-m-3` on left it where it was. This leg changes the net instead: *`2p-graph-m-3` grown to twice the width* (trunk 384, heads 512, global vector 192; 13.7M weights against 3.5M), starting as exactly the same player (@exp:az-widen), with its dead units restarted. 450 iterations at leg three's settings, about 31 h. Running; the first iterations are at the parent's level.]
+
+*Question.* Is `2p-graph-m-3` held back by its width: does the same training make a wider copy of it stronger in the search?
+
+#lead[Setup.] A fork of `2p-graph-m-3` (iteration 1,800) with its replay of 500,000 positions, to iteration 2,250. The recipe is leg three's (@exp:az-graph-m-deeper): learning rate 5e-5, 1,600-sim recorded searches on a tenth of the moves, 64 learning steps of 512 rows per iteration, 4,096 training boards, weight decay 1e-4.
+- *Widened at the launch.* The log: "widened the parent's network (hidden 192 -> 384, global_hidden 96 -> 192, head_hidden 256 -> 512; 3,483,177 -> 13,671,305 parameters) on 8192 replay positions: largest output difference 1.0e-04 in float32, 1.0e-14 of the scale in float64, the same best move on 100.00%".
+- *Dead units restarted* after it: "revived 2474 dead units on 8192 replay positions (inputs 350, policy 526, value 240, outcome 368, soft_policy 990); largest output change 0.0e+00".
+- *A new optimizer* (the widening's).
+- *450 iterations, not 600.* Marco approved 31 h on a predicted 188 s an iteration; the measured time is 244 s, so 600 iterations would take 41 h. 450 fit the approved time. A fork can add the other 150.
+- *Three changes at once* (bundle first): width, revived units, a new optimizer. Leg three (same recipe, narrow net, 600 iterations: 69.00%) and the revive leg are the nearest controls.
+
+#lead[Eval.] One standard row at the end, run by the run itself: the 1,024-sim search on the half-precision kernels, two search groups, against fr3's fair raw bot on the lineage's 2,000 held-out games, paired by game with `2p-graph-m-3`'s row (`00823d23`, 70.10%). #sym.plus.minus 2.0 pp; a paired difference of about 2.7 pp is detectable. No in-run selects.
+
+#lead[Planned cost.] About 244 s an iteration, so 30.5 h of self-play and learning. The row on the wide net is not yet timed: about 3 h if it slows as self-play did (82 minutes on the narrow net). About 9% of the wall-clock is evaluation. Local GPU, no rented time.
+
+#lead[First iterations.] The games are leg three's (same seed and start):
+#figure(
+  btable(
+    columns: (1fr, auto, auto),
+    align: (left, right, right),
+    header: ([Iterations 1,802 to 1,804], [Leg three (narrow)], [This leg]),
+    [Seconds per iteration], [113.8], [241.3],
+    [Value loss], [0.4949], [0.4949],
+    [Policy loss], [0.3809], [0.3858],
+    [Soft policy loss], [1.1587], [1.1605],
+    [Agreement with the iteration-900 net], [82.9%], [82.3%],
+    [Truncated games], [0], [0],
+    [Positions answered from the cache], [20.7%], [20.6%],
+  ),
+  caption: [Means over three iterations. The first iteration of a launch is slower (298 s) and left out.],
+) <tab:az-graph-m-w384-start>
+- *Healthy:* no truncated games, value loss where the parent left it, policy entropy 0.37. The policy loss starts 0.005 above leg three's on the same games (the restarted units and the new optimizer).
+- *Memory:* 2.2 GB of the card in self-play. The box had 8 GB of RAM free at iteration 4; the timing runs' low was 4.4 GB at a state save, and the launcher stops the run under 3 GB.
+
+*Next.* The row, paired with `00823d23`.
+
+#repro(```sh
+catanrl fork az-2p-graph-m-uniform/main+900 --as main+1350-w384 --set train.iterations=2250 \
+  --set model.args.hidden=384 --set model.args.global_hidden=192 --set model.args.head_hidden=512 \
+  --set train.widen_from_parent=true --set train.revive_dead_units=true \
+  --set 'eval.final=[{suite: {name: heldout-2p-fr, boards: 1000}, lineup: ["MCTS:ckpt=az-2p-graph-m-uniform/main+1350-w384@latest:sims=1024:dets=1:pending=64:reuse=true:transpositions=true:kernels=fused16:groups=2", "BELIEF:ckpt=ppo-2p-fr3/full@e4350#43eca7ffdd41:worlds=16"]}]'
+catanrl run az-2p-graph-m-uniform/main+1350-w384     # 450 iterations, then the row
 ```)
