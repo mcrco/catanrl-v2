@@ -591,7 +591,9 @@ class MctsAgent(NativeAgent):
             self._search(pools, stop)
             if stop is not None:
                 self.counters["cut"] += sum(not pool.done(sid) for pool, sid in zip(pools, ids))
-            choices = [int(pool.select(sid, self.temperature)) for pool, sid in zip(pools, ids)]
+            choices = [self._allowed(pool, sid, int(pool.select(sid, self.temperature)),
+                                     None if masks is None else masks[i])
+                       for i, (pool, sid) in enumerate(zip(pools, ids))]
             self.counters["decisions"] += len(ids)
             for pool, sid in zip(pools, ids):
                 self._record(pool.stats(sid))
@@ -613,6 +615,26 @@ class MctsAgent(NativeAgent):
             self._live.clear()
             self._started.clear()
             raise
+
+    def _allowed(self, pool: cpp.SearchPool, sid: int, choice: int, mask: np.ndarray | None) -> int:
+        """The search's ``choice`` if the caller's ``mask`` allows it, which is every time the
+        mask is the game's own legal actions (the harness). A caller that allows fewer (the
+        OpenHex bridge leaves out the one-card Year of Plenty of a short bank, no move there)
+        gets the most visited of the root actions it allows (the first of equals), or with none
+        of them visited the one with the largest root prior; ``counters['masked']`` counts
+        these. The search itself runs on the game as it is. A mask that allows nothing, or is
+        not over the pool's actions, leaves the choice alone."""
+        if mask is None:
+            return choice
+        allowed = np.asarray(mask).reshape(-1) > 0
+        if len(allowed) != int(pool.action_size) or allowed[choice] or not allowed.any():
+            return choice
+        self.counters["masked"] += 1
+        visits = np.where(allowed, pool.visits(sid).astype(np.float64), -1.0)
+        if visits.max() > 0:
+            return int(np.argmax(visits))
+        priors = np.asarray(pool.root_priors(sid), dtype=np.float64).reshape(-1, len(allowed)).sum(axis=0)
+        return int(np.argmax(np.where(allowed, priors, -1.0)))
 
     @property
     def _pools(self) -> Sequence[cpp.SearchPool]:
