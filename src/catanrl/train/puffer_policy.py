@@ -272,14 +272,28 @@ class PufferPolicy(nn.Module):
 
     # ------------------------------------------------------------ training
 
+    def acted(self, observations: torch.Tensor) -> torch.Tensor:
+        """bool [segments, horizon]: the stored steps whose row acted (waiting, bot and padded
+        rows have one legal no-op)."""
+        return observations[..., self.model.mask_offset + self.model.noop] == 0
+
     def acting_mask(self, observations: torch.Tensor) -> torch.Tensor:
-        """PuffeRL's hook: bool [segments, horizon], the stored steps whose row acted.
+        """PuffeRL's hook: bool [segments, horizon], the stored steps that train the policy.
 
         Only those weigh in the advantage normalization, the prioritized
         sampling and the means of the policy loss, entropy, KL and clip
-        fraction (waiting, bot and padded rows have one legal no-op).
+        fraction: the steps whose row acted (:meth:`acted`), but for a
+        segment's last step. PufferLib's advantages run from step horizon - 2
+        down (``puff_advantage_row``: a step's advantage reads the next
+        step's reward and value, and the last step has no next one in the
+        segment), so the last step's advantage is the buffer's zero, not an
+        estimate: weighed in, it entered the normalization as a zero and the
+        policy loss as ``-mean / std`` times its ratio. :meth:`value_loss`
+        leaves the same step out of the value loss.
         """
-        return observations[..., self.model.mask_offset + self.model.noop] == 0
+        mask = self.acted(observations)
+        mask[..., -1] = False
+        return mask
 
     def forward(self, observations: torch.Tensor, state=None):
         if self.recurrent:
