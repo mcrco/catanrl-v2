@@ -42,7 +42,8 @@ its ``train.soft_policy_coef`` / ``soft_policy_temperature`` with the optional
 ``decided_fast_sims`` and ``train.record_fast_prob`` (:func:`check_alphazero_kata`),
 and its ``train.revive_dead_units`` (a continued run's first launch restarts the network's
 dead ReLU units: :mod:`catanrl.train.revive`) and ``train.widen_from_parent`` (a continued
-run's first launch widens the parent's network into its own: :mod:`catanrl.train.widen`).
+run's first launch widens the parent's network into its own: :mod:`catanrl.train.widen`),
+and its ``train.weight_decay_matrices_only`` (weight decay on the weight matrices only).
 ``runtime.search_groups`` is optional too (``runtime`` is not hashed; unset,
 the AlphaZero trainer takes its default), and ``runtime.eval_cache_mb`` (unset:
 self-play's searches have no evaluation cache). So is ``obs.dice_state``
@@ -180,6 +181,9 @@ TRAIN_OPTIONAL["alphazero"]["revive_dead_units"] = False
 #: ``widen_from_parent`` (AlphaZero): the first launch of a continued run (catanrl fork) whose
 #: graph network is wider than its parent's starts it as the parent's function (catanrl.train.widen).
 TRAIN_OPTIONAL["alphazero"]["widen_from_parent"] = False
+#: ``weight_decay_matrices_only`` (AlphaZero): ``weight_decay`` on the parameters of two or more
+#: dimensions only; biases, LayerNorm weights and other vectors get none (alphazero.build_optimizer).
+TRAIN_OPTIONAL["alphazero"]["weight_decay_matrices_only"] = False
 RESTORE = ("weights", "weights+optimizer")
 #: Execution keys: set by the runner from ``runtime``, never under ``train``.
 EXECUTION_KEYS = {"device", "seed", "data_dir", "compile", "compile_mode", "cpu_offload", "torch_deterministic",
@@ -467,6 +471,7 @@ def _check_train(train: Any) -> dict:
         _check_alphazero_reuse(out)
         _check_alphazero_revive(out)
         _check_alphazero_widen(out)
+        _check_alphazero_decay(out)
         _check_alphazero_root(out)
         _check_alphazero_outcome(out)
     if algo == "distill":
@@ -535,6 +540,13 @@ def _check_alphazero_widen(train: Mapping[str, Any]) -> None:
         raise ConfigError(f"train.widen_from_parent: expected bool, got {type(widen).__name__}")
 
 
+def _check_alphazero_decay(train: Mapping[str, Any]) -> None:
+    """train.weight_decay_matrices_only (optional, hashed when true): a bool."""
+    matrices = train.get("weight_decay_matrices_only", False)
+    if not isinstance(matrices, bool):
+        raise ConfigError(f"train.weight_decay_matrices_only: expected bool, got {type(matrices).__name__}")
+
+
 def _check_alphazero_root(train: dict) -> None:
     """train.forced_playouts / root_policy_temperature (optional, hashed when set): alphazero's
     check_root_exploration, at resolution; kept as floats."""
@@ -594,15 +606,17 @@ def _check_alphazero_targets(train: Mapping[str, Any], base: Mapping[str, Any]) 
     the trainer's come only after the run dir exists, and its failed folder then holds the variant."""
     if train["root"] not in ("puct", "gumbel"):
         raise ConfigError(f"train.root must be puct or gumbel, not {train['root']!r}")
-    if train["policy_target"] not in ("engine", "gumbel", "pruned"):
-        raise ConfigError(f"train.policy_target must be engine, gumbel or pruned, not {train['policy_target']!r}")
+    pruned = ("pruned", "pruned_keep_better")  # alphazero.PRUNED_TARGETS
+    if train["policy_target"] not in ("engine", "gumbel", *pruned):
+        raise ConfigError("train.policy_target must be engine, gumbel, pruned or pruned_keep_better, not "
+                          f"{train['policy_target']!r}")
     if train["policy_target"] == "gumbel" and train["root"] != "gumbel":
         raise ConfigError("train.policy_target: gumbel rebuilds a Gumbel root's improved policy; a PUCT root's "
                           "target is its visits (policy_target: engine or pruned)")
-    if train["policy_target"] == "pruned" and train["root"] != "puct":
+    if train["policy_target"] in pruned and train["root"] != "puct":
         raise ConfigError("train.policy_target: pruned prunes a PUCT root's visits by its PUCT scores; a Gumbel "
                           "root's target is its improved policy (policy_target: engine or gumbel)")
-    if train["policy_target"] == "pruned" and train["dets"] > 1:
+    if train["policy_target"] in pruned and train["dets"] > 1:
         raise ConfigError("train.policy_target: pruned reads one root world's prior, visits and Q; with dets > 1 "
                           "every world's tree runs PUCT on its own and the pool reports their sums (dets 0 or 1)")
     if not (train["target_c_visit"] >= 0.0 and train["target_c_scale"] >= 0.0):

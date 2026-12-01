@@ -375,7 +375,7 @@ def test_a_knight_that_wins_by_largest_army_is_played(monkeypatch):
     seat = OpenHexSeat(_native(), "fixture", game, "red")
     seat.feed(_redacted(game["events"], "red"))
     knight = next(a for a in seat.replay.game.playable_actions if a.action_type.name == "PLAY_KNIGHT_CARD")
-    monkeypatch.setattr(seat, "_choose", lambda game, tracker, share=1: knight)
+    monkeypatch.setattr(seat, "_choose", lambda game, tracker, share=1, reserve=0.0: knight)
     plan = seat.plan({"currentPlayer": "red", "pendingAction": {"type": "rollDice"}})
     assert [a["type"] for a in plan.actions] == ["playKnight"] and plan.actions[0]["location"]
     seat.feed([{"seq": 330, "event": {"type": "knightPlayed", "player": "red", "hex": plan.actions[0]["location"]}},
@@ -391,7 +391,7 @@ def test_before_the_roll_the_seat_decides_between_the_roll_and_a_development_car
     legal = list(seat.replay.game.playable_actions)
     assert {a.action_type.name for a in legal} == {"ROLL", "PLAY_KNIGHT_CARD"}
     roll = next(a for a in legal if a.action_type.name == "ROLL")
-    monkeypatch.setattr(seat, "_choose", lambda game, tracker, share=1: roll)
+    monkeypatch.setattr(seat, "_choose", lambda game, tracker, share=1, reserve=0.0: roll)
     plan = seat.plan({"currentPlayer": "red", "pendingAction": {"type": "rollDice"}})
     assert plan.actions == [{"type": "rollDice"}] and not plan.trade
     seat.close()
@@ -410,7 +410,7 @@ def test_a_seat_that_leaves_is_followed_and_the_next_seat_plays(monkeypatch):
     assert sum(replay.player(3).resources) == 0
     assert replay.current_player_index == 0 and not seat.over
     roll = next(a for a in replay.playable_actions if a.action_type.name == "ROLL")
-    monkeypatch.setattr(seat, "_choose", lambda game, tracker, share=1: roll)
+    monkeypatch.setattr(seat, "_choose", lambda game, tracker, share=1, reserve=0.0: roll)
     plan = seat.plan({"currentPlayer": "red", "pendingAction": {"type": "rollDice"}})
     assert plan.actions == [{"type": "rollDice"}]
     # The game as it went: red is taken out too (a 7 rolled and the robber moved for it), and the

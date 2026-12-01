@@ -48,6 +48,7 @@ from catanrl.checkpoint import Checkpoint
 from catanrl.models.rows import MASKED_LOGIT
 from catanrl.runs import load_checkpoint
 from catanrl.train import revive
+from catanrl.train.alphazero import load_optimizer_state
 
 
 def note(message: str) -> None:
@@ -133,7 +134,7 @@ def main(argv: list[str] | None = None) -> int:
     optimizer = None
     if theirs and "optimizer" in state:
         optimizer = torch.optim.AdamW(revived.parameters())
-        optimizer.load_state_dict(state["optimizer"])
+        load_optimizer_state(optimizer, state["optimizer"], revived)  # either grouping of the state
     del state, replay
     note("counting the dead units")
     before = revive.dead_units(model, obs)

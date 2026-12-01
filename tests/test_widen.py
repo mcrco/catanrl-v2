@@ -599,6 +599,34 @@ def test_widening_composes_with_reviving_the_dead_units(monkeypatch):
     assert row["revive/inputs"] >= 2 * killed and row["revive/max_output_diff"] <= rv.TOLERANCE
 
 
+def test_a_widened_fork_with_matrices_only_decay_starts_its_two_group_optimizer_fresh(monkeypatch):
+    """train.weight_decay_matrices_only on a widening fork (and a revival after it): the parent's
+    one-group optimizer state is not loaded (its moments are a narrower network's), the fork's
+    fresh optimizer has the two groups, and the run trains and stores them."""
+    parent()
+    child = runs.fork("azt/t", as_="t+decay", overrides=[
+        *WIDE, "train.iterations=2", "train.widen_from_parent=true", "train.revive_dead_units=true",
+        "train.weight_decay=0.01", "train.weight_decay_matrices_only=true"])
+    path = runs.runs_root() / "azt" / "t+decay"
+    assert len(torch.load(path / "fork_state.pt", weights_only=False)["optimizer"]["param_groups"]) == 1
+    seen = []
+    real = rv.revive
+
+    def revive(model, optimizer, obs, *, seed):
+        seen.append(([(len(g["params"]), g["weight_decay"]) for g in optimizer.param_groups],
+                     len(optimizer.state_dict()["state"]),
+                     [sum(p.ndim >= 2 for p in model.parameters()), sum(p.ndim < 2 for p in model.parameters())]))
+        return real(model, optimizer, obs, seed=seed)
+
+    monkeypatch.setattr(rv, "revive", revive)
+    assert run(child).status == "finished"
+    ((groups, moments, (matrices, vectors)),) = seen
+    assert groups == [(matrices, 0.01), (vectors, 0.0)] and moments == 0  # fresh, and grouped
+    stored = torch.load(path / "trainer_state.pt", weights_only=False)["optimizer"]
+    assert [(len(g["params"]), g["weight_decay"]) for g in stored["param_groups"]] == groups
+    assert {int(entry["step"]) for entry in stored["state"].values()} == {TRAIN["updates_per_iteration"]}
+
+
 # ---------------------------------------------------------------- tools/widen_check.py
 
 

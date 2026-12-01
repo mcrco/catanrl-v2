@@ -388,7 +388,7 @@ class CatanPuffeRL(pufferl.PuffeRL):
             logits, _ = self.policy(rows, state)
             _, logprob, _ = pufferl.pufferlib.pytorch.sample_logits(logits, action=actions)
             logratio = logprob.reshape(stored.shape) - stored
-            acting = self.uncompiled_policy.acting_mask(obs)
+            acting = self.uncompiled_policy.acted(obs)  # every acting step: the probe reads no advantage
             gap = logratio[acting].abs()
             kl = ((logratio.exp() - 1.0) - logratio)[acting]
         if not gap.numel():

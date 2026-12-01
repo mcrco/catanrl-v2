@@ -69,7 +69,7 @@ def test_alphazero_policy_targets_are_refused_at_resolution(tmp_path):
     pruned = {**az, "policy_target": "pruned", "root": "puct"}
     assert load_plan(write(tmp_path, train=pruned)).variants[0].config["train"]["policy_target"] == "pruned"
     for bad, match in (({"root": "mcts"}, "puct or gumbel"),
-                       ({"policy_target": "visits"}, "engine, gumbel or pruned"),
+                       ({"policy_target": "visits"}, "engine, gumbel, pruned or pruned_keep_better"),
                        ({"policy_target": "gumbel", "root": "puct"}, "Gumbel root's improved policy; a PUCT"),
                        ({"policy_target": "pruned"}, "PUCT root's visits"),  # the default root is gumbel
                        ({**pruned, "dets": 2}, "dets 0 or 1"),

@@ -80,7 +80,11 @@
    forced (:func:`pruned_visits`): an action keeps the visits its value
    earns under the network's own prior, so the noise (and the root policy
    temperature and the forced playouts) still shapes the search and the move
-   played but is not taught back to the network. With ``reuse``
+   played but is not taught back to the network. ``policy_target:
+   pruned_keep_better`` is the same except that an action whose value is at
+   least the most visited action's is never cut (under ``pruned`` a move the
+   search found better than the network's favourite, on a tiny prior, can
+   lose all its visits). With ``reuse``
    a target counts every visit of its root, carried and new, and the pruned
    one reads the prior from the tree (``SearchPool.root_priors``).
    Value: each seat's outcome, seat-relative like the value head (slot k =
@@ -96,8 +100,15 @@
 4. **Learning.** ``updates_per_iteration`` Adam(W) steps on minibatches:
    cross-entropy of the network's policy to the policy targets plus
    ``value_coef`` times each seated slot's binary cross-entropy to the value
-   targets, weight decay as L2. The network is any ``build_model`` network,
-   so PPO and DAgger checkpoints warm-start it through ``init_from``.
+   targets, with AdamW's weight decay: decoupled from the loss, a step
+   multiplies a weight by ``1 - learning_rate * weight_decay`` (at 5e-5 and
+   1e-4 that is 5e-9 a step: next to none). It applies to every parameter;
+   with ``weight_decay_matrices_only`` (optional) to the parameters of two or
+   more dimensions only, so biases, LayerNorm weights and other vectors are
+   not decayed (:func:`build_optimizer`; a continued run may set or drop the
+   key, and keeps the stored moments: :func:`load_optimizer_state`). The
+   network is any ``build_model`` network, so PPO and DAgger checkpoints
+   warm-start it through ``init_from``.
 
 Checkpoints, select evals and ``best`` follow ``train_ppo`` (one epoch = one
 iteration). A resume restores the weights, optimizer, replay buffer, counters
@@ -361,6 +372,12 @@ ALPHAZERO_OPTIONAL["revive_dead_units"] = False
 #: A continued run's first launch widens the parent's network into the run's own without changing
 #: its outputs (the module docstring; catanrl.train.widen).
 ALPHAZERO_OPTIONAL["widen_from_parent"] = False
+#: ``weight_decay`` on the weight matrices only (parameters of two or more dimensions); biases,
+#: LayerNorm weights and every other vector get none (:func:`build_optimizer`).
+ALPHAZERO_OPTIONAL["weight_decay_matrices_only"] = False
+#: The values of ``policy_target`` that prune a PUCT root's visits (:func:`pruned_visits`);
+#: ``pruned_keep_better`` never cuts an action whose value is at least the most visited one's.
+PRUNED_TARGETS = ("pruned", "pruned_keep_better")
 #: The replay's search labels (value_search_blend, surprise_weight): the full search's value
 #: per slot, whether the position has one, and its policy surprise.
 SEARCH_LABELS = ("search_value", "has_search_value", "surprise")
@@ -385,15 +402,16 @@ def check_train(train: Mapping[str, Any]) -> dict[str, Any]:
         raise ValueError("train.pending and train.fast_pending count a search's leaves per network round (>= 1)")
     if train["kernels"] not in ("torch", "fused", "fused16"):
         raise ValueError(f"train.kernels must be torch, fused or fused16, not {train['kernels']!r}")
-    if train["policy_target"] not in ("engine", "gumbel", "pruned"):
-        raise ValueError(f"train.policy_target must be engine, gumbel or pruned, not {train['policy_target']!r}")
+    if train["policy_target"] not in ("engine", "gumbel", *PRUNED_TARGETS):
+        raise ValueError("train.policy_target must be engine, gumbel, pruned or pruned_keep_better, not "
+                         f"{train['policy_target']!r}")
     if train["policy_target"] == "gumbel" and train["root"] != "gumbel":
         raise ValueError("train.policy_target: gumbel rebuilds a Gumbel root's improved policy; a PUCT root's "
                          "target is its visits (policy_target: engine or pruned)")
-    if train["policy_target"] == "pruned" and train["root"] != "puct":
+    if train["policy_target"] in PRUNED_TARGETS and train["root"] != "puct":
         raise ValueError("train.policy_target: pruned prunes a PUCT root's visits by its PUCT scores; a Gumbel "
                          "root's target is its improved policy (policy_target: engine or gumbel)")
-    if train["policy_target"] == "pruned" and int(train["dets"]) > 1:
+    if train["policy_target"] in PRUNED_TARGETS and int(train["dets"]) > 1:
         raise ValueError("train.policy_target: pruned reads one root world's prior, visits and Q; with dets > 1 "
                          "every world's tree runs PUCT on its own and the pool reports their sums (dets 0 or 1)")
     if not (float(train["target_c_visit"]) >= 0.0 and float(train["target_c_scale"]) >= 0.0):
@@ -420,6 +438,9 @@ def check_train(train: Mapping[str, Any]) -> dict[str, Any]:
     widened = train.get("widen_from_parent", ALPHAZERO_OPTIONAL["widen_from_parent"])
     if widened is not True and widened is not False:
         raise ValueError(f"train.widen_from_parent must be true or false, not {widened!r}")
+    matrices = train.get("weight_decay_matrices_only", ALPHAZERO_OPTIONAL["weight_decay_matrices_only"])
+    if matrices is not True and matrices is not False:
+        raise ValueError(f"train.weight_decay_matrices_only must be true or false, not {matrices!r}")
     for key in ("outcome_vp_coef", "outcome_turns_coef"):
         value = train.get(key, 0.0)
         if isinstance(value, bool) or not isinstance(value, (int, float)) or value < 0.0:
@@ -555,7 +576,7 @@ def gumbel_target(logits: np.ndarray, legal: np.ndarray, visits: np.ndarray, q: 
 
 
 def pruned_visits(logits: np.ndarray, legal: np.ndarray, visits: np.ndarray, q: np.ndarray, *,
-                  c_puct: float) -> np.ndarray:
+                  c_puct: float, keep_better: bool = False) -> np.ndarray:
     """A searched PUCT root's visit counts without the visits its Dirichlet noise forced, over
     the codec's index space (float64 [A], zero off ``legal``); ``policy_target: pruned``'s
     target is their distribution. The idea is KataGo's pruning of forced playouts from its
@@ -582,6 +603,12 @@ def pruned_visits(logits: np.ndarray, legal: np.ndarray, visits: np.ndarray, q: 
     * ``legal``: the root's actions (bool [A]); ``visits`` and ``q``: the pool's
       ``visits(id)`` and ``q(id)`` (NaN where unvisited, never read there).
     * ``c_puct``: the search's (``SearchConfig.c_puct``, engine units).
+    * ``keep_better`` (``policy_target: pruned_keep_better``): an action whose Q is at least
+      the most visited action's Q keeps its visits whatever its prior. Without it such an
+      action is cut like any other while its Q is below the bar S, which lies above the most
+      visited action's Q by that action's exploration term: a move the search found to be
+      better than the one the network preferred, on a small prior, loses the visits that say
+      so. With no such action the two rules agree.
 
     A root without a visit gives zeros, as the engine's target does. The arithmetic is float64.
     """
@@ -604,6 +631,9 @@ def pruned_visits(logits: np.ndarray, legal: np.ndarray, visits: np.ndarray, q: 
         earned = np.ceil(np.maximum(exploration * prior / gap - 1.0, 0.0))
     cut = (gap > 0.0) & (earned < n)
     cut[best] = False
+    if keep_better:  # NaN (unvisited) compares false, and such an action has no visits to keep
+        with np.errstate(invalid="ignore"):
+            cut &= ~(values >= values[best])
     kept[edges] = np.where(cut & (earned > 1.0), earned, np.where(cut, 0.0, n))
     return kept
 
@@ -997,15 +1027,22 @@ class SelfPlay:
         self.decided_options = {**self.options[1], "simulations": int(train.get("decided_fast_sims", 0))
                                 or int(train["fast_sims"])}
         #: policy_target: gumbel's sigma constants (None: the engine's target, or the pruned one).
+        #: policy_target: pruned_keep_better (pruned_visits' keep_better).
+        self.keep_better = train["policy_target"] == "pruned_keep_better"
         self.sigma = None if train["policy_target"] != "gumbel" else {
             "c_visit": float(train["target_c_visit"]), "c_scale": float(train["target_c_scale"]),
             "rescale": bool(train["target_rescale"]), "prior_temperature": float(train["target_prior_temperature"])}
         self.mask = slice(model.mask_offset, model.mask_offset + model.num_actions)
         self.pending: list[list[_Pending]] = [[] for _ in range(num_envs)]
         #: The outcome head's labels are recorded (model.args.outcome), and the games each env
-        #: has finished as this object saw them (against VecEnv.last_outcome's count).
+        #: has finished as this object saw them (against VecEnv.last_outcome's count; the reset
+        #: itself finishes none unless a game ends before any seat has a choice).
         self.outcome = bool(getattr(model, "outcome", False))
-        self.finished = np.zeros(num_envs, dtype=np.int64)
+        self.finished = np.array([int(self.vec.last_outcome(env)["games"]) for env in range(num_envs)],
+                                 dtype=np.int64)
+        #: Games whose rows were not filed: more than one game of their env ended in the step
+        #: (_finish), so the step's rewards do not say who won which.
+        self.unattributed = 0
         self.ply = np.zeros(num_envs, dtype=np.int64)
         self.decisions = 0
         self.games = 0
@@ -1168,7 +1205,8 @@ class SelfPlay:
                                                    **self.sigma).astype(np.float16)
                         else:  # policy_target: pruned, at the c_puct the search scored its edges with
                             visits = pool.visits(sid)
-                            kept = pruned_visits(logits, legal, visits, pool.q(sid), c_puct=pool.config.c_puct)
+                            kept = pruned_visits(logits, legal, visits, pool.q(sid), c_puct=pool.config.c_puct,
+                                                 keep_better=self.keep_better)
                             policy = (kept / max(kept.sum(), 1.0)).astype(np.float16)
                             total = float(visits[legal].sum())
                             pruned.append(1.0 - kept.sum() / total if total else 0.0)
@@ -1236,13 +1274,22 @@ class SelfPlay:
         """``VecEnv.last_outcome`` of the game ``env`` just finished, with ``known``: its end
         labels that game's positions. Not when the game was cut at the turn limit (no winner,
         no end to count turns to), nor when it is not the one game the env finished since the
-        last terminal seen here."""
+        last terminal seen here. ``several``: the env finished more than one since then."""
         last = dict(self.vec.last_outcome(env))
-        last["known"] = not last["truncated"] and int(last["games"]) == int(self.finished[env]) + 1
+        ended = int(last["games"]) - int(self.finished[env])
+        last["known"] = not last["truncated"] and ended == 1
+        last["several"] = ended > 1
         self.finished[env] = int(last["games"])
         return last
 
     def _finish(self, replay: ReplayBuffer) -> None:
+        """File the rows of the games that ended in the last ``VecEnv.step``: their value targets
+        from the step's rewards (the winner's row has 1). The VecEnv plays on after a game ends
+        until a seat has a choice, so a game in which no seat ever has one (a crowded map that
+        leaves no open node, beside bot seats) ends in the same step, and the step's rewards
+        then hold every such game's winner: the rows of the game that was under way cannot be
+        told a winner, and are dropped (``unattributed`` counts them) rather than labelled with
+        another game's. No standard map ends a game before its first placement."""
         b = self.buffers
         players = self.players
         for env in np.flatnonzero(b["terminals"].reshape(-1, players)[:, 0]):
@@ -1254,8 +1301,13 @@ class SelfPlay:
             if int(env) in self.trees:  # reuse: the game is over (won or truncated) and reset
                 pool, sid, _, _ = self.trees.pop(int(env))
                 pool.remove(sid)
-            last = self._last_outcome(int(env)) if self.outcome else None
+            last = self._last_outcome(int(env))
             if not rows:
+                continue
+            if last["several"]:
+                self.unattributed += 1
+                print(f"self-play: env {int(env)} ended more than one game in a step; the {len(rows)} positions of "
+                      f"the first are not filed ({self.unattributed} such games so far)", flush=True)
                 continue
             rewards = b["rewards"][env * players : (env + 1) * players]
             winner = int(np.argmax(rewards)) if rewards.max() > 0 else None
@@ -1268,7 +1320,7 @@ class SelfPlay:
                 np.array([r.policy is not None for r in rows]),
                 np.stack([t for t, _ in targets]),
                 np.stack([p for _, p in targets]),
-                outcome_labels(rows, last, players) if last is not None else None,
+                outcome_labels(rows, last, players) if self.outcome else None,
                 search_labels(rows, players) if self.search else None,
             )
 
@@ -1719,6 +1771,73 @@ class Monitors:
 # ---------------------------------------------------------------- the loop
 
 
+def _decay_layout(model: torch.nn.Module, groups: int) -> list[list[int]]:
+    """The positions in ``model.parameters()`` of each parameter group of the trainer's AdamW:
+    one group of all of them, or (``weight_decay_matrices_only``) the parameters of two or more
+    dimensions, then the rest."""
+    dims = [parameter.ndim for parameter in model.parameters()]
+    if groups == 1:
+        return [list(range(len(dims)))]
+    if groups == 2:
+        return [[i for i, d in enumerate(dims) if d >= 2], [i for i, d in enumerate(dims) if d < 2]]
+    raise RuntimeError(f"the trainer's optimizer has one parameter group or two (train.weight_decay_matrices_only), "
+                       f"not {groups}")
+
+
+def build_optimizer(model: torch.nn.Module, train: Mapping[str, Any]) -> torch.optim.AdamW:
+    """The trainer's AdamW at ``learning_rate`` and ``weight_decay``. Unset, every parameter is
+    in one group and decays (the optimizer of every run before the key). With
+    ``weight_decay_matrices_only`` there are two groups: the parameters of two or more
+    dimensions (the weight matrices of the linear layers, an embedding table) at
+    ``weight_decay``, and the rest (biases, LayerNorm weights and biases, a policy head's
+    ``nobody`` vector) at none. A parameter's update depends on its own group's options only,
+    so the two differ in the decay of the second group and in nothing else."""
+    lr, decay = float(train["learning_rate"]), float(train["weight_decay"])
+    if not train.get("weight_decay_matrices_only", False):
+        return torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=decay)
+    parameters = list(model.parameters())
+    matrices, rest = _decay_layout(model, 2)
+    return torch.optim.AdamW([{"params": [parameters[i] for i in matrices], "weight_decay": decay},
+                              {"params": [parameters[i] for i in rest], "weight_decay": 0.0}], lr=lr)
+
+
+def set_optimizer_options(optimizer: torch.optim.Optimizer, train: Mapping[str, Any]) -> None:
+    """Give ``optimizer`` (:func:`build_optimizer`'s, after a stored state was loaded into it, which
+    has the options it was saved under) the config's learning rate and weight decay: a continued
+    run learns at its own, on the stored moments. The second of two groups decays nothing."""
+    for index, group in enumerate(optimizer.param_groups):
+        group["lr"] = float(train["learning_rate"])
+        group["weight_decay"] = float(train["weight_decay"]) if index == 0 else 0.0
+
+
+def load_optimizer_state(optimizer: torch.optim.Optimizer, state: Mapping[str, Any], model: torch.nn.Module) -> None:
+    """Load a stored AdamW ``state`` (a trainer state's ``optimizer``) into ``optimizer``, which
+    holds ``model``'s parameters. A state with the optimizer's own groups loads as it is. One
+    with the other grouping (a state from before ``weight_decay_matrices_only``, or from a parent
+    without it, into a run with it; or the reverse) is re-indexed: AdamW keeps its moments and
+    step count per parameter, whatever group the parameter is in, so every parameter takes its
+    own stored entry and the options stay the optimizer's. A state that fits neither grouping
+    of this network is refused."""
+    saved = [list(group["params"]) for group in state["param_groups"]]
+    if len(saved) == len(optimizer.param_groups):
+        optimizer.load_state_dict(state)
+        return
+    theirs = _decay_layout(model, len(saved))
+    if [len(group) for group in saved] != [len(group) for group in theirs]:
+        raise RuntimeError(
+            f"the stored optimizer state has {len(saved)} parameter group(s) of {[len(g) for g in saved]} parameters; "
+            f"this network's has {[len(g) for g in theirs]} at that grouping (train.weight_decay_matrices_only "
+            "regroups a stored state of the same network only)")
+    position = {index: where for ids, places in zip(saved, theirs, strict=True)
+                for index, where in zip(ids, places, strict=True)}
+    own = optimizer.state_dict()
+    mine = _decay_layout(model, len(own["param_groups"]))
+    index_of = {where: index for group, places in zip(own["param_groups"], mine, strict=True)
+                for index, where in zip(group["params"], places, strict=True)}
+    own["state"] = {index_of[position[index]]: entry for index, entry in state["state"].items()}
+    optimizer.load_state_dict(own)
+
+
 def train_alphazero(variant: Any, writer: Any, *, monitors: bool = True) -> None:
     """AlphaZero on ``variant`` (a :class:`catanrl.config.Variant`) into ``writer``'s run.
     ``monitors=False`` (tests) leaves out :class:`Monitors`, which change nothing else."""
@@ -1770,8 +1889,7 @@ def _train(cfg: Mapping[str, Any], writer: Any, train: dict[str, Any], runtime: 
                          "run (catanrl fork); a run that starts fresh has no parent to widen")
     device = resolve_device(runtime.get("device", "auto"))
     model.to(device).eval()
-    optimizer = torch.optim.AdamW(model.parameters(), lr=float(train["learning_rate"]),
-                                  weight_decay=float(train["weight_decay"]))
+    optimizer = build_optimizer(model, train)
     selfplay = SelfPlay(plan, train, model=model, num_envs=int(env_cfg["num_envs"]),
                         threads=int(runtime.get("threads", 1)), seed=derive_seed(seed, "rollout", launch),
                         device=device, mode="strict" if strict else "fast",
@@ -1822,11 +1940,12 @@ def _train(cfg: Mapping[str, Any], writer: Any, train: dict[str, Any], runtime: 
                                    f"model.args.{{{', '.join(widen.WIDTHS)}}} only): {error}") from error
         else:
             model.load_state_dict(state["model"])
-            optimizer.load_state_dict(state["optimizer"])
+            # weight_decay_matrices_only: a state saved under the other grouping (a fork that sets or
+            # drops the key) is re-indexed, its moments kept
+            load_optimizer_state(optimizer, state["optimizer"], model)
             # The stored state has the options it was saved under too: a continued run (catanrl fork with
             # --set) learns at its own config's rate and weight decay, on the stored moments
-            for group in optimizer.param_groups:
-                group["lr"], group["weight_decay"] = float(train["learning_rate"]), float(train["weight_decay"])
+            set_optimizer_options(optimizer, train)
         replay.restore(state["replay"])
         iteration = int(state["epoch"])
         selfplay.decisions, selfplay.games = int(state["decisions"]), int(state["games"])

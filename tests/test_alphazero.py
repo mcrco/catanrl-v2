@@ -303,6 +303,265 @@ def test_a_fork_trains_at_its_own_learning_rate_and_weight_decay(monkeypatch):
     assert [m["learning_rate"] for m in parent.metrics()] == [TRAIN["learning_rate"]]
 
 
+# ---------------------------------------------------------------- several games ending in one step
+
+
+def test_the_rows_of_a_game_are_dropped_when_another_game_of_its_env_ended_in_the_same_step():
+    """The VecEnv plays on after a game ends until a seat has a choice, so a game without one ends
+    in the same step and the step's rewards hold both games' winners (the 2026-12-01 audit, 3.5).
+    _finish counts the env's finished games (as _last_outcome does for the outcome labels): one
+    game, and its rows are filed with the step's winner; more, and they are dropped and counted,
+    not labelled with whichever seat comes first. Real self-play on a standard map never has
+    two (asserted here on short games)."""
+    play, replay, _ = selfplay()
+    assert not play.outcome and play.finished.tolist() == [0, 0, 0, 0]
+    rng, stats = np.random.default_rng(1), {"leaves": 0.0, "full": 0.0, "depth": 0.0, "max_depth": 0.0}
+    for step in range(60):
+        play.step(0, step, rng, replay, stats)
+    assert play.games > 0 and play.finished.sum() == play.games and play.unattributed == 0
+    assert [int(play.vec.last_outcome(env)["games"]) for env in range(4)] == play.finished.tolist()
+
+    class Counting:
+        """The VecEnv, with env 0's count of finished games set by the test."""
+
+        def __init__(self, vec):
+            self.vec, self.games = vec, 0
+
+        def __getattr__(self, name):
+            return getattr(self.vec, name)
+
+        def last_outcome(self, env):
+            return {**self.vec.last_outcome(env), "games": self.games} if env == 0 else self.vec.last_outcome(env)
+
+    play.vec = vec = Counting(play.vec)
+    b = play.buffers
+    obs = b["observations"][0].astype(np.float16)
+
+    def end(games_ended: int, rewards: list[float]) -> None:
+        """Env 0's step: ``games_ended`` games over, with two rows of the first one pending."""
+        b["terminals"][:] = 0
+        b["terminals"][:2] = 1
+        b["rewards"][:2] = rewards
+        play.pending[0] = [_Pending(obs, None, seat, 2, 0, None, 0.0) for seat in (0, 1)]
+        vec.games = int(play.finished[0]) + games_ended
+        play._finish(replay)
+
+    size, games = replay.size, play.games
+    end(2, [1.0, 1.0])  # two games, a winner each: which won the first is not in the step
+    assert replay.size == size and play.unattributed == 1 and play.pending[0] == [] and play.games == games + 1
+    assert play.finished[0] == vec.games
+    end(2, [0.0, 1.0])  # nor here: seat 1 may have won the second, and the first been cut
+    assert replay.size == size and play.unattributed == 2
+    end(1, [0.0, 1.0])  # one game: seat 1 won it
+    assert replay.size == size + 2 and play.unattributed == 2
+    assert replay.value[size:size + 2].tolist() == [[0.0, 1.0], [1.0, 0.0]]  # seat-relative: own slot first
+    end(1, [0.0, 0.0])  # one game, cut at the turn limit: shared
+    assert replay.size == size + 4 and replay.value[size + 2:size + 4].tolist() == [[0.5, 0.5], [0.5, 0.5]]
+
+
+# ---------------------------------------------------------------- weight_decay_matrices_only
+
+
+def by_parameter(model, optimizer) -> dict[str, dict]:
+    """An optimizer's state per parameter name."""
+    return {name: optimizer.state[parameter] for name, parameter in model.named_parameters()
+            if parameter in optimizer.state}
+
+
+def test_unset_the_optimizer_is_the_one_group_adamw_of_every_earlier_run():
+    """Without weight_decay_matrices_only (or with it false) build_optimizer is the call the trainer
+    made before the key: one group of model.parameters() in their order, every option the same."""
+    from catanrl.train.alphazero import build_optimizer
+
+    model = selfplay()[2]
+    train = {**TRAIN, "learning_rate": 3e-4, "weight_decay": 0.02}
+    before = torch.optim.AdamW(model.parameters(), lr=3e-4, weight_decay=0.02)
+    for options in (train, {**train, "weight_decay_matrices_only": False}):
+        built = build_optimizer(model, options)
+        assert type(built) is torch.optim.AdamW and built.state_dict() == before.state_dict()
+        (group,) = built.param_groups
+        assert all(a is b for a, b in zip(group["params"], model.parameters(), strict=True))
+        assert (group["lr"], group["weight_decay"]) == (3e-4, 0.02)
+
+
+def test_matrices_only_decays_the_parameters_of_two_or_more_dimensions():
+    """With the key: two groups, the weight matrices at weight_decay and everything else (biases,
+    LayerNorm weights and biases, the policy head's nobody vector) at none, every parameter in
+    exactly one, both at the learning rate. A step on zero gradients (Adam moves nothing, so only
+    the decay acts) shrinks the matrices by 1 - lr * weight_decay and leaves the rest to the
+    bit; the one-group optimizer shrinks all of them."""
+    from catanrl.train.alphazero import build_optimizer
+
+    model = selfplay()[2]
+    train = {**TRAIN, "learning_rate": 0.5, "weight_decay": 0.1, "weight_decay_matrices_only": True}
+    grouped = build_optimizer(model, train)
+    decayed, plain = grouped.param_groups
+    assert (decayed["lr"], decayed["weight_decay"], plain["lr"], plain["weight_decay"]) == (0.5, 0.1, 0.5, 0.0)
+    names = {id(p): name for name, p in model.named_parameters()}
+    assert all(p.ndim >= 2 for p in decayed["params"]) and all(p.ndim < 2 for p in plain["params"])
+    assert sorted(names[id(p)] for g in grouped.param_groups for p in g["params"]) == sorted(names.values())
+    assert len(decayed["params"]) + len(plain["params"]) == len(names)  # each once
+    undecayed = {names[id(p)] for p in plain["params"]}
+    assert any(name.endswith(".bias") for name in undecayed)
+    norms = {f"{module}.{part}" for module, m in model.named_modules() if isinstance(m, torch.nn.LayerNorm)
+             for part in ("weight", "bias")}
+    assert norms and norms <= undecayed
+    assert {name for name in names.values() if name.endswith("nobody")} <= undecayed
+    assert not any(name.endswith(".bias") for name in set(names.values()) - undecayed)
+
+    with torch.no_grad():  # off zero, so a decay shows on every parameter
+        for parameter in model.parameters():
+            parameter.add_(1.0)
+    start = {name: p.detach().clone() for name, p in model.named_parameters()}
+    for name, optimizer in (("grouped", grouped), ("one", build_optimizer(model, {**train,
+                                                                                 "weight_decay_matrices_only": False}))):
+        with torch.no_grad():
+            for key, parameter in model.named_parameters():
+                parameter.copy_(start[key])
+                parameter.grad = torch.zeros_like(parameter)
+        optimizer.step()
+        for key, parameter in model.named_parameters():
+            shrunk = name == "one" or parameter.ndim >= 2
+            expected = start[key] * (1.0 - 0.5 * 0.1) if shrunk else start[key]
+            assert torch.allclose(parameter, expected, rtol=1e-6, atol=0.0), (name, key)
+            assert shrunk or torch.equal(parameter, start[key])
+
+
+def test_a_stored_state_of_the_other_grouping_is_re_indexed_and_keeps_every_moment():
+    """load_optimizer_state: a one-group state (every run before the key) into the two-group
+    optimizer and back gives each parameter its own step count and moments (AdamW keeps them per
+    parameter); a state with the optimizer's own grouping loads as torch loads it; one of another
+    network's sizes is refused with a message that names the key."""
+    from catanrl.train.alphazero import build_optimizer, load_optimizer_state, set_optimizer_options
+
+    model = selfplay()[2]
+    train = {**TRAIN, "learning_rate": 1e-3, "weight_decay": 0.01}
+    on = {**train, "weight_decay_matrices_only": True}
+    one = build_optimizer(model, train)
+    generator = torch.Generator().manual_seed(0)
+    for _ in range(3):
+        for parameter in model.parameters():
+            parameter.grad = torch.randn(parameter.shape, generator=generator)
+        one.step()
+    stored = copy.deepcopy(one.state_dict())
+    assert len(stored["param_groups"]) == 1 and len(stored["state"]) == len(list(model.parameters()))
+
+    def same(a, b) -> bool:
+        return a.keys() == b.keys() and all(
+            x.keys() == b[k].keys() and all(torch.equal(torch.as_tensor(x[f]), torch.as_tensor(b[k][f])) for f in x)
+            for k, x in a.items())
+
+    two = build_optimizer(model, on)
+    with pytest.raises(ValueError):  # what torch alone does with it
+        build_optimizer(model, on).load_state_dict(stored)
+    load_optimizer_state(two, stored, model)
+    assert same(by_parameter(model, two), by_parameter(model, one))
+    assert all(int(entry["step"]) == 3 for entry in by_parameter(model, two).values())
+    assert [(g["lr"], g["weight_decay"]) for g in two.param_groups] == [(1e-3, 0.01), (1e-3, 0.0)]
+    set_optimizer_options(two, {**on, "learning_rate": 2e-3, "weight_decay": 0.05})
+    assert [(g["lr"], g["weight_decay"]) for g in two.param_groups] == [(2e-3, 0.05), (2e-3, 0.0)]
+    # the regrouped optimizer takes the very steps the one-group one takes, but for the decay of the vectors:
+    # with no decay at all the two are one optimizer
+    weights = {name: p.detach().clone() for name, p in model.named_parameters()}
+    grads = [torch.randn(p.shape, generator=generator) for p in model.parameters()]
+    results = []
+    for optimizer in (one, two):
+        set_optimizer_options(optimizer, {**train, "weight_decay": 0.0})
+        with torch.no_grad():
+            for (name, parameter), grad in zip(model.named_parameters(), grads, strict=True):
+                parameter.copy_(weights[name])
+                parameter.grad = grad.clone()
+        optimizer.step()
+        results.append({name: p.detach().clone() for name, p in model.named_parameters()})
+    assert all(torch.equal(results[0][name], results[1][name]) for name in weights)
+    assert any(not torch.equal(results[0][name], weights[name]) for name in weights)
+    # two groups back into one (a fork that drops the key), and the same grouping as torch loads it
+    grouped_state = copy.deepcopy(two.state_dict())
+    back = build_optimizer(model, train)
+    load_optimizer_state(back, grouped_state, model)
+    assert same(by_parameter(model, back), by_parameter(model, two))
+    again = build_optimizer(model, on)
+    load_optimizer_state(again, grouped_state, model)
+    assert same(by_parameter(model, again), by_parameter(model, two))
+    assert again.state_dict()["param_groups"] == grouped_state["param_groups"]  # its options too, as torch loads
+    # another network's state
+    other = torch.nn.Linear(3, 2)
+    with pytest.raises(RuntimeError, match="weight_decay_matrices_only"):
+        load_optimizer_state(build_optimizer(other, on), stored, other)
+    with pytest.raises(RuntimeError, match="one parameter group or two"):
+        load_optimizer_state(build_optimizer(model, on), {"state": {}, "param_groups": [{"params": []}] * 3}, model)
+
+
+def test_the_decay_key_is_optional_and_a_parent_without_it_is_forked_into_a_run_with_it(monkeypatch):
+    """Unset, the key leaves configs and hashes as they were. A run with it stores a two-group
+    state; a fork that sets it on a parent without it starts from the parent's
+    moments, regrouped, at its own weight decay on the matrices and none on the rest."""
+    assert TRAIN_OPTIONAL["alphazero"] == ALPHAZERO_OPTIONAL and ALPHAZERO_OPTIONAL["weight_decay_matrices_only"] is False
+    plain = variant("plain")
+    assert "weight_decay_matrices_only" not in plain.config["train"]
+    unset = variant("plain", weight_decay_matrices_only=False)
+    assert unset.config_hash == plain.config_hash and unset.config["train"] == plain.config["train"]
+    assert load_plan("az-2p-kata").variants[0].config_hash == "2e3b1866f7a37e4a"  # from before the key
+    on = variant("on", weight_decay_matrices_only=True)
+    assert on.config["train"]["weight_decay_matrices_only"] is True and on.config_hash != plain.config_hash
+    with pytest.raises(ConfigError, match="expected bool"):
+        variant("plain", weight_decay_matrices_only="yes")
+    with pytest.raises(ValueError, match="true or false"):
+        check_train({**TRAIN, "weight_decay_matrices_only": 1})
+
+    # a run with the key: two groups in its state
+    assert run(variant("on", iterations=1, weight_decay_matrices_only=True)).status == "finished"
+    stored = torch.load(load_experiment("az/on").path / "trainer_state.pt", weights_only=False)["optimizer"]
+    assert [g["weight_decay"] for g in stored["param_groups"]] == [TRAIN["weight_decay"], 0.0] and stored["state"]
+    # a fork of a parent without the key, with it
+    assert run(variant(iterations=1)).status == "finished"
+    parent = torch.load(load_experiment("az/t").path / "trainer_state.pt", weights_only=False)
+    assert len(parent["optimizer"]["param_groups"]) == 1
+    child = runs.fork("az/t", as_="t+decay", overrides=["train.iterations=2", "train.weight_decay=0.01",
+                                                        "train.weight_decay_matrices_only=true"])
+    assert child.config["train"]["weight_decay_matrices_only"] is True
+    seen = first_update(monkeypatch)
+    assert run(child).status == "finished"
+    first = seen["optimizer"]
+    assert [(g["lr"], g["weight_decay"]) for g in first["param_groups"]] == [(TRAIN["learning_rate"], 0.01),
+                                                                            (TRAIN["learning_rate"], 0.0)]
+    model = build_policy_model(child.config, plan_env(child.config["env"], pool_seed=1).dims)
+    dims = [p.ndim for p in model.parameters()]
+    order = [i for i, d in enumerate(dims) if d >= 2] + [i for i, d in enumerate(dims) if d < 2]
+    assert [len(g["params"]) for g in first["param_groups"]] == [sum(d >= 2 for d in dims), sum(d < 2 for d in dims)]
+    assert len(first["state"]) == len(parent["optimizer"]["state"]) == len(dims)
+    for index, position in enumerate(order):  # the fork's entry of a parameter is the parent's
+        mine, theirs = first["state"][index], parent["optimizer"]["state"][position]
+        assert mine.keys() == theirs.keys() and all(
+            torch.equal(torch.as_tensor(mine[k]), torch.as_tensor(theirs[k])) for k in mine)
+        assert tuple(mine["exp_avg"].shape) == tuple(list(model.parameters())[position].shape)
+    final = torch.load(load_experiment("az/t+decay").path / "trainer_state.pt", weights_only=False)
+    assert final["epoch"] == 2 and [g["weight_decay"] for g in final["optimizer"]["param_groups"]] == [0.01, 0.0]
+
+
+def test_a_run_with_the_decay_key_resumes_from_its_own_two_group_state(monkeypatch):
+    """A resume of a run with the key restores its two-group optimizer as it was saved, bit for
+    bit, and goes on."""
+    v = variant("on", iterations=2, weight_decay_matrices_only=True)
+    real = RunWriter.should_stop
+
+    def stop_each_iteration(self):
+        if len(canon.read_jsonl(self.path / "metrics.jsonl")) >= self.launch + 1:
+            self.stop_reason = "interrupted"
+            return True
+        return real(self)
+
+    monkeypatch.setattr(RunWriter, "should_stop", stop_each_iteration)
+    assert run(v).status == "interrupted"
+    path = load_experiment("az/on").path
+    saved = torch.load(path / "trainer_state.pt", weights_only=False)["optimizer"]
+    assert len(saved["param_groups"]) == 2 and saved["state"]
+    seen = first_update(monkeypatch)
+    assert run(v).status == "finished"
+    assert same_optimizer(seen["optimizer"], saved)
+    assert torch.load(path / "trainer_state.pt", weights_only=False)["epoch"] == 2
+
+
 def test_a_fork_may_play_a_larger_map_pool_and_its_resumes_keep_it(monkeypatch):
     """The parent's state names the parent's pool. A fork that sets its scenarios starts from that
     state on its own pool (map j keeps its seed, so a larger pool holds the parent's boards), and
@@ -865,7 +1124,7 @@ def test_check_train_refuses_targets_it_cannot_build():
         pruned = {**ALPHAZERO_KEYS, "policy_target": "pruned", "root": "puct", "dets": dets}
         assert check_train(pruned)["policy_target"] == "pruned"
     assert check_train({**ALPHAZERO_KEYS, "kernels": "fused16"})["kernels"] == "fused16"
-    for bad, match in (({"policy_target": "visits"}, "engine, gumbel or pruned"),
+    for bad, match in (({"policy_target": "visits"}, "engine, gumbel, pruned or pruned_keep_better"),
                        ({"policy_target": "gumbel", "root": "puct"}, "Gumbel root's improved policy; a PUCT"),
                        ({"policy_target": "pruned"}, "PUCT root's visits"),  # the default root is gumbel
                        ({"policy_target": "pruned", "root": "puct", "dets": 2}, "dets 0 or 1"),
@@ -1090,6 +1349,107 @@ def test_pruned_visits_at_the_edges():
     # several root worlds each ran their own PUCT: refused
     with pytest.raises(ValueError, match="one root world"):
         pruned_visits(np.stack([logits, logits]), legal, n, values, c_puct=0.75)
+
+
+def test_keep_better_never_cuts_an_action_valued_at_least_as_the_most_visited_one():
+    """The case of the 2026-12-01 audit (1.1). Action A: prior 0.99, Q 0.50, 900 visits. Action B:
+    prior 0.0005, Q 0.52, 400 visits: a move the search found better than the network's
+    favourite. The bar S is A's PUCT score, above A's Q by A's exploration term, so B's Q lies
+    between the two: under ``pruned`` B is cut to the visits its tiny prior earns, here none;
+    with ``keep_better`` (policy_target: pruned_keep_better) B keeps all 400."""
+    c = 0.75
+    weights = {0: 0.99, 1: 0.0005, 2: 0.0095}
+    visits, q = {0: 900, 1: 400}, {0: 0.50, 1: 0.52}
+    logits, legal, n, values, prior = hand_root(weights, visits, q)
+    assert prior[0] == pytest.approx(0.99) and prior[1] == pytest.approx(0.0005)
+    bar = q[0] + c * prior[0] * np.sqrt(1301.0) / 901.0
+    assert q[0] < q[1] < bar
+    old = pruned_visits(logits, legal, n, values, c_puct=c)
+    assert old.tolist() == [900, 0, 0, 0, 0, 0, 0, 0, 0]  # the defect, as documentation: B is gone
+    assert np.array_equal(old, pruned_visits(logits, legal, n, values, c_puct=c, keep_better=False))
+    new = pruned_visits(logits, legal, n, values, c_puct=c, keep_better=True)
+    assert new.tolist() == [900, 400, 0, 0, 0, 0, 0, 0, 0]
+    # an action whose Q equals the most visited one's is kept too; one just below is cut as before
+    logits, legal, n, values, _ = hand_root(weights, {0: 900, 1: 400, 2: 50}, {0: 0.50, 1: 0.50, 2: 0.4999})
+    assert pruned_visits(logits, legal, n, values, c_puct=c).tolist()[:3] == [900, 0, 8]
+    assert pruned_visits(logits, legal, n, values, c_puct=c, keep_better=True).tolist()[:3] == [900, 400, 8]
+
+
+def test_keep_better_is_the_old_rule_when_no_other_action_is_valued_as_high():
+    """With every other action's Q below the most visited one's (unvisited ones have none), the
+    two rules give the same visits to the bit: on the hand-made roots above and on random ones."""
+    c = 0.75
+    hand = [({0: 0.88, 1: 1e-12, 2: 0.08, 4: 0.015, 5: 0.01, 7: 0.01, 8: 0.005},
+             {0: 500, 1: 55, 2: 30, 4: 9, 5: 5, 7: 1}, {0: 0.60, 1: 0.40, 2: 0.58, 4: 0.55, 5: 0.50, 7: 0.50}),
+            ({1: 0.3, 3: 0.7, 6: 1e-9}, {6: 40}, {6: 0.2}),
+            ({1: 0.3, 3: 0.7, 6: 1e-9}, {1: 20, 3: 70, 6: 10}, {1: 0.4, 3: 0.5, 6: 0.45})]
+    for weights, visits, q in hand:
+        logits, legal, n, values, _ = hand_root(weights, visits, q)
+        old = pruned_visits(logits, legal, n, values, c_puct=c)
+        assert np.array_equal(old, pruned_visits(logits, legal, n, values, c_puct=c, keep_better=True))
+    assert old.tolist() != n.tolist()  # and the old rule did cut something
+    rng = np.random.default_rng(0)
+    cuts = 0
+    for _ in range(200):
+        size = 12
+        legal = rng.random(size) < 0.7
+        legal[:2] = True
+        logits = rng.normal(0.0, 3.0, size)
+        n = np.where(legal & (rng.random(size) < 0.8), rng.integers(1, 200, size), 0).astype(np.uint32)
+        n[0] = 500  # the most visited, with the highest Q
+        values = np.where(n > 0, rng.uniform(0.0, 0.69, size), np.nan)
+        values[0] = 0.7
+        old = pruned_visits(logits, legal, n, values, c_puct=c)
+        assert np.array_equal(old, pruned_visits(logits, legal, n, values, c_puct=c, keep_better=True))
+        cuts += int(old.sum() < n[legal].sum())
+    assert cuts > 100
+    # no visit at all, and no legal action: zeros under either rule
+    assert not pruned_visits(logits, legal, np.zeros(size, np.uint32), np.full(size, np.nan), c_puct=c,
+                             keep_better=True).any()
+
+
+def test_pruned_keep_better_is_a_policy_target_and_moves_no_other_configs_hash(monkeypatch):
+    """policy_target: pruned_keep_better resolves and is checked like pruned (a PUCT root, one
+    root world); a config that does not name it hashes as before; self-play under it hands
+    pruned_visits keep_better and under pruned does not."""
+    from catanrl.config import ConfigError, load_plan
+
+    assert load_plan("az-2p-kata").variants[0].config_hash == "2e3b1866f7a37e4a"  # a pruned config, as it was
+    pruned, better = variant("a", policy_target="pruned", root="puct"), variant("a", policy_target="pruned_keep_better",
+                                                                               root="puct")
+    assert better.config["train"]["policy_target"] == "pruned_keep_better"
+    assert better.config_hash != pruned.config_hash
+    assert {k: v for k, v in better.config["train"].items() if k != "policy_target"} == {
+        k: v for k, v in pruned.config["train"].items() if k != "policy_target"}
+    with pytest.raises(ConfigError, match="PUCT root's visits"):
+        variant("a", policy_target="pruned_keep_better")  # the default root is gumbel
+    with pytest.raises(ConfigError, match="dets 0 or 1"):
+        variant("a", policy_target="pruned_keep_better", root="puct", dets=2)
+    train = {**ALPHAZERO_KEYS, "policy_target": "pruned_keep_better", "root": "puct"}
+    assert check_train(train)["policy_target"] == "pruned_keep_better"
+    with pytest.raises(ValueError, match="PUCT root's visits"):
+        check_train({**train, "root": "gumbel"})
+    with pytest.raises(ValueError, match="dets 0 or 1"):
+        check_train({**train, "dets": 2})
+
+    import catanrl.train.alphazero as az
+
+    real, flags = az.pruned_visits, []
+
+    def spy(*args, **kwargs):
+        flags.append(kwargs.get("keep_better", False))
+        kept = real(*args, **kwargs)
+        assert np.all(kept >= real(*args, **{**kwargs, "keep_better": False}))  # it only ever keeps more
+        return kept
+
+    monkeypatch.setattr(az, "pruned_visits", spy)
+    for name, expected in (("pruned", False), ("pruned_keep_better", True)):
+        flags.clear()
+        play, replay, _ = selfplay(policy_target=name, root="puct", sims=16, fast_sims=4, full_search_prob=1.0)
+        rng, stats = np.random.default_rng(1), {"leaves": 0.0, "full": 0.0, "depth": 0.0, "max_depth": 0.0}
+        for step in range(4):
+            play.step(0, step, rng, replay, stats)
+        assert flags and all(flag is expected for flag in flags)
 
 
 class Sharp(BatchEvaluator):
