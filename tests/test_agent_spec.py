@@ -255,6 +255,14 @@ def test_root_exploration_is_self_plays_and_keyed_only_when_set(ckpts):
     assert (plain.forced_playouts, plain.root_policy_temperature) == (0.0, 1.0)
     shaped = search_config({**params, "forced_playouts": 2, "root_policy_temperature": 1.25}, max_players=2, threads=0)
     assert search_details(shaped) == {**search_details(plain), "forced_playouts": 2.0, "root_policy_temperature": 1.25}
+    # the collision options: the same (self-play's, keyed only when set)
+    assert not {"collision_retries", "exclude_inflight"} & set(base.key_dict()["search"])
+    for name in ("collision_retries=8", "exclude_inflight=true"):
+        with pytest.raises(SpecError):
+            resolve_agent(f"MCTS:ckpt=exp/v:sims=8:{name}")
+    assert (plain.collision_retries, plain.exclude_inflight) == (0, False)
+    carried_on = search_config({**params, "collision_retries": 8, "exclude_inflight": True}, max_players=2, threads=0)
+    assert search_details(carried_on) == {**search_details(plain), "collision_retries": 8, "exclude_inflight": True}
 
 
 def test_free_backlog_is_the_environments_and_reaches_no_key(ckpts, monkeypatch):

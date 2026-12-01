@@ -33,6 +33,7 @@ is optional the same way (:data:`TRAIN_OPTIONAL`): absent from
 ``configs/train/ppo.yaml``, so a config without it keeps its hash. So is an
 AlphaZero variant's ``train.reuse`` (absent from ``configs/train/alphazero.yaml``),
 its ``train.forced_playouts`` and ``train.root_policy_temperature``,
+its ``train.collision_retries`` and ``train.exclude_inflight``,
 and its ``train.outcome_vp_coef`` / ``outcome_turns_coef`` with the optional
 ``model.args.outcome`` (the outcome head: :data:`catanrl.models.OPTIONAL_ARGS`),
 its ``train.soft_policy_coef`` / ``soft_policy_temperature`` with the optional
@@ -146,6 +147,10 @@ TRAIN_OPTIONAL: dict[str, dict[str, Any]] = {
 #: root policy temperature in self-play's full searches (catanrl.train.alphazero; 0.0 / 1.0: off).
 TRAIN_OPTIONAL["alphazero"]["forced_playouts"] = 0.0
 TRAIN_OPTIONAL["alphazero"]["root_policy_temperature"] = 1.0
+#: ``collision_retries`` / ``exclude_inflight`` (AlphaZero): how self-play's searches treat leaves
+#: awaiting evaluation (catanrl.train.alphazero; the engine's settings of the same names; 0 / false: off).
+TRAIN_OPTIONAL["alphazero"]["collision_retries"] = 0
+TRAIN_OPTIONAL["alphazero"]["exclude_inflight"] = False
 #: train.precision of a PPO run: float32; bfloat16 (PuffeRL's own autocast, with train.amp);
 #: float16 (needs train.amp: catanrl.train.puffer's autocast and GradScaler).
 PRECISIONS = ("float32", "bfloat16", "float16")
@@ -468,6 +473,7 @@ def _check_train(train: Any) -> dict:
         _check_alphazero_revive(out)
         _check_alphazero_widen(out)
         _check_alphazero_root(out)
+        _check_alphazero_collisions(out)
         _check_alphazero_outcome(out)
     if algo == "distill":
         check_distill(out, base)
@@ -533,6 +539,17 @@ def _check_alphazero_widen(train: Mapping[str, Any]) -> None:
     widen = train.get("widen_from_parent", False)
     if not isinstance(widen, bool):
         raise ConfigError(f"train.widen_from_parent: expected bool, got {type(widen).__name__}")
+
+
+def _check_alphazero_collisions(train: Mapping[str, Any]) -> None:
+    """train.collision_retries / exclude_inflight (optional, hashed when set): alphazero's
+    check_collisions, at resolution."""
+    retries = train.get("collision_retries", 0)
+    if isinstance(retries, bool) or not isinstance(retries, int) or retries < 0:
+        raise ConfigError(f"train.collision_retries is a non-negative integer, not {retries!r}")
+    exclude = train.get("exclude_inflight", False)
+    if not isinstance(exclude, bool):
+        raise ConfigError(f"train.exclude_inflight: expected bool, got {type(exclude).__name__}")
 
 
 def _check_alphazero_root(train: dict) -> None:

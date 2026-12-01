@@ -223,7 +223,7 @@ def key_params(params: Any) -> dict:
 #: ``SearchConfig`` attributes in ``key_dict()["search"]`` only at a non-default value: engine
 #: options added after records were stored (an older engine build has no such attribute).
 SEARCH_KEY_IF_SET = ("transpositions", "canonical_discards", "root_policy_temperature", "forced_playouts",
-                     "world_choice")
+                     "world_choice", "collision_retries", "exclude_inflight")
 #: ``SearchConfig`` attributes that are never in ``key_dict()["search"]``: how a search is run
 #: (on how many threads, which of them frees its trees), which no result depends on.
 SEARCH_KEY_NEVER = ("threads", "free_backlog")

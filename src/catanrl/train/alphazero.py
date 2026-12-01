@@ -50,6 +50,12 @@
    before PUCT is asked. Like the noise they shape the full searches only
    (a fast one runs as if they were unset), and ``policy_target: pruned``
    takes out of the target what they add.
+   ``collision_retries`` and ``exclude_inflight`` (optional) are the engine's
+   settings of the same names for every search, full and fast: with
+   ``pending`` leaves per round a descent can reach a leaf whose evaluation
+   is still awaited, where the search's round ends (0) or, with retries, the
+   descent is given up and the next made at once (the round then fills);
+   ``exclude_inflight`` keeps the visits in flight out of the value means.
    ``runtime.search_groups`` (unset: 2) splits a step's searches into groups
    that take turns on the GPU while the engine collects and applies the
    others' leaves (:mod:`catanrl.search.pipeline`); 1 is the serial loop.
@@ -330,6 +336,13 @@ ALPHAZERO_OPTIONAL: dict[str, Any] = {"reuse": False, "outcome_vp_coef": 0.0, "o
 #: engine's ``SearchConfig`` settings of the same names, where 0.0 and 1.0 are off).
 ALPHAZERO_OPTIONAL["forced_playouts"] = 0.0
 ALPHAZERO_OPTIONAL["root_policy_temperature"] = 1.0
+#: How self-play's searches (full and fast) treat leaves awaiting evaluation, the engine's
+#: ``SearchConfig`` settings of the same names (0 and false: off, the search as it was).
+#: ``collision_retries``: a descent that reaches such a leaf is given up and the next made at
+#: once, up to that many in a row, where at 0 the search's round ends. ``exclude_inflight``:
+#: visits in flight stay out of the value means selection reads.
+ALPHAZERO_OPTIONAL["collision_retries"] = 0
+ALPHAZERO_OPTIONAL["exclude_inflight"] = False
 #: The outcome losses' Huber delta, in the heads' units: quadratic within half the points to
 #: win and within half of OUTCOME_TURNS, linear beyond (a 300-turn game does not swamp a batch).
 OUTCOME_HUBER_DELTA = 0.5
@@ -414,6 +427,7 @@ def check_train(train: Mapping[str, Any]) -> dict[str, Any]:
         raise ValueError("train.reuse keeps one tree per game on the true game (dets: 0); sampled worlds "
                          "hold one seat's knowledge and do not carry over to the next seat's decision")
     check_root_exploration(train)
+    check_collisions(train)
     revived = train.get("revive_dead_units", ALPHAZERO_OPTIONAL["revive_dead_units"])
     if revived is not True and revived is not False:
         raise ValueError(f"train.revive_dead_units must be true or false, not {revived!r}")
@@ -439,6 +453,24 @@ def check_root_exploration(train: Mapping[str, Any]) -> None:
         if value != ALPHAZERO_OPTIONAL[key] and train["root"] != "puct":
             raise ValueError(f"train.{key} shapes a PUCT root's selection; Sequential Halving plans a Gumbel "
                              "root's visits itself (root: puct)")
+
+
+def check_collisions(train: Mapping[str, Any]) -> None:
+    """train.collision_retries (optional): a non-negative integer; train.exclude_inflight
+    (optional): a bool."""
+    retries = train.get("collision_retries", ALPHAZERO_OPTIONAL["collision_retries"])
+    if isinstance(retries, bool) or not isinstance(retries, int) or retries < 0:
+        raise ValueError(f"train.collision_retries is a non-negative integer, not {retries!r}")
+    exclude = train.get("exclude_inflight", ALPHAZERO_OPTIONAL["exclude_inflight"])
+    if exclude is not True and exclude is not False:
+        raise ValueError(f"train.exclude_inflight must be true or false, not {exclude!r}")
+
+
+def collision_options(train: Mapping[str, Any]) -> dict[str, Any]:
+    """train.collision_retries and train.exclude_inflight as ``search_config`` params (every
+    pool's, full and fast); off when unset."""
+    return {"collision_retries": int(train.get("collision_retries", ALPHAZERO_OPTIONAL["collision_retries"])),
+            "exclude_inflight": bool(train.get("exclude_inflight", ALPHAZERO_OPTIONAL["exclude_inflight"]))}
 
 
 def root_exploration(train: Mapping[str, Any]) -> dict[str, float]:
@@ -957,6 +989,7 @@ class SelfPlay:
         def pool(sims: int, pending: int, noise: bool, **explore: float) -> cpp.SearchPool:
             params = {"sims": sims, "dets": self.dets, "oracle": self.dets == 0, "root": train["root"],
                       "c_puct": train["c_puct"], "gumbel_m": train["gumbel_m"], "pending": pending, "noise": noise}
+            params.update(collision_options(train))
             params.update(explore)
             config = search_config(params, max_players=self.players, threads=threads)
             return make_pool(self.dims, levels["level"], config, critic_level=levels["critic_level"],
