@@ -2002,7 +2002,27 @@ python tools/revive_check.py az-2p-graph-m-uniform/main+1350-w384@e2250 \
 - *The cause is ordinary collisions in a young tree,* not the forced-playout loop the review blamed: skipping waiting children there is worth about one round.
 - *`selfplay/rounds` on W&B is not this number.* It is the slowest search of a step, the larger of the two groups.
 
-#lead[The review's other claims.] True and left alone: values are skewed inside a round by leaves in flight and exact at its end (1.3; its examples cannot occur as written); transpositions keep visits on nodes and drop some root children on reuse (1.4; deliberate, evals and deploy only); moves are sampled from unpruned visits (1.5); residual updates are non-negative and pooling is a mean (2.1; a new net generation); a fresh optimizer with no warm-up after widening (2.2; the losses did not jump); fast searches store no search value (2.3; deliberate); one sampled world is kept only between a turn's own consecutive decisions (2.4; by design). Weight decay at 1e-4 with learning rate 5e-5 shrinks weights by 5e-9 a step (1.6): confirmed by arithmetic.
+#lead[The review's other claims, checked against data the project already had.] No games played; the 7,374 searches, the replay of `2p-graph-m-3` (500,000 rows, 11,046 games), the legs' logged metrics and the net run on the CPU.
+#figure(
+  btable(
+    columns: (auto, 1fr, auto),
+    align: (left, left, left),
+    header: ([Claim], [Evidence], [Costs strength]),
+    [1.5 Moves sampled from unpruned visits], [1,582 full-search opening moves: value given up 0.0036 a move against 0.0007 from the pruned target, nearly all in the 8 setup moves; about 0.009 of win probability a game], [Unlikely],
+    [2.3 Fast searches store no search value], [On 7,536 full-search rows the 1,600-sim search value predicts the result no better than the net (Brier 0.1672 against 0.1675; correlation 0.985)], [Unlikely],
+    [2.3 Policy loss on 30% of rows], [The leg with twice the learning steps gained nothing (@exp:az-graph-m-wide)], [Unlikely],
+    [2.3 Games marked decided too early], [Search values are calibrated (at 0.90–0.95 the leader wins 92.9%); at a game's first value of 0.9 the leader later loses 4.7%; the last tenth of a game holds 8.2% of rows against 9.1–11.0% for the others], [Unlikely],
+    [2.3 Blend ramp counts from iteration 1], [No fork switched the blend on after iteration 60], [No],
+    [2.2 No warm-up after widening], [First-iteration losses within 0.005 of the sibling leg's; no spike in the first 100 iterations], [Unlikely],
+    [1.3 Values skewed inside a round], [None either way; exact at a round's end], [Unknown],
+    [1.4 Transpositions; 2.4 one world kept over a turn], [Evals and deploy only. Earlier rows of 200 games lean 1 to 3.5 pp negative, none significant (@exp:search-reuse-dedup)], [Unknown],
+    [2.1 Non-negative residual updates, mean pooling], [Activations do not blow up (RMS 1.2 to 4.3 over four layers); later layers write to few entries (12%, 4.5%, 3.5%, 2.8% of node entries)], [Unknown],
+    [3.3 Encoder features], [Road building is on in 1.45% of rows; the distance feature unmeasured], [Unknown, small],
+  ),
+  caption: [Weight decay (1.6) is confirmed by arithmetic: 5e-9 of a weight a step. Speed only: a larger eval cache is worth at most about 3% (21% hits at 256 MB against 23.6% unlimited) and half-precision learning about 3% (learning is 6.3 s of a 116 s iteration).],
+) <tab:az-target-audit-rest>
+- *Nothing else explains the plateau.* The side finding is that the search value adds almost nothing to the net's own value as a predictor of the result, so `value_search_blend` is probably close to inert.
+- *Open and needing the GPU:* a row with transpositions off, one with reuse off as well, one at 16 leaves a round (scripts in `inv/` beside the records). Not run.
 
 #lead[Limits.] One net, one set of settings, three iterations of self-play. The measurement says what the target contains, not what training on a different target does to strength.
 
