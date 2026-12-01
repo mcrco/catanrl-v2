@@ -42,7 +42,8 @@ its ``train.soft_policy_coef`` / ``soft_policy_temperature`` with the optional
 ``decided_fast_sims`` and ``train.record_fast_prob`` (:func:`check_alphazero_kata`),
 and its ``train.revive_dead_units`` (a continued run's first launch restarts the network's
 dead ReLU units: :mod:`catanrl.train.revive`) and ``train.widen_from_parent`` (a continued
-run's first launch widens the parent's network into its own: :mod:`catanrl.train.widen`).
+run's first launch widens the parent's network into its own: :mod:`catanrl.train.widen`),
+and its ``train.weight_decay_matrices_only`` (weight decay on the weight matrices only).
 ``runtime.search_groups`` is optional too (``runtime`` is not hashed; unset,
 the AlphaZero trainer takes its default), and ``runtime.eval_cache_mb`` (unset:
 self-play's searches have no evaluation cache). So is ``obs.dice_state``
@@ -180,6 +181,9 @@ TRAIN_OPTIONAL["alphazero"]["revive_dead_units"] = False
 #: ``widen_from_parent`` (AlphaZero): the first launch of a continued run (catanrl fork) whose
 #: graph network is wider than its parent's starts it as the parent's function (catanrl.train.widen).
 TRAIN_OPTIONAL["alphazero"]["widen_from_parent"] = False
+#: ``weight_decay_matrices_only`` (AlphaZero): ``weight_decay`` on the parameters of two or more
+#: dimensions only; biases, LayerNorm weights and other vectors get none (alphazero.build_optimizer).
+TRAIN_OPTIONAL["alphazero"]["weight_decay_matrices_only"] = False
 RESTORE = ("weights", "weights+optimizer")
 #: Execution keys: set by the runner from ``runtime``, never under ``train``.
 EXECUTION_KEYS = {"device", "seed", "data_dir", "compile", "compile_mode", "cpu_offload", "torch_deterministic",
@@ -467,6 +471,7 @@ def _check_train(train: Any) -> dict:
         _check_alphazero_reuse(out)
         _check_alphazero_revive(out)
         _check_alphazero_widen(out)
+        _check_alphazero_decay(out)
         _check_alphazero_root(out)
         _check_alphazero_outcome(out)
     if algo == "distill":
@@ -533,6 +538,13 @@ def _check_alphazero_widen(train: Mapping[str, Any]) -> None:
     widen = train.get("widen_from_parent", False)
     if not isinstance(widen, bool):
         raise ConfigError(f"train.widen_from_parent: expected bool, got {type(widen).__name__}")
+
+
+def _check_alphazero_decay(train: Mapping[str, Any]) -> None:
+    """train.weight_decay_matrices_only (optional, hashed when true): a bool."""
+    matrices = train.get("weight_decay_matrices_only", False)
+    if not isinstance(matrices, bool):
+        raise ConfigError(f"train.weight_decay_matrices_only: expected bool, got {type(matrices).__name__}")
 
 
 def _check_alphazero_root(train: dict) -> None:

@@ -303,6 +303,209 @@ def test_a_fork_trains_at_its_own_learning_rate_and_weight_decay(monkeypatch):
     assert [m["learning_rate"] for m in parent.metrics()] == [TRAIN["learning_rate"]]
 
 
+# ---------------------------------------------------------------- weight_decay_matrices_only
+
+
+def by_parameter(model, optimizer) -> dict[str, dict]:
+    """An optimizer's state per parameter name."""
+    return {name: optimizer.state[parameter] for name, parameter in model.named_parameters()
+            if parameter in optimizer.state}
+
+
+def test_unset_the_optimizer_is_the_one_group_adamw_of_every_earlier_run():
+    """Without weight_decay_matrices_only (or with it false) build_optimizer is the call the trainer
+    made before the key: one group of model.parameters() in their order, every option the same."""
+    from catanrl.train.alphazero import build_optimizer
+
+    model = selfplay()[2]
+    train = {**TRAIN, "learning_rate": 3e-4, "weight_decay": 0.02}
+    before = torch.optim.AdamW(model.parameters(), lr=3e-4, weight_decay=0.02)
+    for options in (train, {**train, "weight_decay_matrices_only": False}):
+        built = build_optimizer(model, options)
+        assert type(built) is torch.optim.AdamW and built.state_dict() == before.state_dict()
+        (group,) = built.param_groups
+        assert all(a is b for a, b in zip(group["params"], model.parameters(), strict=True))
+        assert (group["lr"], group["weight_decay"]) == (3e-4, 0.02)
+
+
+def test_matrices_only_decays_the_parameters_of_two_or_more_dimensions():
+    """With the key: two groups, the weight matrices at weight_decay and everything else (biases,
+    LayerNorm weights and biases, the policy head's nobody vector) at none, every parameter in
+    exactly one, both at the learning rate. A step on zero gradients (Adam moves nothing, so only
+    the decay acts) shrinks the matrices by 1 - lr * weight_decay and leaves the rest to the
+    bit; the one-group optimizer shrinks all of them."""
+    from catanrl.train.alphazero import build_optimizer
+
+    model = selfplay()[2]
+    train = {**TRAIN, "learning_rate": 0.5, "weight_decay": 0.1, "weight_decay_matrices_only": True}
+    grouped = build_optimizer(model, train)
+    decayed, plain = grouped.param_groups
+    assert (decayed["lr"], decayed["weight_decay"], plain["lr"], plain["weight_decay"]) == (0.5, 0.1, 0.5, 0.0)
+    names = {id(p): name for name, p in model.named_parameters()}
+    assert all(p.ndim >= 2 for p in decayed["params"]) and all(p.ndim < 2 for p in plain["params"])
+    assert sorted(names[id(p)] for g in grouped.param_groups for p in g["params"]) == sorted(names.values())
+    assert len(decayed["params"]) + len(plain["params"]) == len(names)  # each once
+    undecayed = {names[id(p)] for p in plain["params"]}
+    assert any(name.endswith(".bias") for name in undecayed)
+    norms = {f"{module}.{part}" for module, m in model.named_modules() if isinstance(m, torch.nn.LayerNorm)
+             for part in ("weight", "bias")}
+    assert norms and norms <= undecayed
+    assert {name for name in names.values() if name.endswith("nobody")} <= undecayed
+    assert not any(name.endswith(".bias") for name in set(names.values()) - undecayed)
+
+    with torch.no_grad():  # off zero, so a decay shows on every parameter
+        for parameter in model.parameters():
+            parameter.add_(1.0)
+    start = {name: p.detach().clone() for name, p in model.named_parameters()}
+    for name, optimizer in (("grouped", grouped), ("one", build_optimizer(model, {**train,
+                                                                                 "weight_decay_matrices_only": False}))):
+        with torch.no_grad():
+            for key, parameter in model.named_parameters():
+                parameter.copy_(start[key])
+                parameter.grad = torch.zeros_like(parameter)
+        optimizer.step()
+        for key, parameter in model.named_parameters():
+            shrunk = name == "one" or parameter.ndim >= 2
+            expected = start[key] * (1.0 - 0.5 * 0.1) if shrunk else start[key]
+            assert torch.allclose(parameter, expected, rtol=1e-6, atol=0.0), (name, key)
+            assert shrunk or torch.equal(parameter, start[key])
+
+
+def test_a_stored_state_of_the_other_grouping_is_re_indexed_and_keeps_every_moment():
+    """load_optimizer_state: a one-group state (every run before the key) into the two-group
+    optimizer and back gives each parameter its own step count and moments (AdamW keeps them per
+    parameter); a state with the optimizer's own grouping loads as torch loads it; one of another
+    network's sizes is refused with a message that names the key."""
+    from catanrl.train.alphazero import build_optimizer, load_optimizer_state, set_optimizer_options
+
+    model = selfplay()[2]
+    train = {**TRAIN, "learning_rate": 1e-3, "weight_decay": 0.01}
+    on = {**train, "weight_decay_matrices_only": True}
+    one = build_optimizer(model, train)
+    generator = torch.Generator().manual_seed(0)
+    for _ in range(3):
+        for parameter in model.parameters():
+            parameter.grad = torch.randn(parameter.shape, generator=generator)
+        one.step()
+    stored = copy.deepcopy(one.state_dict())
+    assert len(stored["param_groups"]) == 1 and len(stored["state"]) == len(list(model.parameters()))
+
+    def same(a, b) -> bool:
+        return a.keys() == b.keys() and all(
+            x.keys() == b[k].keys() and all(torch.equal(torch.as_tensor(x[f]), torch.as_tensor(b[k][f])) for f in x)
+            for k, x in a.items())
+
+    two = build_optimizer(model, on)
+    with pytest.raises(ValueError):  # what torch alone does with it
+        build_optimizer(model, on).load_state_dict(stored)
+    load_optimizer_state(two, stored, model)
+    assert same(by_parameter(model, two), by_parameter(model, one))
+    assert all(int(entry["step"]) == 3 for entry in by_parameter(model, two).values())
+    assert [(g["lr"], g["weight_decay"]) for g in two.param_groups] == [(1e-3, 0.01), (1e-3, 0.0)]
+    set_optimizer_options(two, {**on, "learning_rate": 2e-3, "weight_decay": 0.05})
+    assert [(g["lr"], g["weight_decay"]) for g in two.param_groups] == [(2e-3, 0.05), (2e-3, 0.0)]
+    # the regrouped optimizer takes the very steps the one-group one takes, but for the decay of the vectors:
+    # with no decay at all the two are one optimizer
+    weights = {name: p.detach().clone() for name, p in model.named_parameters()}
+    grads = [torch.randn(p.shape, generator=generator) for p in model.parameters()]
+    results = []
+    for optimizer in (one, two):
+        set_optimizer_options(optimizer, {**train, "weight_decay": 0.0})
+        with torch.no_grad():
+            for (name, parameter), grad in zip(model.named_parameters(), grads, strict=True):
+                parameter.copy_(weights[name])
+                parameter.grad = grad.clone()
+        optimizer.step()
+        results.append({name: p.detach().clone() for name, p in model.named_parameters()})
+    assert all(torch.equal(results[0][name], results[1][name]) for name in weights)
+    assert any(not torch.equal(results[0][name], weights[name]) for name in weights)
+    # two groups back into one (a fork that drops the key), and the same grouping as torch loads it
+    grouped_state = copy.deepcopy(two.state_dict())
+    back = build_optimizer(model, train)
+    load_optimizer_state(back, grouped_state, model)
+    assert same(by_parameter(model, back), by_parameter(model, two))
+    again = build_optimizer(model, on)
+    load_optimizer_state(again, grouped_state, model)
+    assert same(by_parameter(model, again), by_parameter(model, two))
+    assert again.state_dict()["param_groups"] == grouped_state["param_groups"]  # its options too, as torch loads
+    # another network's state
+    other = torch.nn.Linear(3, 2)
+    with pytest.raises(RuntimeError, match="weight_decay_matrices_only"):
+        load_optimizer_state(build_optimizer(other, on), stored, other)
+    with pytest.raises(RuntimeError, match="one parameter group or two"):
+        load_optimizer_state(build_optimizer(model, on), {"state": {}, "param_groups": [{"params": []}] * 3}, model)
+
+
+def test_the_decay_key_is_optional_and_a_parent_without_it_is_forked_into_a_run_with_it(monkeypatch):
+    """Unset, the key leaves configs and hashes as they were. A run with it stores a two-group
+    state; a fork that sets it on a parent without it starts from the parent's
+    moments, regrouped, at its own weight decay on the matrices and none on the rest."""
+    assert TRAIN_OPTIONAL["alphazero"] == ALPHAZERO_OPTIONAL and ALPHAZERO_OPTIONAL["weight_decay_matrices_only"] is False
+    plain = variant("plain")
+    assert "weight_decay_matrices_only" not in plain.config["train"]
+    unset = variant("plain", weight_decay_matrices_only=False)
+    assert unset.config_hash == plain.config_hash and unset.config["train"] == plain.config["train"]
+    assert load_plan("az-2p-kata").variants[0].config_hash == "2e3b1866f7a37e4a"  # from before the key
+    on = variant("on", weight_decay_matrices_only=True)
+    assert on.config["train"]["weight_decay_matrices_only"] is True and on.config_hash != plain.config_hash
+    with pytest.raises(ConfigError, match="expected bool"):
+        variant("plain", weight_decay_matrices_only="yes")
+    with pytest.raises(ValueError, match="true or false"):
+        check_train({**TRAIN, "weight_decay_matrices_only": 1})
+
+    # a run with the key: two groups in its state
+    assert run(variant("on", iterations=1, weight_decay_matrices_only=True)).status == "finished"
+    stored = torch.load(load_experiment("az/on").path / "trainer_state.pt", weights_only=False)["optimizer"]
+    assert [g["weight_decay"] for g in stored["param_groups"]] == [TRAIN["weight_decay"], 0.0] and stored["state"]
+    # a fork of a parent without the key, with it
+    assert run(variant(iterations=1)).status == "finished"
+    parent = torch.load(load_experiment("az/t").path / "trainer_state.pt", weights_only=False)
+    assert len(parent["optimizer"]["param_groups"]) == 1
+    child = runs.fork("az/t", as_="t+decay", overrides=["train.iterations=2", "train.weight_decay=0.01",
+                                                        "train.weight_decay_matrices_only=true"])
+    assert child.config["train"]["weight_decay_matrices_only"] is True
+    seen = first_update(monkeypatch)
+    assert run(child).status == "finished"
+    first = seen["optimizer"]
+    assert [(g["lr"], g["weight_decay"]) for g in first["param_groups"]] == [(TRAIN["learning_rate"], 0.01),
+                                                                            (TRAIN["learning_rate"], 0.0)]
+    model = build_policy_model(child.config, plan_env(child.config["env"], pool_seed=1).dims)
+    dims = [p.ndim for p in model.parameters()]
+    order = [i for i, d in enumerate(dims) if d >= 2] + [i for i, d in enumerate(dims) if d < 2]
+    assert [len(g["params"]) for g in first["param_groups"]] == [sum(d >= 2 for d in dims), sum(d < 2 for d in dims)]
+    assert len(first["state"]) == len(parent["optimizer"]["state"]) == len(dims)
+    for index, position in enumerate(order):  # the fork's entry of a parameter is the parent's
+        mine, theirs = first["state"][index], parent["optimizer"]["state"][position]
+        assert mine.keys() == theirs.keys() and all(
+            torch.equal(torch.as_tensor(mine[k]), torch.as_tensor(theirs[k])) for k in mine)
+        assert tuple(mine["exp_avg"].shape) == tuple(list(model.parameters())[position].shape)
+    final = torch.load(load_experiment("az/t+decay").path / "trainer_state.pt", weights_only=False)
+    assert final["epoch"] == 2 and [g["weight_decay"] for g in final["optimizer"]["param_groups"]] == [0.01, 0.0]
+
+
+def test_a_run_with_the_decay_key_resumes_from_its_own_two_group_state(monkeypatch):
+    """A resume of a run with the key restores its two-group optimizer as it was saved, bit for
+    bit, and goes on."""
+    v = variant("on", iterations=2, weight_decay_matrices_only=True)
+    real = RunWriter.should_stop
+
+    def stop_each_iteration(self):
+        if len(canon.read_jsonl(self.path / "metrics.jsonl")) >= self.launch + 1:
+            self.stop_reason = "interrupted"
+            return True
+        return real(self)
+
+    monkeypatch.setattr(RunWriter, "should_stop", stop_each_iteration)
+    assert run(v).status == "interrupted"
+    path = load_experiment("az/on").path
+    saved = torch.load(path / "trainer_state.pt", weights_only=False)["optimizer"]
+    assert len(saved["param_groups"]) == 2 and saved["state"]
+    seen = first_update(monkeypatch)
+    assert run(v).status == "finished"
+    assert same_optimizer(seen["optimizer"], saved)
+    assert torch.load(path / "trainer_state.pt", weights_only=False)["epoch"] == 2
+
+
 def test_a_fork_may_play_a_larger_map_pool_and_its_resumes_keep_it(monkeypatch):
     """The parent's state names the parent's pool. A fork that sets its scenarios starts from that
     state on its own pool (map j keeps its seed, so a larger pool holds the parent's boards), and

@@ -100,8 +100,15 @@
 4. **Learning.** ``updates_per_iteration`` Adam(W) steps on minibatches:
    cross-entropy of the network's policy to the policy targets plus
    ``value_coef`` times each seated slot's binary cross-entropy to the value
-   targets, weight decay as L2. The network is any ``build_model`` network,
-   so PPO and DAgger checkpoints warm-start it through ``init_from``.
+   targets, with AdamW's weight decay: decoupled from the loss, a step
+   multiplies a weight by ``1 - learning_rate * weight_decay`` (at 5e-5 and
+   1e-4 that is 5e-9 a step: next to none). It applies to every parameter;
+   with ``weight_decay_matrices_only`` (optional) to the parameters of two or
+   more dimensions only, so biases, LayerNorm weights and other vectors are
+   not decayed (:func:`build_optimizer`; a continued run may set or drop the
+   key, and keeps the stored moments: :func:`load_optimizer_state`). The
+   network is any ``build_model`` network, so PPO and DAgger checkpoints
+   warm-start it through ``init_from``.
 
 Checkpoints, select evals and ``best`` follow ``train_ppo`` (one epoch = one
 iteration). A resume restores the weights, optimizer, replay buffer, counters
@@ -365,6 +372,9 @@ ALPHAZERO_OPTIONAL["revive_dead_units"] = False
 #: A continued run's first launch widens the parent's network into the run's own without changing
 #: its outputs (the module docstring; catanrl.train.widen).
 ALPHAZERO_OPTIONAL["widen_from_parent"] = False
+#: ``weight_decay`` on the weight matrices only (parameters of two or more dimensions); biases,
+#: LayerNorm weights and every other vector get none (:func:`build_optimizer`).
+ALPHAZERO_OPTIONAL["weight_decay_matrices_only"] = False
 #: The values of ``policy_target`` that prune a PUCT root's visits (:func:`pruned_visits`);
 #: ``pruned_keep_better`` never cuts an action whose value is at least the most visited one's.
 PRUNED_TARGETS = ("pruned", "pruned_keep_better")
@@ -428,6 +438,9 @@ def check_train(train: Mapping[str, Any]) -> dict[str, Any]:
     widened = train.get("widen_from_parent", ALPHAZERO_OPTIONAL["widen_from_parent"])
     if widened is not True and widened is not False:
         raise ValueError(f"train.widen_from_parent must be true or false, not {widened!r}")
+    matrices = train.get("weight_decay_matrices_only", ALPHAZERO_OPTIONAL["weight_decay_matrices_only"])
+    if matrices is not True and matrices is not False:
+        raise ValueError(f"train.weight_decay_matrices_only must be true or false, not {matrices!r}")
     for key in ("outcome_vp_coef", "outcome_turns_coef"):
         value = train.get(key, 0.0)
         if isinstance(value, bool) or not isinstance(value, (int, float)) or value < 0.0:
@@ -1739,6 +1752,73 @@ class Monitors:
 # ---------------------------------------------------------------- the loop
 
 
+def _decay_layout(model: torch.nn.Module, groups: int) -> list[list[int]]:
+    """The positions in ``model.parameters()`` of each parameter group of the trainer's AdamW:
+    one group of all of them, or (``weight_decay_matrices_only``) the parameters of two or more
+    dimensions, then the rest."""
+    dims = [parameter.ndim for parameter in model.parameters()]
+    if groups == 1:
+        return [list(range(len(dims)))]
+    if groups == 2:
+        return [[i for i, d in enumerate(dims) if d >= 2], [i for i, d in enumerate(dims) if d < 2]]
+    raise RuntimeError(f"the trainer's optimizer has one parameter group or two (train.weight_decay_matrices_only), "
+                       f"not {groups}")
+
+
+def build_optimizer(model: torch.nn.Module, train: Mapping[str, Any]) -> torch.optim.AdamW:
+    """The trainer's AdamW at ``learning_rate`` and ``weight_decay``. Unset, every parameter is
+    in one group and decays (the optimizer of every run before the key). With
+    ``weight_decay_matrices_only`` there are two groups: the parameters of two or more
+    dimensions (the weight matrices of the linear layers, an embedding table) at
+    ``weight_decay``, and the rest (biases, LayerNorm weights and biases, a policy head's
+    ``nobody`` vector) at none. A parameter's update depends on its own group's options only,
+    so the two differ in the decay of the second group and in nothing else."""
+    lr, decay = float(train["learning_rate"]), float(train["weight_decay"])
+    if not train.get("weight_decay_matrices_only", False):
+        return torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=decay)
+    parameters = list(model.parameters())
+    matrices, rest = _decay_layout(model, 2)
+    return torch.optim.AdamW([{"params": [parameters[i] for i in matrices], "weight_decay": decay},
+                              {"params": [parameters[i] for i in rest], "weight_decay": 0.0}], lr=lr)
+
+
+def set_optimizer_options(optimizer: torch.optim.Optimizer, train: Mapping[str, Any]) -> None:
+    """Give ``optimizer`` (:func:`build_optimizer`'s, after a stored state was loaded into it, which
+    has the options it was saved under) the config's learning rate and weight decay: a continued
+    run learns at its own, on the stored moments. The second of two groups decays nothing."""
+    for index, group in enumerate(optimizer.param_groups):
+        group["lr"] = float(train["learning_rate"])
+        group["weight_decay"] = float(train["weight_decay"]) if index == 0 else 0.0
+
+
+def load_optimizer_state(optimizer: torch.optim.Optimizer, state: Mapping[str, Any], model: torch.nn.Module) -> None:
+    """Load a stored AdamW ``state`` (a trainer state's ``optimizer``) into ``optimizer``, which
+    holds ``model``'s parameters. A state with the optimizer's own groups loads as it is. One
+    with the other grouping (a state from before ``weight_decay_matrices_only``, or from a parent
+    without it, into a run with it; or the reverse) is re-indexed: AdamW keeps its moments and
+    step count per parameter, whatever group the parameter is in, so every parameter takes its
+    own stored entry and the options stay the optimizer's. A state that fits neither grouping
+    of this network is refused."""
+    saved = [list(group["params"]) for group in state["param_groups"]]
+    if len(saved) == len(optimizer.param_groups):
+        optimizer.load_state_dict(state)
+        return
+    theirs = _decay_layout(model, len(saved))
+    if [len(group) for group in saved] != [len(group) for group in theirs]:
+        raise RuntimeError(
+            f"the stored optimizer state has {len(saved)} parameter group(s) of {[len(g) for g in saved]} parameters; "
+            f"this network's has {[len(g) for g in theirs]} at that grouping (train.weight_decay_matrices_only "
+            "regroups a stored state of the same network only)")
+    position = {index: where for ids, places in zip(saved, theirs, strict=True)
+                for index, where in zip(ids, places, strict=True)}
+    own = optimizer.state_dict()
+    mine = _decay_layout(model, len(own["param_groups"]))
+    index_of = {where: index for group, places in zip(own["param_groups"], mine, strict=True)
+                for index, where in zip(group["params"], places, strict=True)}
+    own["state"] = {index_of[position[index]]: entry for index, entry in state["state"].items()}
+    optimizer.load_state_dict(own)
+
+
 def train_alphazero(variant: Any, writer: Any, *, monitors: bool = True) -> None:
     """AlphaZero on ``variant`` (a :class:`catanrl.config.Variant`) into ``writer``'s run.
     ``monitors=False`` (tests) leaves out :class:`Monitors`, which change nothing else."""
@@ -1790,8 +1870,7 @@ def _train(cfg: Mapping[str, Any], writer: Any, train: dict[str, Any], runtime: 
                          "run (catanrl fork); a run that starts fresh has no parent to widen")
     device = resolve_device(runtime.get("device", "auto"))
     model.to(device).eval()
-    optimizer = torch.optim.AdamW(model.parameters(), lr=float(train["learning_rate"]),
-                                  weight_decay=float(train["weight_decay"]))
+    optimizer = build_optimizer(model, train)
     selfplay = SelfPlay(plan, train, model=model, num_envs=int(env_cfg["num_envs"]),
                         threads=int(runtime.get("threads", 1)), seed=derive_seed(seed, "rollout", launch),
                         device=device, mode="strict" if strict else "fast",
@@ -1842,11 +1921,12 @@ def _train(cfg: Mapping[str, Any], writer: Any, train: dict[str, Any], runtime: 
                                    f"model.args.{{{', '.join(widen.WIDTHS)}}} only): {error}") from error
         else:
             model.load_state_dict(state["model"])
-            optimizer.load_state_dict(state["optimizer"])
+            # weight_decay_matrices_only: a state saved under the other grouping (a fork that sets or
+            # drops the key) is re-indexed, its moments kept
+            load_optimizer_state(optimizer, state["optimizer"], model)
             # The stored state has the options it was saved under too: a continued run (catanrl fork with
             # --set) learns at its own config's rate and weight decay, on the stored moments
-            for group in optimizer.param_groups:
-                group["lr"], group["weight_decay"] = float(train["learning_rate"]), float(train["weight_decay"])
+            set_optimizer_options(optimizer, train)
         replay.restore(state["replay"])
         iteration = int(state["epoch"])
         selfplay.decisions, selfplay.games = int(state["decisions"]), int(state["games"])

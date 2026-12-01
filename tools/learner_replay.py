@@ -125,8 +125,7 @@ def variants(args: argparse.Namespace) -> None:
         model = _model(cfg)
         model.load_state_dict(e0)
         model.cuda().eval()
-        optimizer = torch.optim.AdamW(model.parameters(), lr=float(train["learning_rate"]),
-                                      weight_decay=float(train["weight_decay"]))
+        optimizer = az.build_optimizer(model, train)
         rows = [{"call": 0, **read(model)}]
         start = time.time()
         for k in range(args.calls):
