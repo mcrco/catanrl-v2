@@ -1817,7 +1817,7 @@ python tools/revive_check.py az-2p-graph-m-uniform/main+1200-revive@e2100 \
 - The first learning steps run on a new optimizer, as in any run started from another net's weights.
 - The float32 difference (1e-4) is rounding of the shared weights, below the half-precision kernels' own error.
 
-*Used* by `az-2p-graph-m-uniform/main+1350-w384` (@exp:az-graph-m-w384).
+*Used* by `az-2p-graph-m-uniform/main+1350-w384` (@exp:az-graph-m-w384): the widened net trained normally and, after 450 iterations, played the same as its parent.
 
 #repro(```sh
 # the check alone, on 2p-graph-m-3 (writes nothing)
@@ -1830,15 +1830,15 @@ catanrl fork RUN --as NAME --set model.args.hidden=384 --set model.args.global_h
 pytest tests/test_widen.py
 ```)
 
-=== A leg from `2p-graph-m-3` grown to twice the width: `az-2p-graph-m-uniform/main+1350-w384` #chip("running") <exp:az-graph-m-w384>
+=== A leg from `2p-graph-m-3` grown to twice the width: `az-2p-graph-m-uniform/main+1350-w384` #chip("done") <exp:az-graph-m-w384>
 #meta(
-  dates: "2026-11-29 22:15 – (self-play should end about 06:00 on 2026-12-01, the row about 09:00)",
+  dates: "2026-11-29 22:15 – 2026-12-01 08:33",
   owner: "Marco (2026-11-29: \"yeah lets go with that\" on the wider net, and \"i apporve the 31 hr for 384\"); widening was among the options of a second opinion by Gemini",
   config: "fork of az-2p-graph-m-uniform/main+900 at iteration 1,800; config hash bd1abcbb",
   wandb: (("az-2p-graph-m-uniform-main-1350-w384-bd1abcbb", "az-2p-graph-m-uniform/main+1350-w384"),),
-  records: ("00823d23",),
+  records: ("0652ca4c", "00823d23"),
 )
-#tldr[Four ways of training `2p-graph-m-3` on left it where it was. This leg changes the net instead: *`2p-graph-m-3` grown to twice the width* (trunk 384, heads 512, global vector 192; 13.7M weights against 3.5M), starting as exactly the same player (@exp:az-widen), with its dead units restarted. 450 iterations at leg three's settings, about 31 h. Running; the first iterations are at the parent's level.]
+#tldr[Four ways of training `2p-graph-m-3` on left it where it was. This leg changes the net instead: *`2p-graph-m-3` grown to twice the width* (trunk 384, heads 512, global vector 192; 13.7M weights against 3.5M), starting as exactly the same player (@exp:az-widen), with its dead units restarted. 450 iterations at leg three's settings (31.3 h): *70.05%, no gain* against `2p-graph-m-3`'s 70.10% on the same 2,000 games (289 games only this leg won, 290 only `2p-graph-m-3`; p = 1.0). The wide net does sit closer to its search's targets on unseen positions (0.612 against 0.651), the first leg to move that number, and it plays the same. At 2.2 times the time per move it is the worse net per hour. Not registered; `2p-graph-m-3` stays best-2p.]
 
 *Question.* Is `2p-graph-m-3` held back by its width: does the same training make a wider copy of it stronger in the search?
 
@@ -1872,7 +1872,69 @@ pytest tests/test_widen.py
 - *Healthy:* no truncated games, value loss where the parent left it, policy entropy 0.37. The policy loss starts 0.005 above leg three's on the same games (the restarted units and the new optimizer).
 - *Memory:* 2.2 GB of the card in self-play. The box had 8 GB of RAM free at iteration 4; the timing runs' low was 4.4 GB at a state save, and the launcher stops the run under 3 GB.
 
-*Next.* The row, paired with `00823d23`.
+#lead[Result: no gain.]
+#figure(
+  btable(
+    columns: (1fr, auto, auto, auto, auto),
+    align: (left, right, right, right, right),
+    header: ([Net in the 1,024-sim search], [Score], [95% interval], [Games only this leg won / only that net], [Record]),
+    [*This leg's end* (iteration 2,250, twice the width)], [*70.05%*], [#ci[68.0][72.0]], [], [`0652ca4c`],
+    [`2p-graph-m-3`], [70.10%], [#ci[68.1][72.1]], [289 / 290, p = 1.0], [`00823d23`],
+    [Leg three's end (same recipe, narrow)], [69.00%], [#ci[66.9][71.0]], [289 / 268, p = 0.40], [`5340d1ac`],
+    [Wider-dose leg's end (`main+1500-wide`)], [70.55%], [#ci[68.5][72.5]], [294 / 304, p = 0.71], [`e24359e6`],
+    [Mean of that leg's checkpoints], [70.05%], [#ci[68.0][72.0]], [275 / 275, p = 1.0], [`b17cbdb6`],
+    [Revive leg's end], [69.30%], [#ci[67.2][71.3]], [295 / 280, p = 0.56], [`ac1961e1`],
+  ),
+  caption: [Scores against fr3's fair raw bot on the same 2,000 held-out games, each net paired by game with this leg's end (exact McNemar).],
+) <tab:az-graph-m-w384>
+- *Six nets within 1.6 pp.* Four times the weights and 450 iterations on them change the row by 0.05 pp.
+- *By seat:* 72.8% moving first, 67.3% second. No truncated or forfeited games.
+- *Not registered.* The checkpoint is `az-2p-graph-m-uniform/main+1350-w384@e2250#ad63296042af`.
+
+#lead[Training numbers at the end.] Means over each leg's iterations 2,201 to 2,250, beside `2p-graph-m-3`'s last 50:
+#figure(
+  btable(
+    columns: (1fr, auto, auto, auto, auto),
+    align: (left, right, right, right, right),
+    header: ([Measure], [`2p-graph-m-3`], [Leg three], [Wider dose], [This leg]),
+    [Value loss on the iteration's new positions], [0.495], [0.501], [0.491], [0.500],
+    [KL from the search's target to the net, new positions], [0.646], [0.651], [0.665], [0.612],
+    [Final-VP error (VP)], [1.84], [1.83], [1.83], [1.86],
+    [Turns-left error (turns)], [7.10], [6.99], [7.03], [6.86],
+    [Policy loss on the replay], [0.382], [0.384], [0.390], [0.400],
+    [Policy entropy on the replay (nats)], [0.370], [0.375], [0.382], [0.394],
+    [Top-move agreement with the iteration-900 net (probe)], [82.9%], [81.9%], [80.3%], [80.8%],
+  ),
+  caption: [New positions are scored before the net trains on them. A leg's 50-iteration means of the value loss wander by about 0.005.],
+) <tab:az-graph-m-w384-train>
+- *The wide net predicts its search better on unseen positions.* The KL fell from 0.642 over the first 50 iterations to about 0.60 from iteration 2,000 on and stayed there (last five windows 0.602, 0.608, 0.598, 0.608, 0.612). Leg three's twelve windows all lie between 0.643 and 0.654. No earlier leg from `2p-graph-m-3` moved this number down.
+- *It did not turn into wins.* The same search with this net wins as often. A better fit to the search's targets is not strength at this resolution; the value loss on new positions did not move at all (0.500).
+- *The policy is softer* (entropy 0.394 against 0.375) and the replay's policy loss is higher (0.400 against 0.384).
+
+#lead[The restart did not hold: 862 units dead at the end.] Counted as at the launch, on 8,192 positions spread over the replay:
+#figure(
+  btable(
+    columns: (1fr, auto, auto, auto),
+    align: (left, right, right, right),
+    header: ([Never-firing units], [Of], [At the launch, after widening], [This leg's end]),
+    [Input projections], [1,152], [350], [77],
+    [Policy head], [3,584], [526], [186],
+    [Value head], [1,024], [240], [28],
+    [Outcome head], [2,048], [368], [441],
+    [Soft policy head], [3,584], [990], [130],
+    [*All*], [*11,392*], [*2,474*], [*862*],
+  ),
+  caption: [`tools/revive_check.py`. All 2,474 were restarted at the launch, so the right column is units that died during the leg. Message-passing layers: 14 and 19 of 4,608.],
+) <tab:az-graph-m-w384-units>
+- *862 dead after 450 iterations at learning rate 5e-5,* against 73 of 5,696 after the revive leg's 300 at 1.5e-5. On the run's own probe positions the count rose all the way: 356 at iteration 1,825, 800 at 2,000, 1,046 at 2,250.
+- *The outcome head ends with more dead units than it started with* (441 against 368): half of all the dead units, in the head that predicts final VP and turns left.
+
+#lead[Cost.] 450 iterations in 31.3 h (median 248 s; `2p-graph-m-3`'s recipe on the narrow net takes about 115 s), 76,095 games and 3.40M recorded positions. The row took 177.4 minutes at 11.3 games a minute (the narrow net: 82 minutes). 34.3 h in all, 9% of it evaluation.
+- *Per hour the wide net is the worse one.* It moves at 2.2 times the cost and scores the same at the same number of simulations. In the same time the narrow net could search about twice as much, and four times the search was worth 3.75 pp on `2p-graph-m-2` (@exp:az-graph-m).
+
+#lead[Limits.] One row against one opponent at one search size. 450 iterations, not the 600 of leg three and of the wider-dose leg; the KL stopped falling 250 iterations before the end. Width, restarted units and a new optimizer came together and are not separated.
+
+*Next.* Open, for Marco. Five ways of training `2p-graph-m-3` on, the last with four times the weights, all land within the row's noise.
 
 #repro(```sh
 catanrl fork az-2p-graph-m-uniform/main+900 --as main+1350-w384 --set train.iterations=2250 \
@@ -1880,4 +1942,7 @@ catanrl fork az-2p-graph-m-uniform/main+900 --as main+1350-w384 --set train.iter
   --set train.widen_from_parent=true --set train.revive_dead_units=true \
   --set 'eval.final=[{suite: {name: heldout-2p-fr, boards: 1000}, lineup: ["MCTS:ckpt=az-2p-graph-m-uniform/main+1350-w384@latest:sims=1024:dets=1:pending=64:reuse=true:transpositions=true:kernels=fused16:groups=2", "BELIEF:ckpt=ppo-2p-fr3/full@e4350#43eca7ffdd41:worlds=16"]}]'
 catanrl run az-2p-graph-m-uniform/main+1350-w384     # 450 iterations, then the row
+# the dead units at the end (8,192 positions of the wide net do not fit the 8 GB card at once)
+python tools/revive_check.py az-2p-graph-m-uniform/main+1350-w384@e2250 \
+  runs/az-2p-graph-m-uniform/main+1350-w384/trainer_state.pt --device cpu
 ```)
