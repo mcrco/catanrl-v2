@@ -303,6 +303,62 @@ def test_a_fork_trains_at_its_own_learning_rate_and_weight_decay(monkeypatch):
     assert [m["learning_rate"] for m in parent.metrics()] == [TRAIN["learning_rate"]]
 
 
+# ---------------------------------------------------------------- several games ending in one step
+
+
+def test_the_rows_of_a_game_are_dropped_when_another_game_of_its_env_ended_in_the_same_step():
+    """The VecEnv plays on after a game ends until a seat has a choice, so a game without one ends
+    in the same step and the step's rewards hold both games' winners (the 2026-12-01 audit, 3.5).
+    _finish counts the env's finished games (as _last_outcome does for the outcome labels): one
+    game, and its rows are filed with the step's winner; more, and they are dropped and counted,
+    not labelled with whichever seat comes first. Real self-play on a standard map never has
+    two (asserted here on short games)."""
+    play, replay, _ = selfplay()
+    assert not play.outcome and play.finished.tolist() == [0, 0, 0, 0]
+    rng, stats = np.random.default_rng(1), {"leaves": 0.0, "full": 0.0, "depth": 0.0, "max_depth": 0.0}
+    for step in range(60):
+        play.step(0, step, rng, replay, stats)
+    assert play.games > 0 and play.finished.sum() == play.games and play.unattributed == 0
+    assert [int(play.vec.last_outcome(env)["games"]) for env in range(4)] == play.finished.tolist()
+
+    class Counting:
+        """The VecEnv, with env 0's count of finished games set by the test."""
+
+        def __init__(self, vec):
+            self.vec, self.games = vec, 0
+
+        def __getattr__(self, name):
+            return getattr(self.vec, name)
+
+        def last_outcome(self, env):
+            return {**self.vec.last_outcome(env), "games": self.games} if env == 0 else self.vec.last_outcome(env)
+
+    play.vec = vec = Counting(play.vec)
+    b = play.buffers
+    obs = b["observations"][0].astype(np.float16)
+
+    def end(games_ended: int, rewards: list[float]) -> None:
+        """Env 0's step: ``games_ended`` games over, with two rows of the first one pending."""
+        b["terminals"][:] = 0
+        b["terminals"][:2] = 1
+        b["rewards"][:2] = rewards
+        play.pending[0] = [_Pending(obs, None, seat, 2, 0, None, 0.0) for seat in (0, 1)]
+        vec.games = int(play.finished[0]) + games_ended
+        play._finish(replay)
+
+    size, games = replay.size, play.games
+    end(2, [1.0, 1.0])  # two games, a winner each: which won the first is not in the step
+    assert replay.size == size and play.unattributed == 1 and play.pending[0] == [] and play.games == games + 1
+    assert play.finished[0] == vec.games
+    end(2, [0.0, 1.0])  # nor here: seat 1 may have won the second, and the first been cut
+    assert replay.size == size and play.unattributed == 2
+    end(1, [0.0, 1.0])  # one game: seat 1 won it
+    assert replay.size == size + 2 and play.unattributed == 2
+    assert replay.value[size:size + 2].tolist() == [[0.0, 1.0], [1.0, 0.0]]  # seat-relative: own slot first
+    end(1, [0.0, 0.0])  # one game, cut at the turn limit: shared
+    assert replay.size == size + 4 and replay.value[size + 2:size + 4].tolist() == [[0.5, 0.5], [0.5, 0.5]]
+
+
 # ---------------------------------------------------------------- weight_decay_matrices_only
 
 

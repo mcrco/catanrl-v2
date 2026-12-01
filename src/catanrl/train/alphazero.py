@@ -1035,9 +1035,14 @@ class SelfPlay:
         self.mask = slice(model.mask_offset, model.mask_offset + model.num_actions)
         self.pending: list[list[_Pending]] = [[] for _ in range(num_envs)]
         #: The outcome head's labels are recorded (model.args.outcome), and the games each env
-        #: has finished as this object saw them (against VecEnv.last_outcome's count).
+        #: has finished as this object saw them (against VecEnv.last_outcome's count; the reset
+        #: itself finishes none unless a game ends before any seat has a choice).
         self.outcome = bool(getattr(model, "outcome", False))
-        self.finished = np.zeros(num_envs, dtype=np.int64)
+        self.finished = np.array([int(self.vec.last_outcome(env)["games"]) for env in range(num_envs)],
+                                 dtype=np.int64)
+        #: Games whose rows were not filed: more than one game of their env ended in the step
+        #: (_finish), so the step's rewards do not say who won which.
+        self.unattributed = 0
         self.ply = np.zeros(num_envs, dtype=np.int64)
         self.decisions = 0
         self.games = 0
@@ -1269,13 +1274,22 @@ class SelfPlay:
         """``VecEnv.last_outcome`` of the game ``env`` just finished, with ``known``: its end
         labels that game's positions. Not when the game was cut at the turn limit (no winner,
         no end to count turns to), nor when it is not the one game the env finished since the
-        last terminal seen here."""
+        last terminal seen here. ``several``: the env finished more than one since then."""
         last = dict(self.vec.last_outcome(env))
-        last["known"] = not last["truncated"] and int(last["games"]) == int(self.finished[env]) + 1
+        ended = int(last["games"]) - int(self.finished[env])
+        last["known"] = not last["truncated"] and ended == 1
+        last["several"] = ended > 1
         self.finished[env] = int(last["games"])
         return last
 
     def _finish(self, replay: ReplayBuffer) -> None:
+        """File the rows of the games that ended in the last ``VecEnv.step``: their value targets
+        from the step's rewards (the winner's row has 1). The VecEnv plays on after a game ends
+        until a seat has a choice, so a game in which no seat ever has one (a crowded map that
+        leaves no open node, beside bot seats) ends in the same step, and the step's rewards
+        then hold every such game's winner: the rows of the game that was under way cannot be
+        told a winner, and are dropped (``unattributed`` counts them) rather than labelled with
+        another game's. No standard map ends a game before its first placement."""
         b = self.buffers
         players = self.players
         for env in np.flatnonzero(b["terminals"].reshape(-1, players)[:, 0]):
@@ -1287,8 +1301,13 @@ class SelfPlay:
             if int(env) in self.trees:  # reuse: the game is over (won or truncated) and reset
                 pool, sid, _, _ = self.trees.pop(int(env))
                 pool.remove(sid)
-            last = self._last_outcome(int(env)) if self.outcome else None
+            last = self._last_outcome(int(env))
             if not rows:
+                continue
+            if last["several"]:
+                self.unattributed += 1
+                print(f"self-play: env {int(env)} ended more than one game in a step; the {len(rows)} positions of "
+                      f"the first are not filed ({self.unattributed} such games so far)", flush=True)
                 continue
             rewards = b["rewards"][env * players : (env + 1) * players]
             winner = int(np.argmax(rewards)) if rewards.max() > 0 else None
@@ -1301,7 +1320,7 @@ class SelfPlay:
                 np.array([r.policy is not None for r in rows]),
                 np.stack([t for t, _ in targets]),
                 np.stack([p for _, p in targets]),
-                outcome_labels(rows, last, players) if last is not None else None,
+                outcome_labels(rows, last, players) if self.outcome else None,
                 search_labels(rows, players) if self.search else None,
             )
 
