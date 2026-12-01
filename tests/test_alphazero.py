@@ -865,7 +865,7 @@ def test_check_train_refuses_targets_it_cannot_build():
         pruned = {**ALPHAZERO_KEYS, "policy_target": "pruned", "root": "puct", "dets": dets}
         assert check_train(pruned)["policy_target"] == "pruned"
     assert check_train({**ALPHAZERO_KEYS, "kernels": "fused16"})["kernels"] == "fused16"
-    for bad, match in (({"policy_target": "visits"}, "engine, gumbel or pruned"),
+    for bad, match in (({"policy_target": "visits"}, "engine, gumbel, pruned or pruned_keep_better"),
                        ({"policy_target": "gumbel", "root": "puct"}, "Gumbel root's improved policy; a PUCT"),
                        ({"policy_target": "pruned"}, "PUCT root's visits"),  # the default root is gumbel
                        ({"policy_target": "pruned", "root": "puct", "dets": 2}, "dets 0 or 1"),
@@ -1090,6 +1090,107 @@ def test_pruned_visits_at_the_edges():
     # several root worlds each ran their own PUCT: refused
     with pytest.raises(ValueError, match="one root world"):
         pruned_visits(np.stack([logits, logits]), legal, n, values, c_puct=0.75)
+
+
+def test_keep_better_never_cuts_an_action_valued_at_least_as_the_most_visited_one():
+    """The case of the 2026-12-01 audit (1.1). Action A: prior 0.99, Q 0.50, 900 visits. Action B:
+    prior 0.0005, Q 0.52, 400 visits: a move the search found better than the network's
+    favourite. The bar S is A's PUCT score, above A's Q by A's exploration term, so B's Q lies
+    between the two: under ``pruned`` B is cut to the visits its tiny prior earns, here none;
+    with ``keep_better`` (policy_target: pruned_keep_better) B keeps all 400."""
+    c = 0.75
+    weights = {0: 0.99, 1: 0.0005, 2: 0.0095}
+    visits, q = {0: 900, 1: 400}, {0: 0.50, 1: 0.52}
+    logits, legal, n, values, prior = hand_root(weights, visits, q)
+    assert prior[0] == pytest.approx(0.99) and prior[1] == pytest.approx(0.0005)
+    bar = q[0] + c * prior[0] * np.sqrt(1301.0) / 901.0
+    assert q[0] < q[1] < bar
+    old = pruned_visits(logits, legal, n, values, c_puct=c)
+    assert old.tolist() == [900, 0, 0, 0, 0, 0, 0, 0, 0]  # the defect, as documentation: B is gone
+    assert np.array_equal(old, pruned_visits(logits, legal, n, values, c_puct=c, keep_better=False))
+    new = pruned_visits(logits, legal, n, values, c_puct=c, keep_better=True)
+    assert new.tolist() == [900, 400, 0, 0, 0, 0, 0, 0, 0]
+    # an action whose Q equals the most visited one's is kept too; one just below is cut as before
+    logits, legal, n, values, _ = hand_root(weights, {0: 900, 1: 400, 2: 50}, {0: 0.50, 1: 0.50, 2: 0.4999})
+    assert pruned_visits(logits, legal, n, values, c_puct=c).tolist()[:3] == [900, 0, 8]
+    assert pruned_visits(logits, legal, n, values, c_puct=c, keep_better=True).tolist()[:3] == [900, 400, 8]
+
+
+def test_keep_better_is_the_old_rule_when_no_other_action_is_valued_as_high():
+    """With every other action's Q below the most visited one's (unvisited ones have none), the
+    two rules give the same visits to the bit: on the hand-made roots above and on random ones."""
+    c = 0.75
+    hand = [({0: 0.88, 1: 1e-12, 2: 0.08, 4: 0.015, 5: 0.01, 7: 0.01, 8: 0.005},
+             {0: 500, 1: 55, 2: 30, 4: 9, 5: 5, 7: 1}, {0: 0.60, 1: 0.40, 2: 0.58, 4: 0.55, 5: 0.50, 7: 0.50}),
+            ({1: 0.3, 3: 0.7, 6: 1e-9}, {6: 40}, {6: 0.2}),
+            ({1: 0.3, 3: 0.7, 6: 1e-9}, {1: 20, 3: 70, 6: 10}, {1: 0.4, 3: 0.5, 6: 0.45})]
+    for weights, visits, q in hand:
+        logits, legal, n, values, _ = hand_root(weights, visits, q)
+        old = pruned_visits(logits, legal, n, values, c_puct=c)
+        assert np.array_equal(old, pruned_visits(logits, legal, n, values, c_puct=c, keep_better=True))
+    assert old.tolist() != n.tolist()  # and the old rule did cut something
+    rng = np.random.default_rng(0)
+    cuts = 0
+    for _ in range(200):
+        size = 12
+        legal = rng.random(size) < 0.7
+        legal[:2] = True
+        logits = rng.normal(0.0, 3.0, size)
+        n = np.where(legal & (rng.random(size) < 0.8), rng.integers(1, 200, size), 0).astype(np.uint32)
+        n[0] = 500  # the most visited, with the highest Q
+        values = np.where(n > 0, rng.uniform(0.0, 0.69, size), np.nan)
+        values[0] = 0.7
+        old = pruned_visits(logits, legal, n, values, c_puct=c)
+        assert np.array_equal(old, pruned_visits(logits, legal, n, values, c_puct=c, keep_better=True))
+        cuts += int(old.sum() < n[legal].sum())
+    assert cuts > 100
+    # no visit at all, and no legal action: zeros under either rule
+    assert not pruned_visits(logits, legal, np.zeros(size, np.uint32), np.full(size, np.nan), c_puct=c,
+                             keep_better=True).any()
+
+
+def test_pruned_keep_better_is_a_policy_target_and_moves_no_other_configs_hash(monkeypatch):
+    """policy_target: pruned_keep_better resolves and is checked like pruned (a PUCT root, one
+    root world); a config that does not name it hashes as before; self-play under it hands
+    pruned_visits keep_better and under pruned does not."""
+    from catanrl.config import ConfigError, load_plan
+
+    assert load_plan("az-2p-kata").variants[0].config_hash == "2e3b1866f7a37e4a"  # a pruned config, as it was
+    pruned, better = variant("a", policy_target="pruned", root="puct"), variant("a", policy_target="pruned_keep_better",
+                                                                               root="puct")
+    assert better.config["train"]["policy_target"] == "pruned_keep_better"
+    assert better.config_hash != pruned.config_hash
+    assert {k: v for k, v in better.config["train"].items() if k != "policy_target"} == {
+        k: v for k, v in pruned.config["train"].items() if k != "policy_target"}
+    with pytest.raises(ConfigError, match="PUCT root's visits"):
+        variant("a", policy_target="pruned_keep_better")  # the default root is gumbel
+    with pytest.raises(ConfigError, match="dets 0 or 1"):
+        variant("a", policy_target="pruned_keep_better", root="puct", dets=2)
+    train = {**ALPHAZERO_KEYS, "policy_target": "pruned_keep_better", "root": "puct"}
+    assert check_train(train)["policy_target"] == "pruned_keep_better"
+    with pytest.raises(ValueError, match="PUCT root's visits"):
+        check_train({**train, "root": "gumbel"})
+    with pytest.raises(ValueError, match="dets 0 or 1"):
+        check_train({**train, "dets": 2})
+
+    import catanrl.train.alphazero as az
+
+    real, flags = az.pruned_visits, []
+
+    def spy(*args, **kwargs):
+        flags.append(kwargs.get("keep_better", False))
+        kept = real(*args, **kwargs)
+        assert np.all(kept >= real(*args, **{**kwargs, "keep_better": False}))  # it only ever keeps more
+        return kept
+
+    monkeypatch.setattr(az, "pruned_visits", spy)
+    for name, expected in (("pruned", False), ("pruned_keep_better", True)):
+        flags.clear()
+        play, replay, _ = selfplay(policy_target=name, root="puct", sims=16, fast_sims=4, full_search_prob=1.0)
+        rng, stats = np.random.default_rng(1), {"leaves": 0.0, "full": 0.0, "depth": 0.0, "max_depth": 0.0}
+        for step in range(4):
+            play.step(0, step, rng, replay, stats)
+        assert flags and all(flag is expected for flag in flags)
 
 
 class Sharp(BatchEvaluator):

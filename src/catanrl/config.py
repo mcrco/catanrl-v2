@@ -594,15 +594,17 @@ def _check_alphazero_targets(train: Mapping[str, Any], base: Mapping[str, Any]) 
     the trainer's come only after the run dir exists, and its failed folder then holds the variant."""
     if train["root"] not in ("puct", "gumbel"):
         raise ConfigError(f"train.root must be puct or gumbel, not {train['root']!r}")
-    if train["policy_target"] not in ("engine", "gumbel", "pruned"):
-        raise ConfigError(f"train.policy_target must be engine, gumbel or pruned, not {train['policy_target']!r}")
+    pruned = ("pruned", "pruned_keep_better")  # alphazero.PRUNED_TARGETS
+    if train["policy_target"] not in ("engine", "gumbel", *pruned):
+        raise ConfigError("train.policy_target must be engine, gumbel, pruned or pruned_keep_better, not "
+                          f"{train['policy_target']!r}")
     if train["policy_target"] == "gumbel" and train["root"] != "gumbel":
         raise ConfigError("train.policy_target: gumbel rebuilds a Gumbel root's improved policy; a PUCT root's "
                           "target is its visits (policy_target: engine or pruned)")
-    if train["policy_target"] == "pruned" and train["root"] != "puct":
+    if train["policy_target"] in pruned and train["root"] != "puct":
         raise ConfigError("train.policy_target: pruned prunes a PUCT root's visits by its PUCT scores; a Gumbel "
                           "root's target is its improved policy (policy_target: engine or gumbel)")
-    if train["policy_target"] == "pruned" and train["dets"] > 1:
+    if train["policy_target"] in pruned and train["dets"] > 1:
         raise ConfigError("train.policy_target: pruned reads one root world's prior, visits and Q; with dets > 1 "
                           "every world's tree runs PUCT on its own and the pool reports their sums (dets 0 or 1)")
     if not (train["target_c_visit"] >= 0.0 and train["target_c_scale"] >= 0.0):

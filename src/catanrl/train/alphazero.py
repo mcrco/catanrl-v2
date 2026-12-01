@@ -80,7 +80,11 @@
    forced (:func:`pruned_visits`): an action keeps the visits its value
    earns under the network's own prior, so the noise (and the root policy
    temperature and the forced playouts) still shapes the search and the move
-   played but is not taught back to the network. With ``reuse``
+   played but is not taught back to the network. ``policy_target:
+   pruned_keep_better`` is the same except that an action whose value is at
+   least the most visited action's is never cut (under ``pruned`` a move the
+   search found better than the network's favourite, on a tiny prior, can
+   lose all its visits). With ``reuse``
    a target counts every visit of its root, carried and new, and the pruned
    one reads the prior from the tree (``SearchPool.root_priors``).
    Value: each seat's outcome, seat-relative like the value head (slot k =
@@ -361,6 +365,9 @@ ALPHAZERO_OPTIONAL["revive_dead_units"] = False
 #: A continued run's first launch widens the parent's network into the run's own without changing
 #: its outputs (the module docstring; catanrl.train.widen).
 ALPHAZERO_OPTIONAL["widen_from_parent"] = False
+#: The values of ``policy_target`` that prune a PUCT root's visits (:func:`pruned_visits`);
+#: ``pruned_keep_better`` never cuts an action whose value is at least the most visited one's.
+PRUNED_TARGETS = ("pruned", "pruned_keep_better")
 #: The replay's search labels (value_search_blend, surprise_weight): the full search's value
 #: per slot, whether the position has one, and its policy surprise.
 SEARCH_LABELS = ("search_value", "has_search_value", "surprise")
@@ -385,15 +392,16 @@ def check_train(train: Mapping[str, Any]) -> dict[str, Any]:
         raise ValueError("train.pending and train.fast_pending count a search's leaves per network round (>= 1)")
     if train["kernels"] not in ("torch", "fused", "fused16"):
         raise ValueError(f"train.kernels must be torch, fused or fused16, not {train['kernels']!r}")
-    if train["policy_target"] not in ("engine", "gumbel", "pruned"):
-        raise ValueError(f"train.policy_target must be engine, gumbel or pruned, not {train['policy_target']!r}")
+    if train["policy_target"] not in ("engine", "gumbel", *PRUNED_TARGETS):
+        raise ValueError("train.policy_target must be engine, gumbel, pruned or pruned_keep_better, not "
+                         f"{train['policy_target']!r}")
     if train["policy_target"] == "gumbel" and train["root"] != "gumbel":
         raise ValueError("train.policy_target: gumbel rebuilds a Gumbel root's improved policy; a PUCT root's "
                          "target is its visits (policy_target: engine or pruned)")
-    if train["policy_target"] == "pruned" and train["root"] != "puct":
+    if train["policy_target"] in PRUNED_TARGETS and train["root"] != "puct":
         raise ValueError("train.policy_target: pruned prunes a PUCT root's visits by its PUCT scores; a Gumbel "
                          "root's target is its improved policy (policy_target: engine or gumbel)")
-    if train["policy_target"] == "pruned" and int(train["dets"]) > 1:
+    if train["policy_target"] in PRUNED_TARGETS and int(train["dets"]) > 1:
         raise ValueError("train.policy_target: pruned reads one root world's prior, visits and Q; with dets > 1 "
                          "every world's tree runs PUCT on its own and the pool reports their sums (dets 0 or 1)")
     if not (float(train["target_c_visit"]) >= 0.0 and float(train["target_c_scale"]) >= 0.0):
@@ -555,7 +563,7 @@ def gumbel_target(logits: np.ndarray, legal: np.ndarray, visits: np.ndarray, q: 
 
 
 def pruned_visits(logits: np.ndarray, legal: np.ndarray, visits: np.ndarray, q: np.ndarray, *,
-                  c_puct: float) -> np.ndarray:
+                  c_puct: float, keep_better: bool = False) -> np.ndarray:
     """A searched PUCT root's visit counts without the visits its Dirichlet noise forced, over
     the codec's index space (float64 [A], zero off ``legal``); ``policy_target: pruned``'s
     target is their distribution. The idea is KataGo's pruning of forced playouts from its
@@ -582,6 +590,12 @@ def pruned_visits(logits: np.ndarray, legal: np.ndarray, visits: np.ndarray, q: 
     * ``legal``: the root's actions (bool [A]); ``visits`` and ``q``: the pool's
       ``visits(id)`` and ``q(id)`` (NaN where unvisited, never read there).
     * ``c_puct``: the search's (``SearchConfig.c_puct``, engine units).
+    * ``keep_better`` (``policy_target: pruned_keep_better``): an action whose Q is at least
+      the most visited action's Q keeps its visits whatever its prior. Without it such an
+      action is cut like any other while its Q is below the bar S, which lies above the most
+      visited action's Q by that action's exploration term: a move the search found to be
+      better than the one the network preferred, on a small prior, loses the visits that say
+      so. With no such action the two rules agree.
 
     A root without a visit gives zeros, as the engine's target does. The arithmetic is float64.
     """
@@ -604,6 +618,9 @@ def pruned_visits(logits: np.ndarray, legal: np.ndarray, visits: np.ndarray, q: 
         earned = np.ceil(np.maximum(exploration * prior / gap - 1.0, 0.0))
     cut = (gap > 0.0) & (earned < n)
     cut[best] = False
+    if keep_better:  # NaN (unvisited) compares false, and such an action has no visits to keep
+        with np.errstate(invalid="ignore"):
+            cut &= ~(values >= values[best])
     kept[edges] = np.where(cut & (earned > 1.0), earned, np.where(cut, 0.0, n))
     return kept
 
@@ -997,6 +1014,8 @@ class SelfPlay:
         self.decided_options = {**self.options[1], "simulations": int(train.get("decided_fast_sims", 0))
                                 or int(train["fast_sims"])}
         #: policy_target: gumbel's sigma constants (None: the engine's target, or the pruned one).
+        #: policy_target: pruned_keep_better (pruned_visits' keep_better).
+        self.keep_better = train["policy_target"] == "pruned_keep_better"
         self.sigma = None if train["policy_target"] != "gumbel" else {
             "c_visit": float(train["target_c_visit"]), "c_scale": float(train["target_c_scale"]),
             "rescale": bool(train["target_rescale"]), "prior_temperature": float(train["target_prior_temperature"])}
@@ -1168,7 +1187,8 @@ class SelfPlay:
                                                    **self.sigma).astype(np.float16)
                         else:  # policy_target: pruned, at the c_puct the search scored its edges with
                             visits = pool.visits(sid)
-                            kept = pruned_visits(logits, legal, visits, pool.q(sid), c_puct=pool.config.c_puct)
+                            kept = pruned_visits(logits, legal, visits, pool.q(sid), c_puct=pool.config.c_puct,
+                                                 keep_better=self.keep_better)
                             policy = (kept / max(kept.sum(), 1.0)).astype(np.float16)
                             total = float(visits[legal].sum())
                             pruned.append(1.0 - kept.sum() / total if total else 0.0)
