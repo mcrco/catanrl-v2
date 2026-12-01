@@ -1946,3 +1946,84 @@ catanrl run az-2p-graph-m-uniform/main+1350-w384     # 450 iterations, then the 
 python tools/revive_check.py az-2p-graph-m-uniform/main+1350-w384@e2250 \
   runs/az-2p-graph-m-uniform/main+1350-w384/trainer_state.pt --device cpu
 ```)
+
+=== What the pruned policy target keeps of a search, and how many rounds a search takes #chip("done") <exp:az-target-audit>
+#meta(
+  dates: "2026-12-01",
+  owner: "Marco (2026-12-01: \"see docs/audit-2026-12-01.md\", an outside review of the repo by Gemini; then \"let's make all the valid fixes\")",
+  config: "scratch fork of az-2p-graph-m-uniform/main+900 at iteration 1,800, self-play only, outside runs/",
+  wandb: (),
+  records: (),
+)
+#tldr[An outside review claimed the policy target throws away better moves the search found, and that full searches waste network rounds. Both checked on 7,374 full searches of `2p-graph-m-3` at the line's self-play settings. *The target claim holds:* in 26% of searches the most visited move is not the best valued one, and pruning cuts the better move's share of the target from 17% to 13%, to nothing in 12% of those searches. The target ends up sharper than the net's own policy (entropy 0.30 against 0.35) and only 0.065 nats from it. *The rounds claim holds with a different cause:* a full search takes 43 to 44 network rounds where 25 would do, because a round ends at the first leaf that is still waiting for the network. Fixes for both are in @exp:az-audit-fixes.]
+
+*Question.* Does `policy_target: pruned` remove moves that the search valued above its most visited move, and how many network rounds does a 1,600-sim search take against the 25 that 64 leaves a round allow?
+
+#lead[Setup.] A fork of `2p-graph-m-3` run for self-play only with a recorder on every full search: per legal move the raw prior, the prior the search used (temperature 1.25 and root noise), visits, value and the visits the target kept. 7,374 searches with at least two legal moves; c_puct 0.75, 1,600 sims, 64 leaves a round, forced playouts 2.0.
+
+#lead[The rule.] The most visited move is kept whole. Its PUCT score with the *raw* prior is the bar. Every other move below the bar keeps only the visits PUCT with the raw prior would have given it, and none if that is one or fewer. A move the search reached through the root noise has a raw prior near zero, so it keeps nothing whatever its value.
+
+#lead[The target loses moves the search valued higher.]
+#figure(
+  btable(
+    columns: (1fr, auto),
+    align: (left, right),
+    header: ([Of 7,374 full searches], [Share]),
+    [Most visited move is not the best valued one (among moves with 50 visits or more)], [26.3%],
+    [#h(1em) that better move's share of the target, before pruning → after], [17.25% → 12.69%],
+    [#h(1em) that better move cut to nothing], [11.8% of them],
+    [A move valued above the most visited one (16 visits or more) loses visits], [24.9%],
+    [#h(1em) and is cut to nothing], [8.1%],
+    [Visits removed from higher-valued moves, of all visits], [2.9%],
+    [Visits removed from moves valued at or below the most visited one, of all visits], [10.8%],
+  ),
+  caption: [A fifth of the visits pruning removes (21%) come from moves the search valued higher than the move it visited most.],
+) <tab:az-target-audit>
+- *The moves cut to nothing are the ones the noise found.* Their raw prior is at most 0.0025 (median 1.1e-4); the prior the search used for them had a median of 0.013.
+- *The value edges are small.* Median 0.005, largest 0.046; no move more than 0.05 better was cut. The bar sits 0.027 above the most visited move's value on average.
+
+#lead[The target is sharper than the net.]
+#figure(
+  btable(
+    columns: (1fr, auto, auto),
+    align: (left, right, right),
+    header: ([Distribution over moves], [Entropy (nats)], [KL to the net's policy]),
+    [The net's raw policy], [0.354], [],
+    [The prior the search used], [0.996], [],
+    [Raw visits], [0.735], [0.638],
+    [Target, `pruned` (today)], [0.300], [0.065],
+    [Target, never cutting a move valued at least as high as the most visited one], [0.362], [0.14],
+  ),
+  caption: [Means over the 7,374 searches. The alternative rule differs from today's target at 26.1% of searches (mean total variation 0.028) and still removes 79% of the visits today's rule removes (10.8% of all visits against 13.7%).],
+) <tab:az-target-audit-entropy>
+- *Training mostly tells the net to agree with itself more firmly.* The pruned target is 0.065 nats from the policy that produced it and has less entropy than it.
+
+#lead[Full searches take 43 to 44 rounds, not 25.] A round collects up to 64 leaves per search and stops for a search at the first descent that reaches a leaf still waiting for the network. 75 to 77% of a full search's rounds before its last end that way, at a mean of 35 leaves.
+- *The cause is ordinary collisions in a young tree,* not the forced-playout loop the review blamed: skipping waiting children there is worth about one round.
+- *`selfplay/rounds` on W&B is not this number.* It is the slowest search of a step, the larger of the two groups.
+
+#lead[The review's other claims.] True and left alone: values are skewed inside a round by leaves in flight and exact at its end (1.3; its examples cannot occur as written); transpositions keep visits on nodes and drop some root children on reuse (1.4; deliberate, evals and deploy only); moves are sampled from unpruned visits (1.5); residual updates are non-negative and pooling is a mean (2.1; a new net generation); a fresh optimizer with no warm-up after widening (2.2; the losses did not jump); fast searches store no search value (2.3; deliberate); one sampled world is kept only between a turn's own consecutive decisions (2.4; by design). Weight decay at 1e-4 with learning rate 5e-5 shrinks weights by 5e-9 a step (1.6): confirmed by arithmetic.
+
+#lead[Limits.] One net, one set of settings, three iterations of self-play. The measurement says what the target contains, not what training on a different target does to strength.
+
+#repro(```sh
+# recorder, analysis and the records (7,374 searches) are kept outside the repo:
+ls ~/.cache/catanrl-audit-2026-12-01/   # driver.py analyze_targets.py analyze_rounds.py records.npz records_rounds.npz
+python ~/.cache/catanrl-audit-2026-12-01/analyze_targets.py ~/.cache/catanrl-audit-2026-12-01/records.npz
+```)
+
+=== A policy target that keeps better-valued moves, weight decay on weight matrices only, and searches that carry on past a collision #chip("running") <exp:az-audit-fixes>
+#meta(
+  dates: "2026-12-01 –",
+  owner: "Marco (2026-12-01: \"let's make all the valid fixes\")",
+  config: "branches wt/audit-train and wt/audit-engine; every change behind a new optional setting, off by default",
+  wandb: (),
+  records: (),
+)
+#tldr[The fixes for what @exp:az-target-audit confirmed, being built. None changes an existing config's hash or behaviour.]
+
+#lead[In work.]
+- *Policy target.* A pruning rule that never cuts a move valued at least as high as the most visited one.
+- *Weight decay.* Decay on weight matrices only, so a real strength can be set without shrinking biases and LayerNorm gains.
+- *Search rounds.* A descent that reaches a waiting leaf is backed out and the round carries on; measured against today's search for rounds, time per iteration and agreement of the result.
+- *Smaller.* Two games ending in one step in self-play's bookkeeping; PPO's last step of a segment in the policy loss; the OpenHex bridge's Year of Plenty mask and its Knight deadline.
