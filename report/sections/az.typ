@@ -2032,18 +2032,82 @@ ls ~/.cache/catanrl-audit-2026-12-01/   # driver.py analyze_targets.py analyze_r
 python ~/.cache/catanrl-audit-2026-12-01/analyze_targets.py ~/.cache/catanrl-audit-2026-12-01/records.npz
 ```)
 
-=== A policy target that keeps better-valued moves, weight decay on weight matrices only, and searches that carry on past a collision #chip("running") <exp:az-audit-fixes>
+=== A policy target that keeps better-valued moves, weight decay on weight matrices only, and searches that carry on past a collision #chip("done") <exp:az-audit-fixes>
 #meta(
-  dates: "2026-12-01 –",
+  dates: "2026-12-01",
   owner: "Marco (2026-12-01: \"let's make all the valid fixes\")",
-  config: "branches wt/audit-train and wt/audit-engine; every change behind a new optional setting, off by default",
+  config: "new optional settings, off by default; no existing config hash or stored eval key moves",
   wandb: (),
   records: (),
 )
-#tldr[The fixes for what @exp:az-target-audit confirmed, being built. None changes an existing config's hash or behaviour.]
+#tldr[The fixes for what @exp:az-target-audit confirmed, built and merged; no training run uses them yet. *Policy target:* `policy_target: pruned_keep_better` never cuts a move valued at least as high as the most visited one. *Weight decay:* `weight_decay_matrices_only` decays weight matrices and nothing else. *Search rounds:* `collision_retries: 4` brings a full search from 43.2 rounds to 25.5, and an iteration from 109.5 s to 104.5 s (5%): the GPU was already full, so half the rounds carry twice the rows each. The search's result stays within what a different seed changes.]
 
-#lead[In work.]
-- *Policy target.* A pruning rule that never cuts a move valued at least as high as the most visited one.
-- *Weight decay.* Decay on weight matrices only, so a real strength can be set without shrinking biases and LayerNorm gains.
-- *Search rounds.* A descent that reaches a waiting leaf is backed out and the round carries on; measured against today's search for rounds, time per iteration and agreement of the result.
-- *Smaller.* Two games ending in one step in self-play's bookkeeping; PPO's last step of a segment in the policy loss; the OpenHex bridge's Year of Plenty mask and its Knight deadline.
+#lead[Settings.]
+#figure(
+  btable(
+    columns: (auto, 1fr),
+    align: (left, left),
+    header: ([Setting], [What it does]),
+    [`train.policy_target: pruned_keep_better`], [`pruned`, except that a move whose value is at least the most visited move's keeps all its visits. With no such move the two rules give the same target bit for bit.],
+    [`train.weight_decay_matrices_only: true`], [Two optimizer groups: parameters of two or more dimensions at `weight_decay`, the rest (biases, LayerNorm) at none. A fork that sets it keeps its parent's optimizer moments.],
+    [`train.collision_retries: R`], [A descent that reaches a leaf still waiting for the network is given up and the next is made at once; the round ends after more than R in a row. The given-up descent's visits stay until the round ends, which is what turns the next one elsewhere, then are taken back. The simulation budget stays exact.],
+    [`train.exclude_inflight: true`], [Leaves in flight are kept out of value means (the review's claim 1.3). Built and measured; not recommended, see below.],
+  ),
+  caption: [All four are self-play settings. Eval and deploy searches are unchanged: 80 searches over five configurations are byte-identical before and after with the options off.],
+) <tab:az-audit-fixes-keys>
+- *The review's example.* Raw prior 0.99, value 0.50, 900 visits against raw prior 0.0005, value 0.52, 400 visits: `pruned` leaves the second move 0 visits, `pruned_keep_better` all 400.
+
+#lead[Carrying on past a collision halves the rounds and saves 5% of an iteration.] Scratch forks of `2p-graph-m-3`, the line's self-play settings, 8 timed iterations each, run one after another.
+#figure(
+  btable(
+    columns: (1fr, auto, auto, auto),
+    align: (left, right, right, right),
+    header: ([Self-play], [Today], [Retries 4], [Retries 8, in-flight excluded]),
+    [Rounds per full search (25 is the least)], [43.2], [25.5], [25.6],
+    [Leaves per search per round (of 64)], [34.9], [59.4], [58.9],
+    [Rounds cut short], [75.1%], [8.3%], [8.9%],
+    [Network batches per step], [117.7], [61.0], [63.2],
+    [Rows per batch], [514], [995], [961],
+    [Leaves per second (thousands)], [47.3–48.6], [50.5–52.0], [50.5–52.3],
+    [Seconds per iteration, median], [109.5], [104.5], [103.5],
+    [Positions over 8 iterations], [55,226], [55,277], [55,554],
+  ),
+  caption: [The gain over today's search is 6.5 s an iteration on average and positive in all 8 iterations.],
+) <tab:az-audit-fixes-rounds>
+- *Rounds were not the cost.* A step's batch was already 514 rows; with half the rounds each batch is twice as large and the leaves per second rise by about 7%.
+
+#lead[The search's result at equal simulations.] 2,250 self-play positions, fresh trees, 1,600 sims, each arm against today's search with the same seed.
+#figure(
+  btable(
+    columns: (1fr, auto, auto, auto, auto),
+    align: (left, right, right, right, right),
+    header: ([Arm], [Rounds], [Same most visited move], [Pruned target, total variation], [Root value, mean change]),
+    [Today, another seed (noise reference)], [45.7], [95.1%], [0.0225], [−0.0001],
+    [Retries 1], [29.7], [97.3%], [0.0178], [−0.0002],
+    [Retries 4], [27.1], [96.9%], [0.0200], [−0.0006],
+    [Retries 16], [26.3], [96.7%], [0.0212], [−0.0010],
+    [Retries 64], [25.8], [96.0%], [0.0246], [−0.0013],
+    [In-flight excluded alone], [54.7], [95.1%], [0.0271], [+0.0012],
+    [Retries 8, in-flight excluded], [27.1], [95.4%], [0.0260], [+0.0011],
+  ),
+  caption: [Mean depth falls from 9.84 to 9.74 at 4 retries and 9.54 at 64.],
+) <tab:az-audit-fixes-quality>
+- *Four retries change the target less than a new seed does* (0.020 against 0.0225).
+- *Excluding leaves in flight is not worth turning on.* Alone it adds collisions (54.7 rounds): counting a leaf in flight as a loss is what steers the next descent away. With retries it gives the same speed and moves the target more than a seed does.
+
+#lead[Smaller fixes, not behind a setting.]
+- *Self-play bookkeeping.* Two games ending in one step would label the first game's rows with the second's winner. No current config can reach it; such rows are now dropped and counted.
+- *PPO.* A segment's last step, whose advantage is never computed, is out of the policy loss. The training library uses one mask, so it is also out of the entropy bonus and the logged KL.
+- *Search agents answer within the mask.* If the search picks a move the OpenHex mask has removed (a Year of Plenty the bank cannot pay), the agent answers the most visited allowed move, not the default.
+- *An OpenHex Knight keeps time for its robber.* A decision with a playable Knight stops at 75% of the move's remaining time. Every such decision that does not play the Knight searches a quarter less; takes effect at the next deploy.
+
+#lead[Limits.] No games played: the search comparison is of visit counts and values, not of strength. One timing run per arm. The forced-playout skip of waiting children is bundled with the retries. Not fixed: a PPO reward on a segment's first step is never read (needs the PufferLib fork).
+
+*Next.* Open, for Marco: a leg from `2p-graph-m-3` with the first three settings.
+
+#repro(```sh
+catanrl fork az-2p-graph-m-uniform/main+900 --as NAME --set train.policy_target=pruned_keep_better \
+  --set train.weight_decay_matrices_only=true --set train.collision_retries=4
+# the engine's measurement scripts, logs and arrays (outside the repo)
+ls ~/.cache/catanrl-audit-engine-2026-12-01/
+```)
