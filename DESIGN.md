@@ -161,7 +161,12 @@ A PUCT root can also flatten its priors (`root_policy_temperature`) and
 bring every action it has visited up to `sqrt(k * prior * visits)` visits
 (`forced_playouts`), both KataGo's and both for self-play's full searches
 only (`train.root_policy_temperature`, `train.forced_playouts`; no agent
-has them).
+has them). With several leaves per round a descent can reach a leaf whose
+evaluation is still awaited: the search's round ends there, or with
+`collision_retries` the descent is given up and the next made at once (its
+path keeps one visit until the round's leaves are issued); `exclude_inflight`
+keeps visits in flight out of the value means. Both are off by default and
+self-play's (`train.collision_retries`, `train.exclude_inflight`).
 `advance()` re-roots a search at a deterministic root action's child, keeping
 the subtree: the MCTS agent's `reuse` option (6.5) carries a seat's search
 from one decision to the next when the real game evolved by exactly the

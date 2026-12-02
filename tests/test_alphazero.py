@@ -1836,6 +1836,77 @@ def test_root_exploration_is_optional_hashed_and_refused_where_it_cannot_work():
     assert kata.config_hash == "2e3b1866f7a37e4a" and not set(UNSET) & set(kata.config["train"])
 
 
+# ---------------------------------------------------------------- collisions (train.collision_retries,
+# train.exclude_inflight)
+
+COLLIDE = {"collision_retries": 8, "exclude_inflight": True}
+COLLIDE_UNSET = {"collision_retries": 0, "exclude_inflight": False}
+
+
+def test_collision_options_are_optional_hashed_and_checked():
+    """Absent from ALPHAZERO_KEYS and alphazero.yaml, so configs without the two keys hash as before
+    they existed (az-2p-kata's pinned hash); a non-negative integer and a bool, for either root."""
+    assert COLLIDE_UNSET.items() <= ALPHAZERO_OPTIONAL.items() and COLLIDE_UNSET.items() <= TRAIN_OPTIONAL["alphazero"].items()
+    assert not set(COLLIDE_UNSET) & set(ALPHAZERO_KEYS) and not set(COLLIDE_UNSET) & set(check_train(ALPHAZERO_KEYS))
+    assert COLLIDE.items() <= check_train({**ALPHAZERO_KEYS, **COLLIDE}).items()  # a Gumbel root too
+    assert check_train({**ALPHAZERO_KEYS, **COLLIDE_UNSET})["root"] == "gumbel"  # unset, spelled out
+    for bad, match in (({"collision_retries": -1}, "non-negative"), ({"collision_retries": 2.0}, "integer"),
+                       ({"collision_retries": True}, "integer"), ({"collision_retries": "8"}, "integer"),
+                       ({"exclude_inflight": 1}, "true or false"), ({"exclude_inflight": None}, "true or false")):
+        with pytest.raises(ValueError, match=match):
+            check_train({**ALPHAZERO_KEYS, **bad})
+    plain = variant("plain")
+    assert not set(COLLIDE_UNSET) & set(plain.config["train"])
+    unset = variant("plain", **COLLIDE_UNSET)
+    assert unset.config_hash == plain.config_hash and unset.config["train"] == plain.config["train"]
+    retries = variant("plain", collision_retries=8)
+    assert retries.config["train"]["collision_retries"] == 8 and "exclude_inflight" not in retries.config["train"]
+    both = variant("plain", **COLLIDE)
+    assert COLLIDE.items() <= both.config["train"].items()
+    assert len({plain.config_hash, retries.config_hash, both.config_hash,
+                variant("plain", collision_retries=4).config_hash}) == 4
+    for bad, match in (({"collision_retries": -1}, "non-negative"), ({"collision_retries": 1.5}, "integer"),
+                       ({"collision_retries": True}, "integer"), ({"exclude_inflight": "yes"}, "bool"),
+                       ({"collision_retry": 8}, "collision_retries")):
+        with pytest.raises(ConfigError, match=match):
+            variant(**bad)
+    kata = load_plan("az-2p-kata").variants[0]
+    assert kata.config_hash == "2e3b1866f7a37e4a" and not set(COLLIDE_UNSET) & set(kata.config["train"])
+
+
+@pytest.mark.parametrize("reuse", [False, True])
+def test_collision_options_reach_every_pool_and_keep_the_budgets(reuse):
+    """Unset, no pool has the options (the engine's defaults: the search as it was). Set, every
+    pool has them, the fast searches' too, and self-play runs: each search still makes exactly its
+    simulations (a re-rooted one tops its root up), with descents that collided on the way and
+    nothing left in flight."""
+    common = {"root": "puct", "sims": 96, "fast_sims": 24, "pending": 16, "fast_pending": 4, "full_search_prob": 0.5,
+              "forced_playouts": 2.0, **({"reuse": True} if reuse else {})}
+    plain = selfplay(**common)[0]
+    assert all({key: getattr(pool.config, key) for key in COLLIDE_UNSET} == COLLIDE_UNSET for pool in plain.pools)
+    torch.manual_seed(0)
+    play, replay, _ = selfplay(**common, **COLLIDE)
+    assert all({key: getattr(pool.config, key) for key in COLLIDE} == COLLIDE for pool in play.pools)
+    watched, seen = watch(play), []
+    for pool in watched:
+        def select(sid, temperature, pool=pool):
+            stats = pool.pool.stats(sid)
+            seen.append((int(pool.pool.visits(sid).sum()), int(stats.simulations), int(stats.collisions),
+                         int(stats.in_flight)))
+            return pool.pool.select(sid, temperature)
+        pool.select = select
+    rng, stats = np.random.default_rng(0), {"leaves": 0.0, "full": 0.0, "depth": 0.0, "max_depth": 0.0}
+    for step in range(6):
+        play.step(0, step, rng, replay, stats)
+    visits, simulations, collisions, in_flight = (np.array(column) for column in zip(*seen))
+    assert len(seen) >= 16 and (simulations <= visits).all() and (simulations == visits).any()
+    if reuse:  # a root topped up to its cap, or played from as it is with more
+        assert (visits >= 24).all() and ((visits == 96) | (visits == 24) | (simulations == 0)).all()
+    else:  # every tree starts empty
+        assert set(visits.tolist()) == {96, 24} and (simulations == visits).all()
+    assert collisions.sum() > 0 and not in_flight.any()
+
+
 class Peaked(BatchEvaluator):
     """The network with its policy logits scaled up, far less than Sharp's: a prior under which PUCT
     alone leaves the root actions it visits well short of the visits forced playouts ask for, and

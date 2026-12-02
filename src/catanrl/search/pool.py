@@ -94,6 +94,10 @@ def search_config(params: Any, *, max_players: int, threads: int | None = None) 
     ``root_policy_temperature`` (unset: 1.0) and ``forced_playouts`` (unset: 0.0)
     are the engine's root exploration settings of the same names (PUCT roots;
     self-play's full searches, catanrl.train.alphazero): no MCTS agent has them.
+    ``collision_retries`` (unset: 0) and ``exclude_inflight`` (unset: false) are the
+    engine's settings of the same names for searches with several leaves per round:
+    carry on past a descent that reaches a leaf still awaiting evaluation, and keep
+    visits in flight out of the value means (self-play's searches; no MCTS agent has them).
     ``free_backlog`` is not a parameter: :data:`FREE_BACKLOG_ENV` sets it.
     """
     get = params.get if isinstance(params, Mapping) else lambda key, default=None: getattr(params, key, default)
@@ -131,6 +135,8 @@ def search_config(params: Any, *, max_players: int, threads: int | None = None) 
         transpositions=bool(get("transpositions", False)),
         root_policy_temperature=float(get("root_policy_temperature", 1.0)),
         forced_playouts=float(get("forced_playouts", 0.0)),
+        collision_retries=int(get("collision_retries", 0)),
+        exclude_inflight=bool(get("exclude_inflight", False)),
         **worlds,
         **free_backlog(),
     )
