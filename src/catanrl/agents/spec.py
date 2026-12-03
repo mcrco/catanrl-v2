@@ -17,6 +17,9 @@ draws from the exact posterior over hidden steals (``cpp.TrackerMode``).
 draws ``dets`` of them, ``likely`` takes the ``dets`` most likely deals of the
 hidden cards and searches each by its probability among them
 (``cpp.WorldChoice``; keyed only when set).
+``pick`` (MCTS) is the move a finished search plays: ``search`` (the default) the
+engine's own choice, ``value`` the best-valued of the root's final candidates
+(keyed only when set).
 
 ``PREDICT`` (DESIGN 2.1) plays a ``public`` or ``full`` policy (``ckpt``) on one
 row: the game's private row with the other seats' hidden features filled in
@@ -122,6 +125,13 @@ class MctsParams:
     #: The engine refuses a position with too many deals to list (several seats holding
     #: unknown resource cards; a two-player position always lists).
     world_choice: Literal["sample", "likely"] = field(default="sample", metadata={"key_if_set": True})
+    #: The move a finished search plays. ``search``: the engine's own choice (PUCT: the most
+    #: visited; Gumbel: the Sequential Halving winner, the best noise + log prior + sigma(Q) of
+    #: its final candidates, where a prior near 1 outweighs a few points of value: on the site
+    #: the 2,048-simulation bot kept eight moves its own search valued 1 to 8 points under the
+    #: other finalist). ``value``: the best-valued of the root's final candidates, the actions
+    #: with at least three quarters of the most visits (a Gumbel root's last two survivors).
+    pick: Literal["search", "value"] = field(default="search", metadata={"key_if_set": True})
     dedup: bool = field(default=True, metadata={"execution": True})
     #: Leaves one search sends to the network per forward (virtual visits while they
     #: wait). More leaves per forward is what makes a GPU pay: at 1 the search is one
@@ -382,6 +392,8 @@ def _build_params(key: str, args: Sequence[Any], named: Mapping[str, Any]) -> An
             raise SpecError("MCTS: deadline is seconds a decision may search (> 0; 0 for none)")
         if params.groups < 1:
             raise SpecError("MCTS: groups counts search groups (>= 1; 1 for one pool)")
+        if params.pick == "value" and params.temperature != 0:
+            raise SpecError("MCTS: pick=value plays the best-valued final candidate and takes no temperature")
     if key == "BELIEF" and params.worlds < 1:
         raise SpecError("BELIEF: worlds must be positive")
     if key == "PREDICT" and not params.predictor:

@@ -7,6 +7,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import cppanatron as cpp
+import numpy as np
 import pytest
 import torch
 from catanatron.models.player import Color
@@ -192,6 +193,48 @@ def test_a_deadline_is_keyed_only_when_set_and_only_the_server_takes_it(ckpts):
             resolve_agent("MCTS:ckpt=exp/v:sims=8:deadline=45", harness=harness)
     with pytest.raises(SpecError, match="deadline"):
         resolve_agent("MCTS:ckpt=exp/v:sims=8:deadline=-1", harness="server")
+
+
+def test_pick_is_keyed_only_when_set_and_plays_the_best_valued_final_candidate(ckpts):
+    """pick=value plays the best-valued of the root's final candidates in place of the search's
+    own choice: keyed when set, and the default leaves every canonical spec and key as it was."""
+    base = resolve_agent("MCTS:ckpt=exp/v:sims=8:root=gumbel")
+    written = resolve_agent("MCTS:ckpt=exp/v:sims=8:root=gumbel:pick=search")
+    assert written.canonical == base.canonical and written.key_dict() == base.key_dict()
+    assert "pick" not in base.key_dict()["params"] and "pick" not in keyed_fields(base.params)
+    value = resolve_agent("MCTS:ckpt=exp/v:sims=8:root=gumbel:pick=value")
+    assert value.canonical == base.canonical + ":pick=value" and value.fair
+    assert value.key_dict()["params"] == {**base.key_dict()["params"], "pick": "value"}
+    assert value.key_dict()["search"] == base.key_dict()["search"]  # the search itself is the same
+    with pytest.raises(SpecError, match="pick=value"):
+        resolve_agent("MCTS:ckpt=exp/v:sims=8:pick=value:temperature=1.0")
+    assert base.native(device="cpu").pick == "search"
+    native = value.native(device="cpu")
+    assert native.pick == "value"
+
+    class Root:
+        def __init__(self, visits, q):
+            self._visits, self._q = np.array(visits, dtype=np.uint32), np.array(q, dtype=np.float64)
+
+        def visits(self, sid):
+            return self._visits
+
+        def q(self, sid):
+            return self._q
+
+    nan = float("nan")
+    # The two finalists (480 visits each): the search chose 0, the other is valued 5 points higher.
+    assert native._picked(Root([480, 480, 224, 32, 0], [0.50, 0.55, 0.70, 0.90, nan]), 7, 0) == 1
+    assert native.counters["repicked"] == 1
+    # The search's own choice stands where it is the best-valued finalist, or the only one.
+    assert native._picked(Root([480, 479, 224, 0], [0.55, 0.50, 0.70, nan]), 7, 0) == 0
+    assert native._picked(Root([2048, 0, 0], [0.4, nan, nan]), 7, 0) == 0
+    # A choice that is no finalist (a search cut short) gives way to the best-valued one.
+    assert native._picked(Root([100, 480, 470], [0.9, 0.3, 0.4]), 7, 0) == 2
+    assert native._picked(Root([0, 0, 0], [nan, nan, nan]), 7, 1) == 1  # nothing searched
+    assert native.counters["repicked"] == 2
+    # pick=search never looks.
+    assert base.native(device="cpu")._picked(Root([480, 480], [0.1, 0.9]), 7, 0) == 0
 
 
 def test_world_choice_is_keyed_only_when_set(ckpts):

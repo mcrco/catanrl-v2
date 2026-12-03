@@ -511,6 +511,10 @@ class MctsAgent(NativeAgent):
         self.needs_trackers = self.config.determinizations > 0
         self.tracker_mode = tracker_mode_of(params)
         self.temperature = float(_param(params, "temperature", 0.0))
+        #: "search": the engine's choice; "value": the best-valued final candidate (the spec's ``pick``).
+        self.pick = str(_param(params, "pick", "search") or "search")
+        if self.pick not in ("search", "value"):
+            raise ValueError(f"MCTS: pick is search or value, not {self.pick!r}")
         #: Seconds a decision may search (0: none; the spec's ``deadline``).
         self.deadline = float(_param(params, "deadline", 0.0))
         #: A ``time.monotonic()`` instant a caller sets to end the next decisions' search
@@ -591,7 +595,7 @@ class MctsAgent(NativeAgent):
             self._search(pools, stop)
             if stop is not None:
                 self.counters["cut"] += sum(not pool.done(sid) for pool, sid in zip(pools, ids))
-            choices = [self._allowed(pool, sid, int(pool.select(sid, self.temperature)),
+            choices = [self._allowed(pool, sid, self._picked(pool, sid, int(pool.select(sid, self.temperature))),
                                      None if masks is None else masks[i])
                        for i, (pool, sid) in enumerate(zip(pools, ids))]
             self.counters["decisions"] += len(ids)
@@ -615,6 +619,25 @@ class MctsAgent(NativeAgent):
             self._live.clear()
             self._started.clear()
             raise
+
+    def _picked(self, pool: cpp.SearchPool, sid: int, choice: int) -> int:
+        """The move the search plays: its own ``choice``, or with ``pick=value`` the best-valued
+        of the root's final candidates (the actions with at least three quarters of the most
+        visits: a Gumbel root's last two survivors, whose visits are equal to within one, the
+        third having about half). The search's choice stands where it is one of the best-valued
+        (``counters['repicked']`` counts the decisions it does not)."""
+        if self.pick != "value":
+            return choice
+        visits = np.asarray(pool.visits(sid), dtype=np.int64)
+        q = np.asarray(pool.q(sid), dtype=np.float64)
+        final = (4 * visits >= 3 * max(1, int(visits.max()))) & np.isfinite(q)
+        if not final.any():
+            return choice
+        best = float(q[final].max())
+        if final[choice] and q[choice] >= best:
+            return choice
+        self.counters["repicked"] += 1
+        return int(np.flatnonzero(final & (q >= best))[0])
 
     def _allowed(self, pool: cpp.SearchPool, sid: int, choice: int, mask: np.ndarray | None) -> int:
         """The search's ``choice`` if the caller's ``mask`` allows it, which is every time the

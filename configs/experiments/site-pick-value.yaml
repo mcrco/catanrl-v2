@@ -1,0 +1,48 @@
+# does the site's 1v1 bot play better if its search plays the best-valued of its two final
+# candidates instead of the gumbel root's own choice? (marco, 2026-12-03: "yes, set it up".)
+#
+# why: the site bot (graph-m, 2,048 sims, gumbel root) got 8 moves graded bad or blunder in four
+# reviewed games. replayed on the bot vm (the table's spec, 9 seeds each), its own search valued the
+# review's best move 1-8 points of win chance above the move it played on every seed, and still
+# played that move in 61 of 72 searches: the network's prior on it was >= 0.999, and the gumbel
+# choice is the best noise + log prior + sigma(q) (sigma = (50 + visits) * 0.1 * rescaled q), which
+# a few points of value do not outweigh. `pick=value` (catanrl.agents.spec) plays the best-valued
+# of the root's final candidates (the actions with at least 3/4 of the most visits): on those 72
+# searches it plays the review's best move in 67. it is not a small change, though: in a 16-game
+# check at these settings it changed 298 of 1,578 decisions (19%), most of them choices between
+# near-equal values, where it trades the prior for the search's noisier value.
+#
+# rows (the site table's search on the gpu's half-precision kernels, each against the same
+# checkpoint's no-search policy, as site-fast-search; heldout-2p-fr is the site's 1v1 rules):
+#   - the search as the site plays it (pick=search, the default)
+#   - the same search with pick=value
+# first 1,000 boards in both seat orders, 2,000 games a row, the same games in both rows: each
+# row +-2.2 pp; the two paired by game (mcnemar), +-2.0 to 2.4 pp on the difference if a fifth to
+# a third of the games end differently (site-fast-search's 256 vs 512 pair: 21.5%), 80% power
+# for a gain of about 3 pp.
+#   uv run python tools/search_probe.py --pair <the first row's eval id> <the second's>
+#
+# decision (fixed before launch): pick=value is a deploy candidate for the site's search tables if
+# it scores above pick=search on the paired games at p < 0.05. deploying still waits for marco's go
+# (the bot vm's tree needs agents/spec.py and agents/native.py).
+#
+# cost (estimate): site-fast-search's 512-sim row took 171 min for 2,000 games, so ~11 h a row
+# at 2,048 sims, ~23 h in all, the gpu alone. the harness prints games a minute and an eta.
+#
+# launch (main; the fused kernels build with nvcc and ninja on PATH, and ninja is not in the venv):
+#   PATH=<a directory with ninja>:/opt/cuda/bin:$PATH catanrl run configs/experiments/site-pick-value.yaml
+name: site-pick-value
+kind: eval
+eval:
+  final:
+    - suite: {name: heldout-2p-fr, boards: 1000}
+      lineup:
+        - "MCTS:ckpt=graph-m-2p-lr/main@e22711#673425d606b5:sims=2048:dets=1:root=gumbel:c_puct=0.75:gumbel_m=16:pending=64:kernels=fused16"
+        - "BELIEF:ckpt=graph-m-2p-lr/main@e22711#673425d606b5:worlds=16"
+    - suite: {name: heldout-2p-fr, boards: 1000}
+      lineup:
+        - "MCTS:ckpt=graph-m-2p-lr/main@e22711#673425d606b5:sims=2048:dets=1:root=gumbel:c_puct=0.75:gumbel_m=16:pending=64:kernels=fused16:pick=value"
+        - "BELIEF:ckpt=graph-m-2p-lr/main@e22711#673425d606b5:worlds=16"
+runtime: {device: cuda, threads: 12, num_envs: 256, infer_rows: 512}
+meta:
+  wandb: {project: catanrl-v2, entity: myang2-california-institute-of-technology-caltech}
