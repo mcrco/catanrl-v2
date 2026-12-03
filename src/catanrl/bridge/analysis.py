@@ -14,7 +14,10 @@ for the other hands, never their true cards. The search's root gives
   value is a mean over every move the search tried, the bad ones too, and sat a
   point or more under it), the others share the rest as the root values them, and
 * the move's grade: the root value of the action played against the action
-  the search prefers (its most visited), as a loss in win probability.
+  the search prefers (its most visited), as a loss in win probability, and
+* what a shallower player would have done there: the network's own first choice
+  (its policy with no search, the root's priors over the worlds) and, where that
+  matters, the choice of a ``shallow`` search, each valued by the full search.
 
 Domestic trades (offers, answers, confirmations) are outside the network's
 action space: they are replayed but not graded. A forced move (one legal
@@ -29,35 +32,43 @@ The mover's information, not hindsight: the hidden hands are the worlds of the m
 tracker, so a move is judged on what its player could know. With ``world_choice=likely``
 those are the ``dets`` most likely deals, each weighted by its probability, not a couple
 of random draws; a position with too many deals to list (some 3- and 4-player ones) is
-searched on sampled worlds. With ``recheck``, a move graded ``inaccuracy`` or
+searched on sampled worlds. With ``recheck``, a move graded ``bad`` or
 worse is searched again with that many simulations, and that grade stands: a
 single small search can call a fine move a blunder. That check is one-sided (it clears
-false alarms and finds no miss: on a site game 256 simulations graded ``best`` three moves
-that 2,048 call inaccuracies), so the site's engines search every decision at 2,048 and
-re-check nothing (deploy/analyst.yaml).
+false alarms and finds no miss: on a site game 256 simulations took for the best move
+three that 2,048 put 1.25 to 2.5 points under it), so the site's engines search every
+decision at 2,048 and re-check nothing (deploy/analyst.yaml).
 
 The result is integers only (the lobby takes no floats)::
 
-    {"version": 2,
-     "engine": {"label": ..., "spec": ..., "recheck": simulations},
+    {"version": 3,
+     "engine": {"label": ..., "spec": ..., "recheck": simulations, "shallow": simulations},
      "evals": [[index, [per-mille win probability per seat, in state.colors order]], ...],
      "moves": [{"i": index, "c": color, "p": played, "b": best, "a": best action,
                 "g": grade, "n": legal actions, "s": stakes, "d": recheck simulations (if any),
+                "z": [the network's first choice, its value],
+                "y": [the shallow search's choice, its value] (a great move's only),
                 "top": [[action, value, visits], ...]}, ...],
      "summary": {"label": ..., "accuracy": {color: percent}, "grades": {color: {grade: n}},
                  "decisions": n, "rechecked": n}}
 
 ``index`` is the number of log entries before the decision (the replay's
-frame). A Catan move moves the odds far less than a chess move (most cost
-under a point of win chance), so the scale is chess.com's on losses four
-times as large: grades by the loss in percentage points, ``best`` (the
-search's own choice), ``excellent`` (< 0.5), ``good`` (< 1.25),
-``inaccuracy`` (< 2.5), ``mistake`` (< 5), ``blunder``; accuracy the mean
-per move of chess.com's curve ``103.17 exp(-0.04354 x) - 3.17`` at
-``x = 4 loss``, each move weighted by its decision's stakes (``s``: the best searched
-action's win chance over the mean of the searched actions', capped at 10 points), so a
-choice between equal options, or any move in a decided position, counts for next to
-nothing. (Preliminary: set from the first games' losses.)
+frame). Grades, by the loss in percentage points of win chance: ``good`` (< 1.5),
+``bad`` (< 5), ``blunder``. Three bands and no finer: on a site game two seeds of the
+same 2,048-simulation search moved a loss by up to 0.7 points and never moved a move
+across 1.25, and the site's bots with no search stayed under 1.5 on 93.7% of 3,980
+moves and under 5 on 98.7% (people: 87.4% and 97.0% of 2,748; the 1v1 reviewer's own
+first choice: 95.2% and 99.1% of 538 decisions), so ``good`` is the level of the
+network's first choice. Above ``good``, by the depth a move takes to find:
+``great`` is a move within the noise (0.75) of the search's best where the network's
+first choice would have been ``bad`` or worse (it takes a search to find), ``brilliant``
+one where the choice of a ``shallow`` search (256 simulations) is ``bad`` or worse too
+(it takes a deep one). Accuracy is the mean per move of Lichess's curve
+``103.17 exp(-0.04354 x) - 3.17`` at ``x = 4 loss`` (a Catan move moves the odds far
+less than a chess move), each move weighted by its decision's stakes (``s``: the best
+searched action's win chance over the mean of the searched actions', capped at 10
+points), so a choice between equal options, or any move in a decided position, counts
+for next to nothing.
 
 Speed: a game's decisions are independent, so they are searched together (a
 chunk at a time), each forward carrying a leaf of every search; and on a CPU
@@ -85,19 +96,22 @@ from catanrl.bridge.agent import ViewAgent, action_key
 
 logger = logging.getLogger(__name__)
 
-VERSION = 2
+VERSION = 3
 TRADE_TYPES = {"OFFER_TRADE", "ACCEPT_TRADE", "REJECT_TRADE", "CONFIRM_TRADE", "CANCEL_TRADE"}
 TRADE_PROMPTS = {"DECIDE_TRADE", "DECIDE_ACCEPTEES"}
-#: (grade, the loss in percentage points it stays under).
-GRADES = (("excellent", 0.5), ("good", 1.25), ("inaccuracy", 2.5), ("mistake", 5.0))
-#: Catan losses in chess.com's units (see the module doc).
+#: (grade, the loss in percentage points it stays under); beyond the last, a blunder.
+GRADES = (("good", 1.5), ("bad", 5.0))
+#: A loss a second search of the same position can give or take away (percentage points):
+#: a move this close to the best one found it.
+NOISE = 0.75
+#: The grades above ``good``: the best move where a shallower player goes wrong.
+FOUND = ("great", "brilliant")
+#: Catan losses in the accuracy curve's (chess) units (see the module doc).
 SCALE = 4.0
 TOP = 3
 
 
-def grade(loss_pp: float, best: bool) -> str:
-    if best:
-        return "best"
+def grade(loss_pp: float) -> str:
     for name, limit in GRADES:
         if loss_pp < limit:
             return name
@@ -105,7 +119,7 @@ def grade(loss_pp: float, best: bool) -> str:
 
 
 def accuracy(losses_pp: Sequence[float], weights: Sequence[float] | None = None) -> int | None:
-    """The mean of chess.com's per-move score (on losses ``SCALE`` times as large), each
+    """The mean of Lichess's per-move score (on losses ``SCALE`` times as large), each
     move weighted by ``weights`` (its decision's stakes) when given."""
     if not losses_pp:
         return None
@@ -195,12 +209,17 @@ class _Searcher(ViewAgent):
                 value = np.asarray(pool.value(sid), dtype=np.float64)
                 space = native.action_space
                 legal = np.flatnonzero(mask)
-                actions = {}
+                # The network's policy with no search: the root's priors, each world by its share.
+                prior = np.asarray(pool.root_priors(sid), dtype=np.float64).reshape(-1, len(q))
+                shares = np.asarray(pool.world_weights(sid), dtype=np.float64)
+                prior = shares @ prior if len(shares) == len(prior) else prior.sum(axis=0)
+                actions, priors = {}, {}
                 for index in legal:
                     chosen = action_to_json(to_catanatron_action(space.decode(game, int(index))))
                     actions[action_key(chosen)] = (json.loads(json.dumps(chosen)), float(q[index]),
                                                    int(visits[index]))
-                results.append({"actions": actions, "value": value, "seat": item["seat"],
+                    priors[action_key(chosen)] = float(prior[index])
+                results.append({"actions": actions, "priors": priors, "value": value, "seat": item["seat"],
                                 "colors": item["colors"]})
             return results
         finally:
@@ -358,18 +377,21 @@ class Analyst:
     With ``world_choice=likely`` in the spec, a position with too many deals to list is
     searched on sampled worlds instead (the same spec without it). ``recheck``: the
     simulations of a second, deeper search of every move graded ``recheck_from`` or
-    worse, whose grade replaces the first (None: no second search)."""
+    worse, whose grade replaces the first (None: no second search). ``shallow``: the
+    simulations of the search a ``great`` move is tried against, ``brilliant`` if that
+    search goes wrong too (None: no such search, and no ``brilliant``)."""
 
     def __init__(self, spec: Any, *, label: str = "", device: str = "cpu", infer_rows: int = 256,
                  onnx: int | None | str | Mapping[str, Any] = "auto", chunk: int = 128,
                  recheck: int | None = 2048,
-                 recheck_from: str = "inaccuracy") -> None:
+                 recheck_from: str = "bad", shallow: int | None = 256) -> None:
         if isinstance(spec, str) and not spec.startswith("MCTS:"):
             raise ValueError("an analysis searches: give an MCTS spec")
         self.spec = spec if isinstance(spec, str) else "MCTS"
         self.label = label or self.spec
         self.chunk = int(chunk)
         self.recheck = int(recheck) if recheck else None
+        self.shallow = int(shallow) if shallow else None
         names = [name for name, _ in GRADES] + ["blunder"]
         if recheck_from not in names:
             raise ValueError(f"recheck_from is one of {names}")
@@ -415,9 +437,10 @@ class Analyst:
             if progress is not None:
                 progress(done, total)
 
-        graded = {}
+        graded, roots = {}, {}
         for index, last in self._pass(game_id, docs, playable, log, decisions, None, first).items():
             graded[index] = self._grade(docs[index], log[index][0], last)
+            roots[index] = last
         rechecked = 0
         if self.recheck:
             worst = [i for i, (_, move) in graded.items() if move is not None and self._rank(move["g"]) >= self.recheck_from]
@@ -431,7 +454,13 @@ class Analyst:
                 if move is not None:
                     move["d"] = self.recheck
                 graded[index] = (evaluation, move)
+                roots[index] = last
                 rechecked += 1
+        if self.shallow:
+            # A great move against a shallow search: brilliant if that goes wrong as well.
+            great = [i for i, (_, move) in graded.items() if move is not None and move["g"] == "great"]
+            for index, last in self._pass(game_id, docs, playable, log, great, self.shallow, lambda done: None).items():
+                self._deepen(graded[index][1], log[index][0], roots[index], last, len(docs[index]["colors"]))
         evals, moves = [], []
         losses: dict[str, list] = {}
         weights: dict[str, list] = {}
@@ -453,12 +482,13 @@ class Analyst:
             "rechecked": rechecked,
             "seconds": int(time.monotonic() - started),
         }
-        return {"version": VERSION, "engine": {"label": self.label, "spec": self.spec, "recheck": self.recheck},
+        return {"version": VERSION,
+                "engine": {"label": self.label, "spec": self.spec, "recheck": self.recheck, "shallow": self.shallow},
                 "evals": evals, "moves": moves, "summary": summary}
 
     @staticmethod
     def _rank(name: str) -> int:
-        return ([n for n, _ in GRADES] + ["blunder"]).index(name) if name != "best" else -1
+        return ([n for n, _ in GRADES] + ["blunder"]).index(name) if name not in FOUND else -1
 
     def _pass(self, game_id: str, docs: list, playable: list, log: list, indices: Sequence[int],
               sims: int | None, progress: Callable[[int], None]) -> dict:
@@ -529,23 +559,48 @@ class Analyst:
             absolute[doc["colors"].index(_color(colors[(root + k) % seats]))] = float(value[k])
         actions = last["actions"]
         played = actions.get(_key(action))
-        ranked = sorted(actions.values(), key=lambda a: (-a[2], -_finite(a[1])))
+        ranked = _ranked(actions)
         best_action, best_q, _ = ranked[0]
         mover = doc["colors"].index(_color(colors[root]))
         evaluation = [index, _curve(absolute, mover, best_q, seats)]
         if played is None or not math.isfinite(played[1]):
             return evaluation, None  # not in the action space, or never visited
         is_best = _key(action) == action_key(best_action)
-        loss = 0.0 if is_best else max(0.0, _win(best_q, seats) - _win(played[1], seats)) * 100.0
-        return evaluation, {
+        loss = 0.0 if is_best else _lost(best_q, played[1], seats)
+        move = {
             # (The most visited action's value can sit a little under the one played.)
             "i": index, "c": color, "p": _pm(_win(played[1], seats)),
             "b": max(_pm(_win(best_q, seats)), _pm(_win(played[1], seats))),
-            "a": best_action, "g": grade(loss, is_best), "n": len(actions),
+            "a": best_action, "g": grade(loss), "n": len(actions),
             # The decision's stakes, per mille of win chance: its weight in accuracy.
             "s": int(round(10 * stakes(actions, seats))),
             "top": [[a, _pm(_win(q, seats)), v] for a, q, v in ranked[:TOP]],
         }
+        # The network's first choice (no search), valued by this search: the move is great
+        # if it found the best one where that choice would have been bad.
+        priors = last.get("priors") or {}
+        first = actions.get(max(priors, key=priors.get)) if priors else None
+        if first is not None and first[2] > 0 and math.isfinite(first[1]):
+            move["z"] = [first[0], _pm(_win(first[1], seats))]
+            if (loss < NOISE and action_key(first[0]) != _key(action)
+                    and grade(_lost(best_q, first[1], seats)) != GRADES[0][0]):
+                move["g"] = FOUND[0]
+        return evaluation, move
+
+    @staticmethod
+    def _deepen(move: dict, action: Sequence[Any], root: Mapping[str, Any], shallow: Mapping[str, Any],
+                seats: int) -> None:
+        """A great move against a shallow search of its position: the shallow search's
+        choice (``y``, valued by the full search ``root``), and ``brilliant`` if that
+        choice is another move the full search grades bad or worse."""
+        choice = _preferred(shallow["actions"])
+        full = root["actions"].get(action_key(choice[0]))
+        if full is None or full[2] <= 0 or not math.isfinite(full[1]):
+            return
+        best_q = _preferred(root["actions"])[1]
+        move["y"] = [full[0], _pm(_win(full[1], seats))]
+        if action_key(full[0]) != _key(action) and grade(_lost(best_q, full[1], seats)) != GRADES[0][0]:
+            move["g"] = FOUND[1]
 
 
 def _color(color: Any) -> str:
@@ -554,6 +609,20 @@ def _color(color: Any) -> str:
 
 def _finite(x: float) -> float:
     return x if math.isfinite(x) else -1e9
+
+
+def _ranked(actions: Mapping[str, Sequence[Any]]) -> list:
+    """A root's actions, the search's choice first (the most visited, then the best valued)."""
+    return sorted(actions.values(), key=lambda a: (-a[2], -_finite(a[1])))
+
+
+def _preferred(actions: Mapping[str, Sequence[Any]]) -> Sequence[Any]:
+    return _ranked(actions)[0]
+
+
+def _lost(best_q: float, q: float, seats: int) -> float:
+    """What a move of value ``q`` gives up against the best one, in percentage points."""
+    return max(0.0, _win(best_q, seats) - _win(q, seats)) * 100.0
 
 
 def _win(value: float, seats: int) -> float:
@@ -592,7 +661,8 @@ def load_engines(path: str) -> tuple[dict, list[dict]]:
     config subset it applies to; the first that matches analyzes a game).
     An engine may also set ``onnx`` (threads, or ``{threads, quantize: int8}``),
     ``recheck`` (the simulations of the second search of moves graded
-    ``recheck_from`` or worse; null: none) and ``chunk`` (decisions searched together)."""
+    ``recheck_from`` or worse; null: none), ``shallow`` (the simulations of the search a
+    great move is tried against; null: none) and ``chunk`` (decisions searched together)."""
     from pathlib import Path
 
     import yaml
@@ -619,7 +689,7 @@ def engine_for(engines: Sequence[Mapping[str, Any]], config: Mapping[str, Any]) 
 def engine_options(engine: Mapping[str, Any]) -> dict:
     """An engine entry's :class:`Analyst` keywords (``onnx_threads`` is ``onnx``'s old name)."""
     options: dict = {"onnx": engine.get("onnx", engine.get("onnx_threads", "auto"))}
-    for key in ("recheck", "recheck_from", "chunk"):
+    for key in ("recheck", "recheck_from", "chunk", "shallow"):
         if key in engine:
             options[key] = engine[key]
     return options

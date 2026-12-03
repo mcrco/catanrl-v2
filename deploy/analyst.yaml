@@ -13,6 +13,9 @@
 # for graph-m (1.75x here; same flagged moves, 10-13% of grades move against 9% from the seed
 # alone); gen-base stays fp32 (int8 gains it ~6%). `chunk`: decisions searched together (a
 # progress line per chunk).
+# `shallow`: a move that found the best one where the network's first choice (no search) is bad
+# is great; it is searched once more at this many simulations, and is brilliant if that search
+# goes wrong too (catanrl.bridge.analysis; null: no brilliant).
 server: wss://catan.marcoya.ng
 poll_s: 30
 engines:
@@ -21,9 +24,11 @@ engines:
     spec: "MCTS:ckpt=graph-m-2p-lr/main@e22711#673425d606b5:sims=2048:dets=4:world_choice=likely:root=gumbel:gumbel_m=64:threads=2"
     onnx: {threads: 2, quantize: int8}
     recheck: null
+    shallow: 256
     chunk: 32
   - label: mix-graph-seat-s-2
     spec: "MCTS:ckpt=gen-base-2/main@e3800#ac792590f9f1:sims=2048:dets=4:world_choice=likely:root=gumbel:gumbel_m=64:threads=2"
     onnx: {threads: 2}
     recheck: null
+    shallow: 256
     chunk: 32
