@@ -24,9 +24,13 @@ tables:
   # here (not played on the GPU; every 4x in sims has added points so far). int8 weights (one
   # scale per output channel): a 2,048-sim search's root value within 0.8 points of fp32's on
   # average, less than a reseed moves it. About 2.2 s a move on the VM (2.5 s at most over 15).
+  # pick=value (since 2026-12-05): the search plays the best-valued of its last two candidates
+  # where its own pick keeps a move with a prior near 1 that it values lower: 65.95% against
+  # 61.80% on the same 2,000 games against the raw bot (site-pick-value; 401 against 318 of the
+  # games that differ, p = 0.002). The same speed; it changed 2 of 24 moves of a site game.
   - name: graph-m-2p
     label: graph-m
-    spec: "MCTS:ckpt=graph-m-2p-lr/main@e22711#673425d606b5:sims=2048:dets=1:root=gumbel:c_puct=0.75:gumbel_m=16:pending=64"
+    spec: "MCTS:ckpt=graph-m-2p-lr/main@e22711#673425d606b5:sims=2048:dets=1:root=gumbel:c_puct=0.75:gumbel_m=16:pending=64:pick=value"
     mode: fast
     onnx: {threads: 4, quantize: int8}
     room:
