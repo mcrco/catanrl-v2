@@ -666,3 +666,45 @@ python tools/search_noise.py \
   records: (),
 )
 #tldr[Claude's suggestion (HexN's approach, @tab:deploy-ladder), approved in outline by Marco on 2026-11-15; not built. Judge the root's top moves on the same worlds and the same dice, so that the luck of the draw cancels in their difference. Parked with @exp:search-stratified: most seed disagreements are near-ties (@exp:search-noise).]
+
+== The move a finished search plays
+
+=== Playing the best-valued of the final candidates: `pick=value` #chip("done") <exp:search-pick-value>
+#meta(
+  dates: "2026-12-03 – 2026-12-05",
+  owner: "Marco (2026-12-03: \"yes, set it up\" for the site's search; 2026-12-04: \"yeah run that row\" for 2p-graph-m-3)",
+  config: "configs/experiments/site-pick-value.yaml, configs/experiments/best-pick-value.yaml",
+  wandb: (("best-pick-value-main-15387393", "best-pick-value/main"),),
+  records: ("6f2be7c6", "c16a0c22", "00823d23", "c1e6f8eb", "324db963"),
+)
+#tldr[`pick=value` plays the best-valued move among those with at least three quarters of the most visits, not the search's own choice. *On the site's Gumbel search it is worth 4.15 pp* (65.95% against 61.80% on the same 2,000 games, p = 0.002). *On the best bot's PUCT search it is worth nothing measurable* (70.60% against 70.10%, p = 0.63): a PUCT root rarely has a second move near the top in visits. Found on the way: a final that names another run's net was played at 1 leaf per forward whatever `pending` it asked for; fixed.]
+
+*Question.* Does a search play better if its last step trusts its values over its visits and prior?
+
+#lead[Why.] The site's 2,048-sim Gumbel bot played 8 moves its own search valued 1 to 8 points under the other finalist: the Gumbel choice adds the log prior to a scaled value, and a prior of 0.999 outweighs a few points. On PUCT self-play searches of `2p-graph-m-3` the most visited move is not the best valued in 26% (@exp:az-target-audit).
+
+#lead[Results.] 2,000 `heldout-2p-fr` games a row, the same games within a pair.
+#figure(
+  btable(
+    columns: (1fr, auto, auto, auto, auto),
+    align: (left, right, right, right, right),
+    header: ([Search, against], [Search's own choice], [`pick=value`], [Games only one won], [p]),
+    [`2p-graph-m-1`, Gumbel root, 2,048 sims, 1 leaf a forward; its own no-search policy], [61.80% #ci[59.7][63.9]], [65.95% #ci[63.8][68.0]], [318 / 401], [0.002],
+    [`2p-graph-m-3`, PUCT root, 1,024 sims, 64 leaves a forward (the standard row); fr3's fair raw bot], [70.10% #ci[68.1][72.1]], [70.60% #ci[68.6][72.6]], [171 / 181], [0.63],
+  ),
+  caption: [Paired by game (exact McNemar). No game truncated or forfeited in any row.],
+) <tab:search-pick-value>
+- *Gumbel: a real gain.* The rule changed 19% of decisions in a 16-game check, since a Gumbel root ends with two finalists at near-equal visits.
+- *PUCT: no gain.* Only 352 of 2,000 games ended differently. On 7,374 recorded self-play searches the rule would change 3.6% of moves, by a median of 0.007 in value.
+- *The first PUCT row ran at 1 leaf a forward by the runner's fault* (`324db963`, 329 minutes): 71.65%, 245 / 276 against the baseline (p = 0.19), which was played at 64. Not a like-for-like pair; against the corrected row 212 / 233 (p = 0.34).
+
+#lead[The runner dropped `pending` and `groups`.] A final that names another run's checkpoint is played from its spec's canonical form, which carries no execution settings, so such searches ran at one leaf per forward. Both site rows above and the `site-fast-search` rows ran that way; each pair is still like for like. A leg's own final was never affected. Fixed in `537f1c7`; the corrected row took 81.8 minutes at 24.4 games a minute.
+
+#lead[Limits.] One net, one search size and one opponent per pair. The site pair is at 1 leaf a forward; the site bot's own setting was not checked here. A looser rule for PUCT (half the most visits would change 8% of moves) is untested.
+
+*Next.* Open, for Marco: deploying `pick=value` on the site's Gumbel tables (the other session's decision rule is met). Nothing for the PUCT bots.
+
+#repro(```sh
+catanrl run configs/experiments/site-pick-value.yaml   # both site rows
+catanrl run configs/experiments/best-pick-value.yaml   # 2p-graph-m-3, paired with 00823d23
+```)
