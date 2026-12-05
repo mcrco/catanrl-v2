@@ -1,0 +1,27 @@
+# 2p-graph-m-3 with a gumbel root, and with a gumbel root playing the best-valued of its final
+# candidates (pick=value). (marco, 2026-12-05: "why don't we try gumbel root + graph m 3 + best
+# valued pick?")
+#
+# why: a gumbel root was worth +4.80 pp on 2p-graph-m-2 at 1,024 sims (71.80% against puct's
+# 67.00%, p = 0.0001) and nothing at 4,096; pick=value was worth +4.15 pp on the site's gumbel
+# search and nothing on 2p-graph-m-3's puct search (70.60% against 70.10%).
+#
+# rows: the standard row (2,000 heldout-2p-fr games against fr3's fair raw bot, 1,024 sims,
+# 64 leaves a forward, reuse and transpositions) with root=gumbel, then the same with pick=value.
+# each +-2.0 pp; paired by game with each other and with the puct record 00823d23 (70.10%);
+# a paired gap of about 2.7 pp is detectable. cost: about 82 min a row, 2.7 h in all.
+name: best-gumbel-pick
+kind: eval
+eval:
+  final:
+    - suite: {name: heldout-2p-fr, boards: 1000}
+      lineup:
+        - "MCTS:ckpt=az-2p-graph-m-uniform/main+900@e1800#313282dc2c53:sims=1024:dets=1:root=gumbel:gumbel_m=16:pending=64:reuse=true:transpositions=true:kernels=fused16:groups=2"
+        - "BELIEF:ckpt=ppo-2p-fr3/full@e4350#43eca7ffdd41:worlds=16"
+    - suite: {name: heldout-2p-fr, boards: 1000}
+      lineup:
+        - "MCTS:ckpt=az-2p-graph-m-uniform/main+900@e1800#313282dc2c53:sims=1024:dets=1:root=gumbel:gumbel_m=16:pending=64:reuse=true:transpositions=true:kernels=fused16:groups=2:pick=value"
+        - "BELIEF:ckpt=ppo-2p-fr3/full@e4350#43eca7ffdd41:worlds=16"
+runtime: {device: cuda, threads: 12, num_envs: 256, infer_rows: 512}
+meta:
+  wandb: {project: catanrl-v2, entity: myang2-california-institute-of-technology-caltech}
