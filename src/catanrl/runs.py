@@ -636,8 +636,28 @@ def bound_lineup(run: Run, lineup: Sequence[str], *, pin: bool = True) -> list[s
                 bound = expanded
             elif pin:
                 canon.append_jsonl(run.path / "bindings.jsonl", {"spec": spec, "bound": bound, "time": time.time()})
-        out.append(bound)
+        out.append(_with_execution(bound, spec))
     return out
+
+
+def _with_execution(bound: str, spec: str) -> str:
+    """``bound`` (a spec's canonical form, which has no execution params) with the execution
+    params ``spec`` sets (``pending``, ``groups``, ``device``, ...): they are in no canonical
+    spec, and a final that names another run's checkpoint is played from its binding, so
+    without this its search ran at one leaf per forward whatever ``pending`` it asked for.
+    ``pending`` changes the search and is keyed through the engine's SearchConfig."""
+    if bound == spec or not _model_spec(spec):
+        return bound
+    from catanrl.agents import spec as agent_spec
+
+    names = set()
+    for cls in (agent_spec.PolicyParams, agent_spec.MctsParams, agent_spec.BeliefParams,
+                agent_spec.PredictParams, agent_spec.TradeParams):
+        names |= agent_spec._execution(cls)
+    have = {part.partition("=")[0] for part in bound.split(":")[1:]}
+    extra = [part for part in spec.split(":")[1:]
+             if "=" in part and part.partition("=")[0] in names and part.partition("=")[0] not in have]
+    return ":".join([bound, *extra])
 
 
 def _write_manifest(path: Path, variant: Variant, *, source: Mapping[str, Any] | None) -> None:
