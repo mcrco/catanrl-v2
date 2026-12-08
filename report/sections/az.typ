@@ -2187,4 +2187,58 @@ ls ~/.cache/catanrl-audit-engine-2026-12-01/
 
 *Corrected on the way.* Two of Gemini's first claims did not fit this line: fast-searched moves are stored at a quarter rate (not discarded), and the auxiliary targets it proposed were tried in @exp:az-aux.
 
-*Next.* The PUCT leg `az-2p-graph-m-uniform/main+1500-audit` is forked and waits for Marco's go. Gumbel on the full searches is being built in a worktree (`wt/gumbel-full`).
+*Next.* Marco (2026-12-08, "ok let's do both") asked for both of Gemini's checks: the first is @exp:az-search-headroom, the second follows the leg `az-2p-graph-m-uniform/main+1500-audit` (running since 2026-12-08, 600 iterations, about 18 h).
+
+=== Is there search headroom left? 1,600 sims against 100 sims against the raw policy #chip("done") <exp:az-search-headroom>
+#meta(
+  dates: "2026-12-08",
+  owner: "Gemini's check (@exp:az-gemini-next-leg); Marco: \"ok let's do both\"",
+  config: "configs/experiments/best-search-headroom.yaml",
+  wandb: (("best-search-headroom-main-2c96338b", "best-search-headroom, eval only"),),
+  records: ("270205e50ef98ddd", "e1a2d3955f336214"),
+)
+#tldr[Self-play teaches the net to copy a search stronger than itself. With `2p-graph-m-3` on both sides, *the 1,600-sim search beats the 100-sim search 57.9%, and the 100-sim search beats the raw policy 57.95%* (2,000 games each, ±2.2 pp). So the recorded searches are still clearly stronger than what the net does alone: the plateau is not for lack of a teacher.]
+
+#figure(btable(
+  columns: (1fr, auto, auto, auto),
+  [Row (same net on both sides)], [Wins], [Win rate], [95% interval],
+  [1,600-sim PUCT search against 100-sim PUCT search], [1,158 / 2,000], [57.90%], [#ci[55.7][60.0]],
+  [100-sim PUCT search against the raw policy], [1,159 / 2,000], [57.95%], [#ci[55.8][60.1]],
+), caption: [`heldout-2p-fr`, first 1,000 boards in both seat orders. Fair search (`dets=1`), reuse and transpositions on; 64 leaves a forward at 1,600 sims, 4 at 100 as in self-play's fast searches. No truncations or forfeits.]) <tab:az-search-headroom>
+
+#lead[Reading.] Each step is worth about 8 points head to head: 16 times the simulations buy as much as the first 100 did. That is headroom a better policy target could still use. It does not say the pruned visits pass that strength on well, which is what the leg with the target fix tests.
+
+#lead[Limits.] One net, PUCT only, one opponent each. Self-play searches the true game (`dets: 0`); these rows search a sampled world.
+
+#repro(```sh
+catanrl run configs/experiments/best-search-headroom.yaml   # 2.6 h + 21 min
+```)
+
+=== A Gumbel root in the full searches only: `train.full_root: gumbel` #chip("todo") <exp:az-gumbel-full>
+#meta(
+  dates: "2026-12-08",
+  owner: "Marco (\"let's build … gumbel self play\"); shape from the debate in @exp:az-gemini-next-leg",
+  config: "branch wt/gumbel-full (3184671; engine 4ab3bfe), not merged",
+  wandb: (),
+  records: (),
+)
+#tldr[Built and tested, not merged: with `train.full_root: gumbel` the 1,600-sim searches use a Gumbel root and train on its improved policy, while the fast searches keep PUCT and tree reuse. *Self-play is as fast as today* (58 s for 64 steps either way). At the soft constants from the debate *the target teaches less than today's*: it sits 0.015 to 0.022 nats from the net (pruned visits: 0.034 to 0.070) and overrules its top move on 2 to 4% of rows (5 to 8%).]
+
+*What it does.* An optional setting; existing runs' hashes do not change. The engine picks the root per search, so one pool holds both kinds. A game's kept tree is dropped before a full search and the next fast search re-roots into the Gumbel search's tree. The run would set `policy_target: gumbel`, `target_rescale: false`, `target_c_visit: 200`, `target_c_scale: 0.035`, m = 16. Per iteration it logs the share of targets with ≥ 0.99 on one move (`target/sharp`, also on two-move roots).
+
+#figure(btable(
+  columns: (1fr, auto, auto),
+  [Three self-play iterations from `2p-graph-m-3`, fixed weights (range over the three)], [Today (PUCT, pruned visits)], [Gumbel full searches],
+  [Seconds for 64 steps (third iteration)], [57.9], [58.0],
+  [Target entropy (net on the same rows: 0.31 to 0.41)], [0.27 – 0.36], [0.28 – 0.36],
+  [KL from the target to the net], [0.034 – 0.070], [0.015 – 0.022],
+  [Target's top move differs from the net's], [5.2 – 7.7%], [1.7 – 4.1%],
+  [Targets with ≥ 0.99 on one move], [36 – 46%], [39 – 47%],
+  [Same, two-move roots], [53 – 67%], [61 – 69%],
+), caption: [Self-play only, no learning; games start at move 0, so the positions are openings and midgames. About 1,100 to 1,570 full-search rows an iteration.]) <tab:az-gumbel-full>
+
+#lead[Reading.] The fear from @exp:az-2p-2048 (one-hot targets) does not apply at these constants: the Gumbel target is no sharper than today's. The opposite risk does: by Gemini's own threshold (KL below 0.02) it is close to inert. A steeper slope would be needed before a leg is worth its 19 hours.
+
+#lead[Open.] The search value under a Gumbel root is a visit-weighted mean that includes the candidates dropped early, so it sits low for the mover and feeds half the value target (`value_search_blend` 0.5); not quantified. Moves in the first 30 decisions are sampled from the engine's own sharp policy, not the trained target's.
+
+*Next.* Merge when no run uses main. Before a Gumbel leg: pick the slope offline on recorded roots so that the target moves the net about as much as the pruned visits do.
