@@ -50,6 +50,10 @@
    before PUCT is asked. Like the noise they shape the full searches only
    (a fast one runs as if they were unset), and ``policy_target: pruned``
    takes out of the target what they add.
+   ``full_root: gumbel`` (optional; with ``root: puct``) gives the full
+   searches alone a Gumbel root and leaves the fast ones as they are: PUCT
+   roots, with ``reuse`` and their budgets (see "A Gumbel root in the full
+   searches" below).
    ``collision_retries`` and ``exclude_inflight`` (optional) are the engine's
    settings of the same names for every search, full and fast: with
    ``pending`` leaves per round a descent can reach a leaf whose evaluation
@@ -73,7 +77,8 @@
    ``selfplay/rounds`` the rounds that reached the network.
 2. **Targets.** Policy: the search's ``policy_target`` (the visit
    distribution, or Gumbel's improved policy), over legal actions; or, with
-   ``policy_target: gumbel`` (Gumbel roots), Gumbel's improved policy rebuilt
+   ``policy_target: gumbel`` (Gumbel roots: ``root: gumbel``, or the full
+   searches' under ``full_root: gumbel``), Gumbel's improved policy rebuilt
    from the same search's root statistics and the network's outputs at its
    root with the target's own sigma constants (:func:`gumbel_target`), e.g.
    gentler than the engine's, which at 2048 simulations puts the best-valued
@@ -196,6 +201,65 @@ existed):
   games) and ``selfplay/sims_per_decision`` (the simulations a search ran, on
   top of what a re-rooted tree carried).
 
+**A Gumbel root in the full searches** (``train.full_root: gumbel``, optional;
+``root: puct``). The full searches (the ``full_search_prob`` share of the
+moves, the only ones with a policy target) run Sequential Halving over
+``gumbel_m`` candidates at ``sims`` simulations, the engine's Gumbel root as
+under ``root: gumbel``; the fast searches keep the PUCT root and everything
+they run with today (``fast_sims``, ``fast_pending``, ``reuse``,
+``decided_fast_sims``, ``record_fast_prob``), so the line's speed is the fast
+searches' as before.
+
+* *The search.* Without ``reuse`` the full pool is a Gumbel pool. With
+  ``reuse`` the one pool stays a PUCT pool and a full search asks for its
+  Gumbel root itself (the engine's per-search ``root``, ``SearchOptions``). A
+  Gumbel root has no Dirichlet noise, and ``forced_playouts`` and
+  ``root_policy_temperature`` are refused with the key: they shape a full
+  search's PUCT root, a fast search never had them, so no search would read
+  them (``dirichlet_noise`` is ignored, as under ``root: gumbel``).
+  ``collision_retries`` and ``exclude_inflight`` hold as before, in both
+  kinds of search: Sequential Halving names each simulation's root action
+  and the descent below it meets awaited leaves like any other.
+* *The tree* (``reuse``). Sequential Halving plans its visits from an empty
+  root, so a full search never starts from the game's kept tree: that tree is
+  dropped and the search added afresh (``selfplay/carried_full`` is 0). The
+  Gumbel search's own tree is kept like any other, and the next fast search
+  re-roots into it as a PUCT search under its visit cap. That is sound
+  because only the root differs: below a root action a Gumbel search selects
+  by PUCT, so the subtree of the move played holds the visits and values a
+  PUCT search's would, and the new root's priors are the network's (the
+  engine applies noise and temperature to a root's edges only).
+* *The move.* ``pool.select`` at the game's temperature, as under ``root:
+  gumbel``: at temperature 0 (after ``temperature_moves`` decisions) the
+  Sequential Halving winner, before that a sample from the engine's own
+  improved policy raised to ``1 / temperature``. The engine's policy has the
+  engine's sigma (c_visit 50, c_scale 0.1, rescaled Q: at 1,600 simulations
+  some 40 logits between the best and the worst completed Q), so that sample
+  is nearly always the action with the best completed Q, which is not always
+  the Halving winner; the exploration of a Gumbel root is its Gumbel noise
+  (the candidates are drawn without replacement from the prior), under
+  either temperature.
+* *The target.* ``policy_target: gumbel`` rebuilds the improved policy from
+  the root's visits and Q and the network's outputs at the root
+  (:func:`gumbel_target`, the ``target_*`` constants; the root is always one
+  the network was asked about, :class:`RootOutputs`); ``policy_target:
+  engine`` takes the engine's own. The pruned targets are refused: they
+  prune a PUCT root's visits. Halving and the move keep the engine's sigma.
+* *The search value* (``value_search_blend``, ``decided_value``): the root's
+  action values averaged by its visits, as for every unpruned target.
+  Sequential Halving spreads its visits by plan and not by value (at 16
+  candidates and 1,600 simulations about an eighth of them go to the eight
+  dropped first), so this mean sits below a PUCT root's for the mover.
+* *Early warnings*, every iteration, on the full searches' roots with two or
+  more legal actions: ``target/entropy`` and ``search/net_entropy`` (the
+  target's and the network's), ``target/sharp`` (the share of targets with
+  :data:`SHARP` or more on one action) and ``target/sharp_two_legal`` (among
+  roots with exactly two legal actions; ``target/two_legal_rows``),
+  ``target/kl_net`` (KL(target || network)) and ``target/overrule`` (the
+  target's argmax is not the network's). ``search/target_entropy``,
+  ``search/kl_target_net`` and ``search/overrule`` read the engine's own
+  target of the same searches.
+
 With ``obs.dice_state`` the self-play VecEnv, every search leaf and the replay
 carry the dice input (:data:`catanrl.envs.encoding.DICE_STATE`: 127 more floats
 on a 2p base row, 254 bytes of a replay position), and every iteration logs
@@ -204,7 +268,8 @@ probe ``dice/probe_*`` on a fixed batch of replay positions that rides in the
 trainer state (:mod:`catanrl.train.dice_probe`).
 
 Every iteration also logs :class:`Monitors` (``oos/*``, ``search/overrule``
-and friends, ``target/*`` with ``policy_target: gumbel`` or ``pruned``,
+and friends, ``target/*`` with ``policy_target: gumbel`` or ``pruned``
+(``target/sharp*`` among them),
 ``drift/*``, and at every checkpoint ``units/dead_*``, the graph network's ReLU
 units that never fire on the probe):
 logging-only health checks that read the network, the searched rows and
@@ -354,6 +419,10 @@ ALPHAZERO_OPTIONAL["root_policy_temperature"] = 1.0
 #: visits in flight stay out of the value means selection reads.
 ALPHAZERO_OPTIONAL["collision_retries"] = 0
 ALPHAZERO_OPTIONAL["exclude_inflight"] = False
+#: The root of self-play's full searches when it is not ``root``'s: ``gumbel`` with ``root: puct``
+#: searches the full-budget moves with a Gumbel root and leaves the fast ones as they are
+#: (``puct``: unset, every search has ``root``'s). :func:`full_root`.
+ALPHAZERO_OPTIONAL["full_root"] = "puct"
 #: The outcome losses' Huber delta, in the heads' units: quadratic within half the points to
 #: win and within half of OUTCOME_TURNS, linear beyond (a 300-turn game does not swamp a batch).
 OUTCOME_HUBER_DELTA = 0.5
@@ -418,10 +487,11 @@ def check_train(train: Mapping[str, Any]) -> dict[str, Any]:
     if train["policy_target"] not in ("engine", "gumbel", *PRUNED_TARGETS):
         raise ValueError("train.policy_target must be engine, gumbel, pruned or pruned_keep_better, not "
                          f"{train['policy_target']!r}")
-    if train["policy_target"] == "gumbel" and train["root"] != "gumbel":
+    check_full_root(train)
+    if train["policy_target"] == "gumbel" and full_root(train) != "gumbel":
         raise ValueError("train.policy_target: gumbel rebuilds a Gumbel root's improved policy; a PUCT root's "
-                         "target is its visits (policy_target: engine or pruned)")
-    if train["policy_target"] in PRUNED_TARGETS and train["root"] != "puct":
+                         "target is its visits (policy_target: engine or pruned; or full_root: gumbel)")
+    if train["policy_target"] in PRUNED_TARGETS and full_root(train) != "puct":
         raise ValueError("train.policy_target: pruned prunes a PUCT root's visits by its PUCT scores; a Gumbel "
                          "root's target is its improved policy (policy_target: engine or gumbel)")
     if train["policy_target"] in PRUNED_TARGETS and int(train["dets"]) > 1:
@@ -462,9 +532,26 @@ def check_train(train: Mapping[str, Any]) -> dict[str, Any]:
     return train
 
 
+def full_root(train: Mapping[str, Any]) -> str:
+    """The root of self-play's full searches: ``train.full_root`` when it is gumbel, else
+    ``train.root`` (which the fast searches always have)."""
+    return "gumbel" if train.get("full_root", ALPHAZERO_OPTIONAL["full_root"]) == "gumbel" else train["root"]
+
+
+def check_full_root(train: Mapping[str, Any]) -> None:
+    """train.full_root (optional): puct (unset) or gumbel, and gumbel only beside root: puct."""
+    full = train.get("full_root", ALPHAZERO_OPTIONAL["full_root"])
+    if full not in ("puct", "gumbel"):
+        raise ValueError(f"train.full_root must be puct or gumbel, not {full!r}")
+    if full == "gumbel" and train["root"] == "gumbel":
+        raise ValueError("train.full_root: gumbel gives the full searches of a PUCT run a Gumbel root; with root: "
+                         "gumbel every search has one already (drop full_root, or root: puct)")
+
+
 def check_root_exploration(train: Mapping[str, Any]) -> None:
     """train.forced_playouts and train.root_policy_temperature (optional): finite numbers, the
-    first non-negative and the second positive, and set only for a PUCT root."""
+    first non-negative and the second positive, and set only when the full searches have a PUCT
+    root (the fast ones run without either)."""
     for key, positive in (("forced_playouts", False), ("root_policy_temperature", True)):
         value = train.get(key, ALPHAZERO_OPTIONAL[key])
         if (isinstance(value, bool) or not isinstance(value, (int, float)) or not np.isfinite(value)
@@ -474,11 +561,16 @@ def check_root_exploration(train: Mapping[str, Any]) -> None:
         if value != ALPHAZERO_OPTIONAL[key] and train["root"] != "puct":
             raise ValueError(f"train.{key} shapes a PUCT root's selection; Sequential Halving plans a Gumbel "
                              "root's visits itself (root: puct)")
+        if value != ALPHAZERO_OPTIONAL[key] and full_root(train) != "puct":
+            raise ValueError(f"train.{key} shapes the full searches' PUCT root (a fast search has none of it); "
+                             f"with full_root: gumbel no search would use it (drop it: train.{key}="
+                             f"{ALPHAZERO_OPTIONAL[key]})")
 
 
 def check_collisions(train: Mapping[str, Any]) -> None:
     """train.collision_retries (optional): a non-negative integer; train.exclude_inflight
-    (optional): a bool."""
+    (optional): a bool. Both hold under either root: a Gumbel root names the root action of each
+    simulation itself, and the descent below it meets awaited leaves as any other does."""
     retries = train.get("collision_retries", ALPHAZERO_OPTIONAL["collision_retries"])
     if isinstance(retries, bool) or not isinstance(retries, int) or retries < 0:
         raise ValueError(f"train.collision_retries is a non-negative integer, not {retries!r}")
@@ -1016,8 +1108,8 @@ class SelfPlay:
         self.cache = (NetworkCache(self.evaluator.num_actions, self.evaluator.num_players, float(cache_mb))
                       if float(cache_mb) > 0 else None)
 
-        def pool(sims: int, pending: int, noise: bool, **explore: float) -> cpp.SearchPool:
-            params = {"sims": sims, "dets": self.dets, "oracle": self.dets == 0, "root": train["root"],
+        def pool(sims: int, pending: int, noise: bool, root: str, **explore: float) -> cpp.SearchPool:
+            params = {"sims": sims, "dets": self.dets, "oracle": self.dets == 0, "root": root,
                       "c_puct": train["c_puct"], "gumbel_m": train["gumbel_m"], "pending": pending, "noise": noise}
             params.update(collision_options(train))
             params.update(explore)
@@ -1027,7 +1119,11 @@ class SelfPlay:
 
         #: Leaves a search sends per round, by pool (full, fast).
         self.leaves = int(train["pending"]), int(train["fast_pending"])
-        noise = bool(train["dirichlet_noise"]) and train["root"] == "puct"
+        #: full_root: gumbel: the full searches have a Gumbel root and the fast ones the PUCT root.
+        #: Neither then has Dirichlet noise (a fast search never had; forced playouts and the root
+        #: policy temperature are refused with it, check_root_exploration).
+        self.full_gumbel = full_root(train) == "gumbel" and train["root"] == "puct"
+        noise = bool(train["dirichlet_noise"]) and full_root(train) == "puct"
         #: reuse: a game's tree serves full and fast searches alike, so both run in one pool, each
         #: search with its own budget, leaves per round and noise (``options``: full, fast).
         self.reuse = bool(train.get("reuse", False))
@@ -1036,9 +1132,13 @@ class SelfPlay:
 
 
         def pools() -> list[cpp.SearchPool]:
-            full = pool(int(train["sims"]), self.leaves[0], noise, **self.explore)
+            # reuse: the one pool is a PUCT pool, in which a full search asks for its Gumbel root
+            # itself (full_root: gumbel; ``options``)
+            full = pool(int(train["sims"]), self.leaves[0], noise,
+                        train["root"] if self.reuse else full_root(train), **self.explore)
             # fast searches: no noise, forced playouts or root policy temperature (KataGo)
-            return [full] if self.reuse else [full, pool(int(train["fast_sims"]), self.leaves[1], False)]
+            return [full] if self.reuse else [full, pool(int(train["fast_sims"]), self.leaves[1], False,
+                                                         train["root"])]
 
         #: Each search group's pools: [full, fast], or with reuse the one pool of both. The first
         #: group's are full_pool and fast_pool.
@@ -1052,6 +1152,8 @@ class SelfPlay:
             for sims, leaves, noisy in (("sims", self.leaves[0], noise), ("fast_sims", self.leaves[1], False)))
         self.options[0].update(self.explore)
         self.options[1].update(root_exploration({}))  # the pool's are the full searches'
+        if self.full_gumbel:  # (read with reuse alone; a fast search takes the pool's root, PUCT)
+            self.options[0]["root"] = cpp.RootSelection.GUMBEL
         #: reuse: each game's last search, kept for its next decision: (pool, search id, the game
         #: it searched, the action played).
         self.trees: dict[int, tuple[cpp.SearchPool, int, cpp.Game, int]] = {}
@@ -1134,12 +1236,21 @@ class SelfPlay:
         chance outcome, a forced move the VecEnv played, a reset) and the engine re-roots there (a
         searched, deterministic action); a new search otherwise, the kept tree dropped. Either way
         with this decision's budget and noise: a re-rooted root's visits count towards the budget
-        (a fast search of a decided game: decided_fast_sims)."""
+        (a fast search of a decided game: decided_fast_sims).
+
+        ``full_root: gumbel``: a full search is a Gumbel search from an empty root (Sequential
+        Halving plans its visits from none), so the kept tree is dropped before it; its own tree
+        is kept like any other, and the next fast search re-roots into it as a PUCT search (below
+        a root action a Gumbel search selects by PUCT too, and the new root's priors are the
+        network's)."""
         game, options = self.vec.game(env), self.options[0 if full else 1]
         if not full and self._decided(env):
             options = self.decided_options
         kept = self.trees.pop(env, None)
         sid = None
+        if kept is not None and full and self.full_gumbel:
+            kept[0].remove(kept[1])
+            kept = None
         if kept is not None:
             owner, sid, previous, chosen = kept
             expected = previous.copy()
@@ -1192,7 +1303,9 @@ class SelfPlay:
             self.cache.sync(self.evaluator)
             answered = self.cache.answered()
         # reuse: a re-rooted root is not evaluated again, so its prior is read from the tree instead
-        roots = [RootOutputs(pools[0], self.mask) for pools in self.groups] if rebuild and not self.reuse else None
+        # (full_root: gumbel: every full search starts at a root the network is asked about)
+        roots = ([RootOutputs(pools[0], self.mask) for pools in self.groups]
+                 if rebuild and (not self.reuse or self.full_gumbel) else None)
         try:
             rows = {id(pool): 0 for pool in self.pools}
             for i, row in enumerate(acting):
@@ -1203,8 +1316,8 @@ class SelfPlay:
                 seed = derive_seed(self.seed, "selfplay", iteration, step, env)
                 if self.reuse:
                     searches.append((pool, self._search(pool, env, bool(full[i]), seed, stats)))
-                    continue
-                searches.append((pool, pool.add(self.vec.game(env), seed=seed, tracker=tracker)))
+                else:
+                    searches.append((pool, pool.add(self.vec.game(env), seed=seed, tracker=tracker)))
                 if roots is not None and full[i]:
                     roots[env % groups].expect(searches[-1][1])
             evaluator = Rounds(self.evaluator)
@@ -1573,6 +1686,10 @@ def phases_of(model: CatanModel, rows: np.ndarray) -> dict[str, np.ndarray]:
     }
 
 
+#: ``target/sharp``: a policy target with this much or more on one action counts as one-hot.
+SHARP = 0.99
+
+
 class Monitors:
     """Logging-only health checks of a run (forwards of the network in chunks of ``rows``).
 
@@ -1593,7 +1710,11 @@ class Monitors:
     * ``target/*`` (self-play, ``policy_target: gumbel`` or ``pruned``): ``overrule``, ``entropy``
       and ``kl_net``, the same three on the same rows for the rebuilt or pruned targets the
       network trains on; with ``pruned`` also ``pruned``, the share of a search's root visits
-      that the pruning removed (the mean over those searches).
+      that the pruning removed (the mean over those searches). ``sharp`` is the share of those
+      targets with :data:`SHARP` or more on one action, and ``sharp_two_legal`` the same among
+      the roots with exactly two legal actions (``two_legal_rows`` of them; absent without one):
+      a target that is one-hot nearly everywhere teaches the search's argmax and nothing of its
+      values. The network's own entropy on these rows is ``search/net_entropy``.
     * ``drift/*`` (after learn(), so epoch e is checkpoint e's network): ``kl_init``, the mean
       KL(init || net), and ``agree_init``, the argmax agreement, on a fixed probe set, overall
       and per phase (``_{phase}`` of :data:`PHASES`, with ``rows_{phase}``). The probe is up to
@@ -1623,6 +1744,9 @@ class Monitors:
         self.searches = np.zeros(5)  # rows, overruled, target entropy, net entropy, KL(target || net)
         self.rebuilt = np.zeros(5)  # the same for policy_target: gumbel's or pruned's targets
         self.pruned = np.zeros(2)  # policy_target: pruned: rows, their shares of root visits removed
+        #: The rebuilt targets that put SHARP or more on one action: rows, such targets, and the
+        #: same two among the roots with two legal actions.
+        self.sharp = np.zeros(4)
         self.seconds = 0.0
 
     def _forward(self, obs: np.ndarray, head: str) -> torch.Tensor:
@@ -1655,6 +1779,10 @@ class Monitors:
                 entropies = policy_stats(target, logp, logp.exp())
                 overruled = (target.argmax(1) != logp.argmax(1)).sum()
                 sums += [int(keep.sum()), float(overruled), *(float(value.sum()) for value in entropies)]
+                if chosen is rebuilt:
+                    sharp = (target.max(1).values >= SHARP).numpy()
+                    two = (obs[keep][:, self.mask] > 0).sum(1) == 2
+                    self.sharp += [len(sharp), int(sharp.sum()), int(two.sum()), int((sharp & two).sum())]
             if pruned is not None:
                 self.pruned += [int(keep.sum()), float(pruned[keep].sum())]
         self.seconds += time.time() - start
@@ -1675,6 +1803,11 @@ class Monitors:
         if rows:
             logs.update({"target/overrule": float(overruled / rows), "target/entropy": float(target_entropy / rows),
                          "target/kl_net": float(kl / rows)})
+        rows, sharp, two, sharp_two = self.sharp
+        if rows:
+            logs.update({"target/sharp": float(sharp / rows), "target/two_legal_rows": int(two)})
+            if two:
+                logs["target/sharp_two_legal"] = float(sharp_two / two)
         rows, share = self.pruned
         if rows:
             logs["target/pruned"] = float(share / rows)

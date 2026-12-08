@@ -34,6 +34,7 @@ is optional the same way (:data:`TRAIN_OPTIONAL`): absent from
 AlphaZero variant's ``train.reuse`` (absent from ``configs/train/alphazero.yaml``),
 its ``train.forced_playouts`` and ``train.root_policy_temperature``,
 its ``train.collision_retries`` and ``train.exclude_inflight``,
+its ``train.full_root`` (a Gumbel root in self-play's full searches alone),
 and its ``train.outcome_vp_coef`` / ``outcome_turns_coef`` with the optional
 ``model.args.outcome`` (the outcome head: :data:`catanrl.models.OPTIONAL_ARGS`),
 its ``train.soft_policy_coef`` / ``soft_policy_temperature`` with the optional
@@ -152,6 +153,10 @@ TRAIN_OPTIONAL["alphazero"]["root_policy_temperature"] = 1.0
 #: awaiting evaluation (catanrl.train.alphazero; the engine's settings of the same names; 0 / false: off).
 TRAIN_OPTIONAL["alphazero"]["collision_retries"] = 0
 TRAIN_OPTIONAL["alphazero"]["exclude_inflight"] = False
+#: ``full_root`` (AlphaZero): the root of self-play's full searches when it is not ``root``'s:
+#: ``gumbel`` with ``root: puct`` searches the full-budget moves with a Gumbel root and leaves the
+#: fast ones as they are (catanrl.train.alphazero; ``puct``: unset, every search has ``root``'s).
+TRAIN_OPTIONAL["alphazero"]["full_root"] = "puct"
 #: train.precision of a PPO run: float32; bfloat16 (PuffeRL's own autocast, with train.amp);
 #: float16 (needs train.amp: catanrl.train.puffer's autocast and GradScaler).
 PRECISIONS = ("float32", "bfloat16", "float16")
@@ -472,6 +477,7 @@ def _check_train(train: Any) -> dict:
         _check_precision(out)
         _check_stop_epoch(out.get("stop_epoch"))
     if algo == "alphazero":
+        _check_alphazero_full_root(out)
         _check_alphazero_targets(out, base)
         _check_alphazero_reuse(out)
         _check_alphazero_revive(out)
@@ -515,6 +521,22 @@ def _check_stop_epoch(stop: Any) -> None:
     if isinstance(stop, bool) or not isinstance(stop, int) or stop < 1:
         raise ConfigError(f"train.stop_epoch is a positive epoch (the run ends after it, finished) or null, "
                           f"not {stop!r}")
+
+
+def _check_alphazero_full_root(train: Mapping[str, Any]) -> None:
+    """train.full_root (optional, hashed when gumbel): alphazero.check_full_root, at resolution."""
+    full = train.get("full_root", "puct")
+    if full not in ("puct", "gumbel"):
+        raise ConfigError(f"train.full_root must be puct or gumbel, not {full!r}")
+    if full == "gumbel" and train.get("root") == "gumbel":
+        raise ConfigError("train.full_root: gumbel gives the full searches of a PUCT run a Gumbel root; with root: "
+                          "gumbel every search has one already (drop full_root, or root: puct)")
+
+
+def _full_root(train: Mapping[str, Any]) -> Any:
+    """The root of self-play's full searches (alphazero.full_root): train.full_root when it is
+    gumbel, else train.root."""
+    return "gumbel" if train.get("full_root", "puct") == "gumbel" else train["root"]
 
 
 def _check_alphazero_reuse(train: Mapping[str, Any]) -> None:
@@ -578,6 +600,10 @@ def _check_alphazero_root(train: dict) -> None:
         if train["root"] != "puct":
             raise ConfigError(f"train.{key} shapes a PUCT root's selection; Sequential Halving plans a Gumbel "
                               "root's visits itself (root: puct)")
+        if _full_root(train) != "puct":
+            raise ConfigError(f"train.{key} shapes the full searches' PUCT root (a fast search has none of it); "
+                              f"with full_root: gumbel no search would use it (drop it: train.{key}="
+                              f"{TRAIN_OPTIONAL['alphazero'][key]})")
         train[key] = float(value)
 
 
@@ -627,10 +653,10 @@ def _check_alphazero_targets(train: Mapping[str, Any], base: Mapping[str, Any]) 
     if train["policy_target"] not in ("engine", "gumbel", *pruned):
         raise ConfigError("train.policy_target must be engine, gumbel, pruned or pruned_keep_better, not "
                           f"{train['policy_target']!r}")
-    if train["policy_target"] == "gumbel" and train["root"] != "gumbel":
+    if train["policy_target"] == "gumbel" and _full_root(train) != "gumbel":
         raise ConfigError("train.policy_target: gumbel rebuilds a Gumbel root's improved policy; a PUCT root's "
-                          "target is its visits (policy_target: engine or pruned)")
-    if train["policy_target"] in pruned and train["root"] != "puct":
+                          "target is its visits (policy_target: engine or pruned; or full_root: gumbel)")
+    if train["policy_target"] in pruned and _full_root(train) != "puct":
         raise ConfigError("train.policy_target: pruned prunes a PUCT root's visits by its PUCT scores; a Gumbel "
                           "root's target is its improved policy (policy_target: engine or gumbel)")
     if train["policy_target"] in pruned and train["dets"] > 1:
