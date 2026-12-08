@@ -2111,3 +2111,55 @@ catanrl fork az-2p-graph-m-uniform/main+900 --as NAME --set train.policy_target=
 # the engine's measurement scripts, logs and arrays (outside the repo)
 ls ~/.cache/catanrl-audit-engine-2026-12-01/
 ```)
+
+=== How early a self-play game is decided, and what stopping decided games would save #chip("done") <exp:az-resign-measure>
+#meta(
+  dates: "2026-12-07",
+  owner: "Marco (2026-12-07: \"it would also be interesting to see the autocorrelation for winrate. if its high, we could stop playing out games that are lopsided\")",
+  config: "offline, on the replay of az-2p-graph-m-uniform/main+900 at iteration 1,800 (500,000 rows, 11,046 games, 152,709 full searches)",
+  wandb: (),
+  records: (),
+)
+#tldr[The search's value is a calibrated early call of the winner: once the leader is at 0.98 it loses 0.4% of the time, with a median of 15 turns still to play. *Stopping there would cut 13% of all self-play turns*, about 8% of the search work, since the line already searches decided positions more cheaply. At 0.90 it is 32% of turns for 4.7% wrong calls. Not built.]
+
+*Question.* How well does the search's win probability at one point of a game predict its end, and how much of self-play is played after the end is known?
+
+#lead[Setup.] Every full-search row of `2p-graph-m-3`'s replay: the search value of the side ahead (the leader) against who won. A game's length is its turns; the median game has 80.
+
+#lead[The value's link to the result grows steadily through a game.]
+#figure(
+  btable(
+    columns: (1fr, auto, auto, auto, auto),
+    align: (left, right, right, right, right),
+    header: ([Part of the game played], [Correlation of value and result], [Leader wins], [Leader at 0.90 or more], [At 0.98 or more]),
+    [0–10%], [0.26], [59.1%], [0.6%], [0.1%],
+    [20–30%], [0.43], [68.5%], [3.8%], [0.3%],
+    [40–50%], [0.56], [74.8%], [14.0%], [3.1%],
+    [60–70%], [0.64], [78.6%], [25.0%], [10.8%],
+    [80–90%], [0.74], [83.7%], [38.3%], [23.9%],
+    [90–100%], [0.84], [90.1%], [57.2%], [41.5%],
+  ),
+  caption: [Full-search rows by tenth of the game, every second tenth shown. The mean leader value tracks the share of leaders that win within 0.03 in every tenth.],
+) <tab:az-resign-phase>
+
+#lead[Stopping at the first full search with the leader at a threshold.]
+#figure(
+  btable(
+    columns: (auto, auto, auto, auto, 1fr),
+    align: (right, right, right, right, right),
+    header: ([Threshold], [Games reaching it], [Leader then loses], [Turns left, median], [Share of all turns played after it]),
+    [0.80], [97.2%], [11.7%], [44], [52.7%],
+    [0.90], [85.4%], [4.7%], [29], [31.8%],
+    [0.95], [71.9%], [1.4%], [20], [19.8%],
+    [0.98], [59.8%], [0.39%], [15], [13.4%],
+    [0.99], [53.0%], [0.15%], [13], [10.6%],
+    [0.995], [46.6%], [0.08%], [12], [8.5%],
+  ),
+  caption: [11,046 games. Full searches are a tenth of the moves, and a fortieth once a game is marked decided, so a threshold is often crossed before the row that shows it: the shares of turns are lower bounds.],
+) <tab:az-resign-threshold>
+- *The line already spends less on these turns.* After three decisions at 0.90 a game is marked decided: full searches drop from 10% to 2.5% of its moves and it is recorded at a quarter of the rate. By the settings a decided move costs about 138 sims against 250, so the turns after 0.98 are about 8% of the search work and those after 0.90 about 21% (computed from the settings, not timed).
+- *What stopping would lose.* Positions where a won game is closed out. The eval search has to play those, so some games must still be played to the end.
+
+#lead[Limits.] One net's self-play. The side ahead is read from the value alone, so swings of the lead are not followed move by move. No training run tests whether stopping changes strength.
+
+*Next.* Open, for Marco: stop a game after three decisions at 0.98 and play a tenth of games to the end as a check, as an optional setting in the next leg.

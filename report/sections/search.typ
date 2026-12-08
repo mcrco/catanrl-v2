@@ -673,11 +673,11 @@ python tools/search_noise.py \
 #meta(
   dates: "2026-12-03 – 2026-12-05",
   owner: "Marco (2026-12-03: \"yes, set it up\" for the site's search; 2026-12-04: \"yeah run that row\" for 2p-graph-m-3)",
-  config: "configs/experiments/site-pick-value.yaml, configs/experiments/best-pick-value.yaml",
-  wandb: (("best-pick-value-main-15387393", "best-pick-value/main"),),
-  records: ("6f2be7c6", "c16a0c22", "00823d23", "c1e6f8eb", "324db963"),
+  config: "configs/experiments/site-pick-value.yaml, best-pick-value.yaml, best-gumbel-pick.yaml",
+  wandb: (("best-pick-value-main-15387393", "best-pick-value/main"), ("best-gumbel-pick-main-c5686c85", "best-gumbel-pick/main")),
+  records: ("6f2be7c6", "c16a0c22", "00823d23", "c1e6f8eb", "324db963", "c7f8910d", "cb56daa4"),
 )
-#tldr[`pick=value` plays the best-valued move among those with at least three quarters of the most visits, not the search's own choice. *On the site's Gumbel search it is worth 4.15 pp* (65.95% against 61.80% on the same 2,000 games, p = 0.002). *On the best bot's PUCT search it is worth nothing measurable* (70.60% against 70.10%, p = 0.63): a PUCT root rarely has a second move near the top in visits. Found on the way: a final that names another run's net was played at 1 leaf per forward whatever `pending` it asked for; fixed.]
+#tldr[`pick=value` plays the best-valued move among those with at least three quarters of the most visits, not the search's own choice. *On the site's Gumbel search it is worth 4.15 pp* (65.95% against 61.80% on the same 2,000 games, p = 0.002). *On the best bot's PUCT search it is worth nothing measurable* (70.60% against 70.10%, p = 0.63): a PUCT root rarely has a second move near the top in visits. *`2p-graph-m-3` with a Gumbel root scores 72.60%*, +2.50 pp on PUCT (p = 0.051), *and `pick=value` on top of it takes that back* (70.85%, p = 0.14 against the Gumbel row). Found on the way: a final that names another run's net was played at 1 leaf per forward whatever `pending` it asked for; fixed.]
 
 *Question.* Does a search play better if its last step trusts its values over its visits and prior?
 
@@ -691,20 +691,23 @@ python tools/search_noise.py \
     header: ([Search, against], [Search's own choice], [`pick=value`], [Games only one won], [p]),
     [`2p-graph-m-1`, Gumbel root, 2,048 sims, 1 leaf a forward; its own no-search policy], [61.80% #ci[59.7][63.9]], [65.95% #ci[63.8][68.0]], [318 / 401], [0.002],
     [`2p-graph-m-3`, PUCT root, 1,024 sims, 64 leaves a forward (the standard row); fr3's fair raw bot], [70.10% #ci[68.1][72.1]], [70.60% #ci[68.6][72.6]], [171 / 181], [0.63],
+    [`2p-graph-m-3`, Gumbel root (16 candidates), otherwise the standard row], [72.60% #ci[70.6][74.5]], [70.85% #ci[68.8][72.8]], [283 / 248], [0.14],
   ),
   caption: [Paired by game (exact McNemar). No game truncated or forfeited in any row.],
 ) <tab:search-pick-value>
 - *Gumbel: a real gain.* The rule changed 19% of decisions in a 16-game check, since a Gumbel root ends with two finalists at near-equal visits.
 - *PUCT: no gain.* Only 352 of 2,000 games ended differently. On 7,374 recorded self-play searches the rule would change 3.6% of moves, by a median of 0.007 in value.
+- *Gumbel on `2p-graph-m-3`* (Marco, 2026-12-05: "why don't we try gumbel root + graph m 3 + best valued pick?"). The Gumbel root alone: 72.60% against PUCT's 70.10% on the same games (290 games only PUCT won, 340 only Gumbel; p = 0.051), short of the +4.80 pp it gave `2p-graph-m-2` at this budget (@exp:search-gumbel-az). With `pick=value` it falls back to 70.85%, level with PUCT (308 / 323, p = 0.58). The pick's gain on the site's net does not carry to this one.
 - *The first PUCT row ran at 1 leaf a forward by the runner's fault* (`324db963`, 329 minutes): 71.65%, 245 / 276 against the baseline (p = 0.19), which was played at 64. Not a like-for-like pair; against the corrected row 212 / 233 (p = 0.34).
 
 #lead[The runner dropped `pending` and `groups`.] A final that names another run's checkpoint is played from its spec's canonical form, which carries no execution settings, so such searches ran at one leaf per forward. Both site rows above and the `site-fast-search` rows ran that way; each pair is still like for like. A leg's own final was never affected. Fixed in `537f1c7`; the corrected row took 81.8 minutes at 24.4 games a minute.
 
 #lead[Limits.] One net, one search size and one opponent per pair. The site pair is at 1 leaf a forward; the site bot's own setting was not checked here. A looser rule for PUCT (half the most visits would change 8% of moves) is untested.
 
-*Next.* Open, for Marco: deploying `pick=value` on the site's Gumbel tables (the other session's decision rule is met). Nothing for the PUCT bots.
+*Next.* `pick=value` is on the site's `graph-m` 1v1 table since `b359068`. Nothing for `2p-graph-m-3`: the pick helps neither of its roots. Its Gumbel root at 1,024 sims is borderline (+2.50 pp, p = 0.051); the OpenHex bot searches 2#super[18] sims, where a Gumbel root gave nothing on `2p-graph-m-2` from 4,096 up.
 
 #repro(```sh
 catanrl run configs/experiments/site-pick-value.yaml   # both site rows
 catanrl run configs/experiments/best-pick-value.yaml   # 2p-graph-m-3, paired with 00823d23
+catanrl run configs/experiments/best-gumbel-pick.yaml  # 2p-graph-m-3 with a Gumbel root, both picks
 ```)
