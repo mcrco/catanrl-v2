@@ -2162,4 +2162,29 @@ ls ~/.cache/catanrl-audit-engine-2026-12-01/
 
 #lead[Limits.] One net's self-play. The side ahead is read from the value alone, so swings of the lead are not followed move by move. No training run tests whether stopping changes strength.
 
-*Next.* Open, for Marco: stop a game after three decisions at 0.98 and play a tenth of games to the end as a check, as an optional setting in the next leg.
+*Next.* Not built: Gemini and Claude both advise against it for now (@exp:az-gemini-next-leg), since the turns after 0.98 are only about 4% of the training rows.
+
+=== A second opinion on the next leg: three rounds with Gemini #chip("done") <exp:az-gemini-next-leg>
+#meta(
+  dates: "2026-12-08",
+  owner: "Marco (\"ask gemini … what it thinks\"; \"challenge it where you think it's wrong … have a debate\")",
+  config: "Gemini 4 Neon (XHigh) through the agy command line; prompts and replies in ~/.cache/catanrl-gemini-2026-12-08/",
+  wandb: (),
+  records: (),
+)
+#tldr[Gemini was given the numbers of @exp:az-resign-measure, the audit fixes (@exp:az-audit-fixes) and the Gumbel rows (@exp:search-pick-value), then challenged by Claude on the project's records. Where both ended: *do not stop decided games* (too little to gain), run *one PUCT leg with the three fixes* next, and keep *Gumbel on the full searches only* as the following leg. Its replies are an opinion, not a measurement.]
+
+*Where Gemini and Claude agree after the debate.*
+- *Stopping decided games: skip.* Decided turns are already recorded at a quarter of the rate, so the turns after 0.98 are about 4% of the training rows (0.13 × 0.25 over 0.68 + 0.32 × 0.25); removing them barely changes what the net trains on.
+- *Weight decay 0.05 is mild.* Gemini first called it a 500× jump, then conceded: with AdamW the shrink per step is the learning rate times the decay, about 9% over a 600-iteration leg. It would pick 0.02 and calls 0.05 fine.
+- *The next leg is PUCT with the target fix, weight decay and the collision fix.* Gemini first ranked Gumbel self-play first; told of @exp:az-2p-2048 and @exp:az-soft it ranked the PUCT fix ahead, because the fix is a measured fault on 26% of roots and keeps tree reuse.
+- *If Gumbel self-play is run:* on the full searches only (fast searches keep PUCT and tree reuse), the value's min-max rescale off, prior temperature 1, m = 16, and a slope of 20 to 35 logits per unit of win probability (`target_c_visit` 200, `target_c_scale` 0.035) against about 107 in @exp:az-2p-2048.
+- *Leave `value_search_blend` at 0.5.* No change on the value side outranks the policy target; the critic reads as near the dice's ceiling.
+
+*Gemini's early-warning numbers for a Gumbel leg* (first 20 iterations, its thresholds, untested here): target entropy below 0.18 or above the net's; a target with ≥ 0.99 on one move in over 35% of rows (25% of two-move roots); KL from the net above 0.35 or below 0.02; the target's top move differing from the net's in over 25% of rows.
+
+*Where it still disagrees.* Before a Gumbel leg it wants two checks: 1,600 sims against 100 sims and the raw policy on `2p-graph-m-3` (is there search headroom left?), and the new leg head to head against `2p-graph-m-3` (the common-opponent row may hide progress). The first is close to the parked @exp:az-explore; the second is the open direct row. Both are Marco's to decide.
+
+*Corrected on the way.* Two of Gemini's first claims did not fit this line: fast-searched moves are stored at a quarter rate (not discarded), and the auxiliary targets it proposed were tried in @exp:az-aux.
+
+*Next.* The PUCT leg `az-2p-graph-m-uniform/main+1500-audit` is forked and waits for Marco's go. Gumbel on the full searches is being built in a worktree (`wt/gumbel-full`).
