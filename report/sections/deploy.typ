@@ -387,6 +387,38 @@ catanrl openhex deploy/openhex.yaml --check --keys --device cuda
 - *What the others search with.* HexN compares its top six moves on the same 64 sampled futures (common random numbers, @exp:search-paired-root); none describes a tree as deep as ours.
 - `search-v3.1` (e1800, @exp:deploy-openhex-search-v3-1) went live the same afternoon (bot `e296048b5a1c4a83`; 3 of its first 6 games won, too few to rate).
 
+=== Clairo, released 2026-12-08: what it claims and where we stand through common opponents #chip("done") <exp:deploy-clairo>
+#meta(
+  dates: "2026-12-08",
+  owner: "Marco (\"compare to us?\")",
+  config: "public sources only: github.com/jho925/clairo at 7e42894 (read, not run), its author's thread, OpenHex's public records",
+  wandb: (),
+  records: (),
+)
+#tldr[Clairo is a new 1v1 bot on our rules whose simulator is built on our `cppanatron` and whose network file credits "Marco's catanrl-v2 design". Its author reports 74% against OversizedPig over 400 games; our deployed `search-v4` has 74 of 118 (62.7%) against `oversized-pig` on OpenHex. *If those are the same opponent at like settings, Clairo is about 90 Elo above our deployed bot.* Nothing here is a measurement of Clairo by us: no game between the two has been played.]
+
+#figure(btable(
+  columns: (auto, 1fr, 1fr),
+  [], [Clairo (its README and thread)], [Ours (`2p-graph-m-3`; deployed: `2p-graph-m-2`)],
+  [Rules], [15 VP, discard above 9, friendly robber, balanced dice], [The same (`base-2p-fr`)],
+  [Network], [2.0M-parameter graph net with a global token, plus a 1.3M opening net], [2.32M-parameter graph net (`graph-m`), one net for all phases],
+  [Training], [Self-play without search, PPO-style, dice luck subtracted from the returns; 7.8M games in 67 h on one GPU (about \$90)], [PPO, then 1,800 iterations of search self-play (305,000 games) on an RTX 2070 Super],
+  [Search at play], [Whole turns (trade, road, settlement) with exact dice odds and the opponent's reply, then 64 playouts of 5 turns], [Tree search over single actions with sampled dice and one sampled world; 262,144 sims on OpenHex],
+  [Search against its own raw net], [about 65%], [100 sims 57.95%; 1,600 sims against 100 sims 57.90% (@exp:az-search-headroom)],
+  [Against the pig], [74.0% #ci[69.5][78.1], 296 of 400 ("OversizedPig, \#1 on Colonist's 1v1 ladder")], [62.7% #ci[53.7][70.9], 74 of 118 (`search-v4` against `oversized-pig` on OpenHex, 23 November to 1 December)],
+  [Other rows], [80% over 25 games against the 2025 world champion; 67 of 100 against "the previous \#1 open Catan AI"], [67.0% of 1,000 against Canopy in October with a much older net, on our old rules (@sec:canopy)],
+), caption: [Clairo's numbers are its author's, unverified. Ours are OpenHex's public records and this report's rows.]) <tab:deploy-clairo>
+
+- *Built on our code.* 32 files of Clairo's `simulator/` have the paths of our engine's; 8 are byte for byte a current or past version of ours (its `mcts.hpp` is ours of 2026-08-02), the licence text is the same (GPL-3.0, which allows this), and `catanbot/model.py` opens with "Marco's catanrl-v2 design (heterogeneous message passing over intersections, hexes and edges, moves scored on their own tokens), written afresh". It adds a fast 1v1 engine that its own note says is ported from `colonizing-pig`, a repository without a licence.
+- *The pig is the one common opponent.* 74.0% and 62.7% are about 182 and 90 Elo above it. The intervals barely overlap. Not known: whether its pig is OpenHex's `oversized-pig` or a local port at another search budget. Since 2026-11-15 the pig's OpenHex rating fell from 1675 to 1544; `search-v4` is at 1609.
+- *The "previous \#1 open AI" row.* The thread names its author by a handle; whether that bot is Canopy could not be confirmed.
+- *Not on OpenHex.* No bot named Clairo is registered there.
+- *Where the method differs most.* It spends training compute on games (about 116,000 an hour) and none on search, cuts the dice's noise out of the returns, and searches whole turns with exact dice odds only at play time. Ours plays about 6,000 search games an hour and its value target is the raw game result, whose correlation with the position's value is 0.26 early in a game (@exp:az-resign-measure).
+
+#lead[Limits.] Two bots compared through one opponent, with different pig settings possible, different dates, and our best net (`2p-graph-m-3`, +3 pp over the deployed one against fr3) not deployed.
+
+*Next.* Open, for Marco: a direct row. The rules match and the weights are public, so Clairo could play in our harness through a bridge like Canopy's (@exp:canopy-build). It means building and running third-party code, and none of its pig-derived files may enter our repository.
+
 == Search in the deployed bots
 
 === Search reuse on the server bridge and the OpenHex seat #chip("done") <exp:deploy-reuse-bridge>

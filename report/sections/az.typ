@@ -2241,4 +2241,24 @@ catanrl run configs/experiments/best-search-headroom.yaml   # 2.6 h + 21 min
 
 #lead[Open.] The search value under a Gumbel root is a visit-weighted mean that includes the candidates dropped early, so it sits low for the mover and feeds half the value target (`value_search_blend` 0.5); not quantified. Moves in the first 30 decisions are sampled from the engine's own sharp policy, not the trained target's.
 
-*Next.* Merge when no run uses main. Before a Gumbel leg: pick the slope offline on recorded roots so that the target moves the net about as much as the pruned visits do.
+#lead[Picking the slope offline.] The target is softmax(log prior + slope × value), with slope = (`target_c_visit` + the most visits of a move) × `target_c_scale`. Rebuilt on the 7,374 recorded full searches of @exp:az-target-audit (PUCT roots, so a stand-in for a Gumbel root's visits and values):
+
+#figure(btable(
+  columns: (1fr, auto, auto, auto, auto),
+  [Target], [KL to the net], [Top move differs], [Entropy], [≥ 0.99 on one move],
+  [Today's pruned visits], [0.065], [6.8%], [0.300], [43.5%],
+  [Slope 20 (the debate's constants)], [0.019], [3.0%], [0.310], [42.7%],
+  [Slope 40], [0.045], [4.8%], [0.285], [46.4%],
+  [Slope 60], [0.072], [6.3%], [0.269], [49.5%],
+  [Slope 80], [0.099], [7.7%], [0.257], [51.6%],
+  [Slope 100], [0.127], [8.9%], [0.247], [53.2%],
+  [Slope 200], [0.280], [13.9%], [0.215], [59.5%],
+), caption: [The net's own entropy on these roots is 0.354. Slope 20 gives the KL the GPU measurement found (0.015 to 0.022), so the stand-in agrees with a real Gumbel root there.]) <tab:az-gumbel-slope>
+
+A slope of about 55 moves the net as much as today's target does (KL 0.065, top move differing on about 6% of roots), with a somewhat sharper target (entropy about 0.27 against 0.30). With `target_c_visit: 1000` and `target_c_scale: 0.04` the slope is 55 when the top move has 375 visits (16 candidates) and 72 when it has 800 (two moves).
+
+*Next.* Merge when no run uses main. A Gumbel leg, if Marco wants one after the PUCT leg, would use `target_c_visit: 1000`, `target_c_scale: 0.04` (Claude's pick from the table).
+
+#repro(```sh
+python ~/.cache/catanrl-audit-2026-12-01/inv/slope_tune.py   # outside the repo
+```)
