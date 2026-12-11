@@ -161,7 +161,11 @@ A PUCT root can also flatten its priors (`root_policy_temperature`) and
 bring every action it has visited up to `sqrt(k * prior * visits)` visits
 (`forced_playouts`), both KataGo's and both for self-play's full searches
 only (`train.root_policy_temperature`, `train.forced_playouts`; no agent
-has them). With several leaves per round a descent can reach a leaf whose
+has them). The root is a search's own setting as well as a pool's
+(`SearchOptions.root`): self-play with `train.full_root: gumbel` runs its
+full searches with a Gumbel root in the pool of its PUCT fast searches, and
+a Gumbel search's tree re-roots as a PUCT search's (below the root both
+select by PUCT). With several leaves per round a descent can reach a leaf whose
 evaluation is still awaited: the search's round ends there, or with
 `collision_retries` the descent is given up and the next made at once (its
 path keeps one visit until the round's leaves are issued); `exclude_inflight`
