@@ -2103,7 +2103,7 @@ python ~/.cache/catanrl-audit-2026-12-01/analyze_targets.py ~/.cache/catanrl-aud
 
 #lead[Limits.] No games played: the search comparison is of visit counts and values, not of strength. One timing run per arm. The forced-playout skip of waiting children is bundled with the retries. Not fixed: a PPO reward on a segment's first step is never read (needs the PufferLib fork).
 
-*Next.* Done: the leg from `2p-graph-m-3` with the first three settings is @exp:az-graph-m-audit (no gain).
+*Next.* Done: the leg from `2p-graph-m-3` with the first three settings is @exp:az-graph-m-audit (level on the common row, 52.98% head to head).
 
 #repro(```sh
 catanrl fork az-2p-graph-m-uniform/main+900 --as NAME --set train.policy_target=pruned_keep_better \
@@ -2214,15 +2214,15 @@ ls ~/.cache/catanrl-audit-engine-2026-12-01/
 catanrl run configs/experiments/best-search-headroom.yaml   # 2.6 h + 21 min
 ```)
 
-=== A leg from `2p-graph-m-3` with the three fixes (a target that keeps better-valued moves, weight decay 0.05, searches past a collision): `az-2p-graph-m-uniform/main+1500-audit` #chip("running") <exp:az-graph-m-audit>
+=== A leg from `2p-graph-m-3` with the three fixes (a target that keeps better-valued moves, weight decay 0.05, searches past a collision): `az-2p-graph-m-uniform/main+1500-audit` #chip("done") <exp:az-graph-m-audit>
 #meta(
-  dates: "2026-12-08 14:06 – 2026-12-09 09:43; head to head started 2026-12-10 03:52",
+  dates: "2026-12-08 14:06 – 2026-12-09 09:43; head to head 2026-12-10 03:52 – 06:35",
   owner: "Marco (2026-12-08: \"let's build weight decay + bundle + gumbel self play\"); the head to head is Gemini's second check (Marco: \"ok let's do both\")",
   config: "fork of az-2p-graph-m-uniform/main+900 at iteration 1,800; config hash 4f3fb686; head to head: configs/experiments/audit-leg-vs-best.yaml",
   wandb: (("az-2p-graph-m-uniform-main-1500-audit-4f3fb686", "az-2p-graph-m-uniform/main+1500-audit"), ("audit-leg-vs-best-main-992d2f27", "audit-leg-vs-best, eval only")),
-  records: ("e9e4a5eb", "00823d23"),
+  records: ("e9e4a5eb", "00823d23", "1ba55bcb"),
 )
-#tldr[Leg three's recipe again from `2p-graph-m-3`, with the three fixes of @exp:az-audit-fixes on: 600 iterations in 18.2 h. *69.90%, no gain* against `2p-graph-m-3`'s 70.10% on the same 2,000 games (285 games only this leg won, 289 only `2p-graph-m-3`; p = 0.90). The new target changed the net a great deal and the row not at all: the policy's entropy rose from 0.37 to 0.65 nats and settled there, the net's distance to its search's targets on unseen positions halved (KL 0.646 to 0.304), and its searches got one move shallower. Not registered; `2p-graph-m-3` stays best-2p. *Running:* this net head to head against `2p-graph-m-3`.]
+#tldr[Leg three's recipe again from `2p-graph-m-3`, with the three fixes of @exp:az-audit-fixes on: 600 iterations in 18.2 h. Against the common opponent: *69.90%, no gain* on `2p-graph-m-3`'s 70.10% on the same 2,000 games (285 games only this leg won, 289 only `2p-graph-m-3`; p = 0.90). *Head to head it beats `2p-graph-m-3` 52.98%* over 2,000 games, both in the 1,024-sim search (1,059 wins to 940, p = 0.008, about 21 Elo): the first of six legs from `2p-graph-m-3` to show a gain, and only in the direct match, which the other five never played. The new target changed the net a great deal: the policy's entropy rose from 0.37 to 0.65 nats and settled there, the net's distance to its search's targets on unseen positions halved (KL 0.646 to 0.304), and its searches got one move shallower. Not registered; whether it becomes `2p-graph-m-4` is Marco's call.]
 
 *Question.* Do the three fixes turn the same 600 iterations into a stronger net?
 
@@ -2234,7 +2234,7 @@ catanrl run configs/experiments/best-search-headroom.yaml   # 2.6 h + 21 min
 
 #lead[Eval.] One standard row at the end, run by the run itself: the 1,024-sim search on the half-precision kernels, two search groups, against fr3's fair raw bot on the lineage's 2,000 held-out games, paired by game with `2p-graph-m-3`'s row (`00823d23`, 70.10%). #sym.plus.minus 2.0 pp; a paired difference of about 2.7 pp is detectable. No in-run selects.
 
-#lead[Result: no gain.]
+#lead[Result against the common opponent: no gain.]
 #figure(
   btable(
     columns: (1fr, auto, auto, auto, auto),
@@ -2272,18 +2272,32 @@ catanrl run configs/experiments/best-search-headroom.yaml   # 2.6 h + 21 min
 ) <tab:az-graph-m-audit-train>
 - *The policy flattened, then held.* Its entropy on the replay by 50 iterations: 0.41, 0.51, 0.56, 0.59, 0.62, 0.63, 0.64, 0.64, 0.65, 0.65, 0.65, 0.65. Every earlier leg from `2p-graph-m-3` ended between 0.37 and 0.40.
 - *The target is softer, and the net follows it.* The new target keeps visits the old one cut (its entropy on the replay: 0.32 to 0.57). A flatter net spreads the next searches' visits (a search is one move shallower), which softens the targets again until the two settle. Weight decay came in the same leg and is not separated.
-- *The net predicts its search twice as well on unseen positions and plays the same.* The KL fell from 0.646 to 0.304, far more than in the wide leg (0.612; @exp:az-graph-m-w384). Part of that is the softer target. As there, a better fit to the targets is not strength at this row's resolution.
+- *The net predicts its search twice as well on unseen positions and scores the same on the common row.* The KL fell from 0.646 to 0.304, far more than in the wide leg (0.612; @exp:az-graph-m-w384). Part of that is the softer target. As there, a better fit to the targets did not move the common row.
 - *Where the policy moved most:* agreement with the iteration-900 net fell from 79.9% to 67.2% on robber moves and from 68.2% to 50.5% on discards, decisions with many near-equal moves; on opening placements it barely moved (87.7% to 86.7%).
 - *The value side did not move:* 0.498 on new positions against 0.495. No truncated game among the 98,492 of self-play.
 - *Flagged on the way.* At iteration 2,031 the rising entropy was reported to Marco as a possible fault (@exp:az-soft looked alike at first), with the offer to pause for a row on a checkpoint. The leg ran on; the row shows no loss of strength.
 
-#lead[Head to head against `2p-graph-m-3` (running).] This leg's net against `2p-graph-m-3`, both in the standard 1,024-sim search, on 2,000 held-out games (#sym.plus.minus 2.2 pp), about 2.7 h. The row against a common opponent may hide a difference between two nets; a direct match is more sensitive (1,600 sims beat 100 sims 57.9% head to head, @exp:az-search-headroom).
+#lead[Head to head against `2p-graph-m-3`: 52.98%.] Gemini's second check (@exp:az-gemini-next-leg): the row against a common opponent may hide a difference between two nets. This leg's net against `2p-graph-m-3`, both in the standard 1,024-sim search, on the same 1,000 held-out boards in both seat orders.
+#figure(
+  btable(
+    columns: (1fr, auto, auto, auto),
+    align: (left, right, right, right),
+    header: ([This leg's net against `2p-graph-m-3`], [Wins / losses], [Score], [95% interval]),
+    [*All 2,000 games*], [*1,059 / 940*], [*52.98%*], [#ci[50.8][55.2]],
+    [Moving first (1,000 games)], [574 / 426], [57.40%], [#ci[54.3][60.4]],
+    [Moving second (1,000 games)], [485 / 514], [48.55%], [#ci[45.5][51.6]],
+  ),
+  caption: [Record `1ba55bcb`. One game reached the 500-turn limit and counts as half a win for each side; no forfeits.],
+) <tab:az-graph-m-audit-h2h>
+- *About 21 Elo, p = 0.008* (exact binomial on the 1,999 decided games). By board: it won both seat orders on 237, lost both on 178 and split 584 (sign test p = 0.004).
+- *The common-opponent row did not show it.* On one Elo scale 21 points would lift that row from 70.1% to about 72.5%; it measured −0.2 pp with an interval reaching +2.1. So part of the edge may be specific to playing its own parent, or one of the two rows sits at the edge of its noise.
+- *Only this leg has a direct match.* Whether the five earlier legs would also beat `2p-graph-m-3` head to head is not known.
 
-#lead[Cost.] 600 iterations in 18.2 h (109 s each), 98,492 games and 4.54M recorded positions. Self-play evaluated 51,200 leaves a second against 46,100 in leg three. The row took 83.3 minutes at 24.0 games a minute. 19.6 h in all, 7% of it evaluation.
+#lead[Cost.] 600 iterations in 18.2 h (109 s each), 98,492 games and 4.54M recorded positions. Self-play evaluated 51,200 leaves a second against 46,100 in leg three. The row took 83.3 minutes at 24.0 games a minute, the head to head 162.7 minutes at 12.3. 22.3 h in all, 18% of it evaluation.
 
-#lead[Limits.] One row against one opponent at one search size. The three fixes came together and are not separated.
+#lead[Limits.] Two rows at one search size, and they disagree on whether there is a gain. No row of a net against itself at these settings checks the direct match for a bias (the seat orders cancel a seat's). The three fixes came together and are not separated.
 
-*Next.* Open, for Marco, once the head to head is in. Six ways of training `2p-graph-m-3` on now land within the row's noise.
+*Next.* Open, for Marco: whether to register this net as `2p-graph-m-4`, and the next leg (more iterations on these settings, or the Gumbel leg of @exp:az-gumbel-full).
 
 #repro(```sh
 catanrl fork az-2p-graph-m-uniform/main+900 --as main+1500-audit --set train.iterations=2400 \
@@ -2337,7 +2351,7 @@ catanrl run configs/experiments/audit-leg-vs-best.yaml  # the head to head, abou
 
 A slope of about 55 moves the net as much as today's target does (KL 0.065, top move differing on about 6% of roots), with a somewhat sharper target (entropy about 0.27 against 0.30). With `target_c_visit: 1000` and `target_c_scale: 0.04` the slope is 55 when the top move has 375 visits (16 candidates) and 72 when it has 800 (two moves).
 
-*Next.* Merge when no run uses main. A Gumbel leg, if Marco wants one now that the PUCT leg is done (@exp:az-graph-m-audit, no gain), would use `target_c_visit: 1000`, `target_c_scale: 0.04` (Claude's pick from the table).
+*Next.* Merge when no run uses main. A Gumbel leg, if Marco wants one now that the PUCT leg is done (@exp:az-graph-m-audit: level on the common row, 52.98% head to head), would use `target_c_visit: 1000`, `target_c_scale: 0.04` (Claude's pick from the table).
 
 #repro(```sh
 python ~/.cache/catanrl-audit-2026-12-01/inv/slope_tune.py   # outside the repo
