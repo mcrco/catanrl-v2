@@ -2312,11 +2312,11 @@ catanrl run configs/experiments/audit-leg-vs-best.yaml  # the head to head, abou
 #meta(
   dates: "2026-12-08",
   owner: "Marco (\"let's build … gumbel self play\"); shape from the debate in @exp:az-gemini-next-leg",
-  config: "branch wt/gumbel-full (3184671; engine 4ab3bfe), not merged",
+  config: "in main since 2026-12-11 (merge 7dfda96; engine 4ab3bfe); off by default",
   wandb: (),
   records: (),
 )
-#tldr[Built and tested, not merged: with `train.full_root: gumbel` the 1,600-sim searches use a Gumbel root and train on its improved policy, while the fast searches keep PUCT and tree reuse. *Self-play is as fast as today* (58 s for 64 steps either way). At the soft constants from the debate *the target teaches less than today's*: it sits 0.015 to 0.022 nats from the net (pruned visits: 0.034 to 0.070) and overrules its top move on 2 to 4% of rows (5 to 8%).]
+#tldr[Built, tested and merged; no training run uses it yet. With `train.full_root: gumbel` the 1,600-sim searches use a Gumbel root and train on its improved policy, while the fast searches keep PUCT and tree reuse. *Self-play is as fast as today* (58 s for 64 steps either way). At the soft constants from the debate *the target teaches less than today's*: it sits 0.015 to 0.022 nats from the net (pruned visits: 0.034 to 0.070) and overrules its top move on 2 to 4% of rows (5 to 8%).]
 
 *What it does.* An optional setting; existing runs' hashes do not change. The engine picks the root per search, so one pool holds both kinds. A game's kept tree is dropped before a full search and the next fast search re-roots into the Gumbel search's tree. The run would set `policy_target: gumbel`, `target_rescale: false`, `target_c_visit: 200`, `target_c_scale: 0.035`, m = 16. Per iteration it logs the share of targets with ≥ 0.99 on one move (`target/sharp`, also on two-move roots).
 
@@ -2351,7 +2351,7 @@ catanrl run configs/experiments/audit-leg-vs-best.yaml  # the head to head, abou
 
 A slope of about 55 moves the net as much as today's target does (KL 0.065, top move differing on about 6% of roots), with a somewhat sharper target (entropy about 0.27 against 0.30). With `target_c_visit: 1000` and `target_c_scale: 0.04` the slope is 55 when the top move has 375 visits (16 candidates) and 72 when it has 800 (two moves).
 
-*Next.* Merge when no run uses main. A Gumbel leg, if Marco wants one now that the PUCT leg is done (@exp:az-graph-m-audit: level on the common row, 52.98% head to head), would use `target_c_visit: 1000`, `target_c_scale: 0.04` (Claude's pick from the table).
+*Next.* A Gumbel leg, if Marco wants one now that the PUCT leg is done (@exp:az-graph-m-audit: level on the common row, 52.98% head to head), would use `target_c_visit: 1000`, `target_c_scale: 0.04` (Claude's pick from the table).
 
 #repro(```sh
 python ~/.cache/catanrl-audit-2026-12-01/inv/slope_tune.py   # outside the repo
