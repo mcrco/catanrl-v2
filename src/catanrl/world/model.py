@@ -9,8 +9,9 @@ the table, carried from step to step and reset when a game starts. In order:
 1. the seat-set trunk on the row with the event's columns (``layers`` message-passing layers;
    no memory, so every step of a batch runs at once);
 2. the memory's step: each seat's cell reads that seat's token, the global vector and the mean
-   of the other seats' memories; the table's cell reads the global vector and the observer's
-   own token (:class:`BeliefMemory`; the only part that runs step after step);
+   of the other seats' memories; the table's cell reads the global vector, the observer's own
+   token and the event's global columns (:class:`BeliefMemory`; the only part that runs step
+   after step);
 3. the memory joins the tokens (each seat's into its token, the table's into every node, tile
    and edge), ``post_layers`` more message-passing layers, and the global vector is rebuilt
    from the table's memory and the seats' tokens.
@@ -19,13 +20,14 @@ The result is the **state** (:class:`State`): a vector per node, tile, edge and 
 global vector, the shape every head reads.
 
 **The predictor** (the transition model). It takes a state and the *next* event to the next
-state with no new row: the row the state stands for (the real one, then the readout's) and
-the event are written onto the tokens (the entity's own features; the event's class, the roll and
-the cards for everyone; a flag and the actor's token on the node, edge or tile; the touched
-entity's token on the actor), then ``predictor_layers`` message-passing layers, then the global
-vector's update, each a residual. Fed its own output it looks further ahead. Message passing
-needs who owns what: at the first step that is read from the real row, after it from the
-predicted one (:meth:`WorldModel.row_relations`).
+state with no new row. The row the state stands for (the real one, then the readout's) and
+the event are written onto the tokens: each entity's own features; the event's class, roll
+and cards for everyone; a flag and the actor's token on the node, edge or tile the action
+touched; a flag on the tiles a roll's total is on; the touched entity's token on the actor.
+Then ``predictor_layers`` message-passing layers on that working copy, and every token of the
+state moves by a change of any sign read from it. Fed its own output it looks further ahead.
+Message passing needs who owns what: at the first step that is read from the real row, after
+it from the predicted one (:meth:`WorldModel.row_relations`).
 
 **The heads**, on a state from either part: today's policy head and per-seat value head (and
 outcome head), and new ones: the other seats' move (:class:`ObserverPolicyHead`), their cards
@@ -34,10 +36,10 @@ bought (:class:`ChanceHeads`).
 
 **The row readout** (:class:`RowReadout`: the "next board") reads a predicted step as the row
 it leads to, as a change of the row before it: the real row under the first predicted step,
-its own output under the later ones. It reads the predictor's working tokens (the event
-written in, the messages passed), where what the step does is plain. So a rollout carries two
-things forward, the state and the predicted row, and what the readout has to learn is what a
-step changes.
+its own output under the later ones. It reads the predictor's working tokens (the row and the
+event written in, the messages passed) and what the step added to each, where what the step
+does is plain. So a rollout carries two things forward, the state and the predicted row, and
+what the readout has to learn is what a step changes.
 
 A seat receives the *sum* of its settlements', cities' and tiles' messages where the seat-set
 network takes their mean (:class:`WorldTrunk`): what a roll pays a seat is a count over its

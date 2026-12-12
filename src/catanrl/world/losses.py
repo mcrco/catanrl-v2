@@ -29,7 +29,8 @@ its state stands for state ``t + k`` and is held to it:
 * ``row``: the row readout against the real row (a logistic loss per flag; per ratio,
   smooth-L1 of the error in the feature's own counts, so a card miscounted costs what a turn
   miscounted does; summed over a row's features: with the readout starting from the row
-  before, what is left to pay for is what the step changed);
+  before, what is left to pay for is what the step changed; a feature the engine derives
+  from the state weighs ``derived``);
 * ``im_belief``, ``im_value``, ``im_policy``: the belief, value and policy losses above, on the
   predicted state against the real step's labels.
 
