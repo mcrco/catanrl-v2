@@ -408,3 +408,8 @@ def test_the_command_line_records_trains_and_measures(tmp_path, capsys):
     assert main(["tracker", "tiny", "--heldout", "0.34"]) == 0
     tracked = json.loads(capsys.readouterr().out)
     assert tracked["games"] == 2 and tracked["exact"]["belief/hand_exact"] == 1.0
+    assert main(["play", "tiny-run", "--boards", "1", "--against", "heuristic"]) == 0
+    assert "tiny-run@2 against heuristic" in capsys.readouterr().out
+    played = json.loads((run / "play" / "step0000002-heuristic.json").read_text())
+    assert played["games"] == 2 and played["against"] == {"kind": "heuristic", "epsilon": 0.0}
+    assert (run / "play" / "step0000002-heuristic.npz").exists()

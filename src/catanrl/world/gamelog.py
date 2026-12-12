@@ -188,6 +188,20 @@ class LogSet:
 
 
 @dataclass
+class Step:
+    """One step of a game being played: the acting seat, the action's index for that seat, the
+    two dice of a roll (else zeros), the resource a robber took (-1 none) and the development
+    card bought (-1 none), each as it happened (not as any one seat saw it)."""
+
+    actor: int
+    action: int
+    dice: tuple[int, int]
+    stolen: int
+    card: int
+    forced: bool
+
+
+@dataclass
 class Decision:
     """What a policy answers at a decision: the action it plays (the engine's index for the
     seat to move) and, for the log, its ``TOP_K`` most likely actions with their probabilities
@@ -201,13 +215,28 @@ class Decision:
 
 class Policy:
     """Plays the decisions of recorded games. ``decide`` answers a batch of games, each at a
-    decision of its seat to move (more than one legal action), with one random stream a game."""
+    decision of its seat to move (more than one legal action), with one random stream a game.
+
+    A policy that keeps something between a seat's decisions (the world model's memory) is told
+    of every step: ``begin`` when a game starts with it in a seat, ``saw`` after every step of
+    that game (any seat's, forced ones included), ``end`` when the game is over. ``key`` names
+    the seat of the game, ``(game index, seat)``, and comes with each decision."""
 
     def describe(self) -> dict[str, Any]:
         raise NotImplementedError
 
-    def decide(self, games_: Sequence[cpp.Game], rngs: Sequence[np.random.Generator]) -> list[Decision]:
+    def decide(self, games_: Sequence[cpp.Game], rngs: Sequence[np.random.Generator],
+               keys: Sequence[tuple[int, int]] | None = None) -> list[Decision]:
         raise NotImplementedError
+
+    def begin(self, key: tuple[int, int], game: cpp.Game) -> None:
+        """A game starts with this policy in seat ``key[1]``."""
+
+    def saw(self, key: tuple[int, int], game: cpp.Game, step: Step) -> None:
+        """``step`` was just played in the game (``game`` is the state after it)."""
+
+    def end(self, key: tuple[int, int]) -> None:
+        """The game is over."""
 
 
 def _decision(action: int, players: int, *, certain: bool) -> Decision:
@@ -231,7 +260,7 @@ class HeuristicPolicy(Policy):
     def describe(self) -> dict[str, Any]:
         return {"kind": "heuristic", "epsilon": self.epsilon}
 
-    def decide(self, games_, rngs):
+    def decide(self, games_, rngs, keys=None):
         out = []
         for game, rng in zip(games_, rngs):
             actions = game.playable_actions
@@ -243,11 +272,23 @@ class HeuristicPolicy(Policy):
         return out
 
 
+def choose(legal: np.ndarray, probabilities: np.ndarray, rng: np.random.Generator, *, temperature: float,
+           epsilon: float = 0.0) -> int:
+    """An action among ``legal`` by its ``probabilities``: a draw, the most likely one when
+    ``temperature`` is 0, or with ``epsilon`` a uniformly random one that often."""
+    if epsilon and rng.random() < epsilon:
+        return int(legal[int(rng.integers(len(legal)))])
+    if not temperature:
+        return int(legal[int(np.argmax(probabilities))])
+    return int(legal[min(int(np.searchsorted(np.cumsum(probabilities), rng.random())), len(legal) - 1)])
+
+
 class NetworkPolicy(Policy):
-    """A network's raw policy, sampled: each decision a draw from the softmax of its masked
-    logits over ``temperature`` (as PPO's rollouts and self-play's fast moves draw), or with
-    ``epsilon`` a uniformly random legal action that often (the network's distribution is
-    logged either way). The network reads the true game at its own level, as in its self-play."""
+    """A network's raw policy: each decision a draw from the softmax of its masked logits over
+    ``temperature`` (as PPO's rollouts and self-play's fast moves draw; 0: its most likely
+    action), or with ``epsilon`` a uniformly random legal action that often (the network's
+    distribution is logged either way). The network reads the true game at its own level, as in
+    its self-play."""
 
     def __init__(self, model, *, device: str = "cpu", temperature: float = 1.0, epsilon: float = 0.0,
                  ref: str | None = None) -> None:
@@ -270,7 +311,7 @@ class NetworkPolicy(Policy):
         return {"kind": "network", "ref": self.ref, "levels": dict(self.model.levels),
                 "temperature": self.temperature, "epsilon": self.epsilon}
 
-    def decide(self, games_, rngs):
+    def decide(self, games_, rngs, keys=None):
         torch = self.torch
         count = len(games_)
         if self.rows.shape[0] < count:
@@ -280,7 +321,7 @@ class NetworkPolicy(Policy):
         with torch.inference_mode():
             obs = torch.from_numpy(self.rows[:count]).to(self.device)
             logits, values, present = self.model.heads(obs)
-            logits = (logits.double() / self.temperature).cpu().numpy()
+            logits = (logits.double() / (self.temperature or 1.0)).cpu().numpy()
             values = (torch.sigmoid(values) * present).float().cpu().numpy()
         out = []
         for i, (game, rng) in enumerate(zip(games_, rngs)):
@@ -288,10 +329,7 @@ class NetworkPolicy(Policy):
             legal = np.flatnonzero(row > -1e8)
             p = np.exp(row[legal] - row[legal].max())
             p /= p.sum()
-            if self.epsilon and rng.random() < self.epsilon:
-                action = int(legal[int(rng.integers(len(legal)))])
-            else:
-                action = int(legal[min(int(np.searchsorted(np.cumsum(p), rng.random())), len(legal) - 1)])
+            action = choose(legal, p, rng, temperature=self.temperature, epsilon=self.epsilon)
             order = np.argsort(-p, kind="stable")[:TOP_K]
             top_actions = np.zeros(TOP_K, dtype=np.int16)
             top_probs = np.zeros(TOP_K, dtype=np.float32)
@@ -320,17 +358,18 @@ def _draw_dice(game: cpp.Game, rng: np.random.Generator) -> tuple[int, int]:
 class _Playing:
     """One game in flight and its steps so far."""
 
-    def __init__(self, config: games.GameConfig, index: int, seed: int, space: cpp.GraphActionSpace) -> None:
+    def __init__(self, config: games.GameConfig, index: int, seed: int, space: cpp.GraphActionSpace, *,
+                 board: int) -> None:
         self.index = index
-        self.map_seed = derive_seed(seed, "world", "map", index)
-        self.game_seed = derive_seed(seed, "world", "game", index)
-        self.rng = np.random.default_rng(derive_seed(seed, "world", "play", index))
+        self.map_seed = derive_seed(seed, "world", "map", board)
+        self.game_seed = derive_seed(seed, "world", "game", board)
+        self.rng = np.random.default_rng(derive_seed(seed, "world", "play", board))
         self.game = config.cppanatron_game(self.map_seed, self.game_seed)
         self.space = space
         self.players = len(self.game.colors)
-        self.steps: list[tuple] = []
+        self.steps: list[tuple[Step, Decision]] = []
 
-    def play(self, action: cpp.Action, index: int, decision: Decision | None) -> None:
+    def play(self, action: cpp.Action, index: int, decision: Decision | None) -> Step:
         """Play ``action`` (the engine's ``index``): a policy's ``decision``, or None for a forced step."""
         game = self.game
         actor = game.current_player_index
@@ -350,8 +389,9 @@ class _Playing:
                 elif event.type == cpp.TrackerEventType.BUY_DEVELOPMENT_CARD and event.development_card is not None:
                     card = int(event.development_card.value)
         forced = decision is None
-        self.steps.append((actor, index, dice, stolen, card, forced,
-                           _decision(index, self.players, certain=False) if forced else decision))
+        step = Step(actor, index, dice, stolen, card, forced)
+        self.steps.append((step, _decision(index, self.players, certain=False) if forced else decision))
+        return step
 
     def record(self) -> GameRecord:
         game = self.game
@@ -362,36 +402,54 @@ class _Playing:
             turns=int(game.num_turns),
             final_vps=np.array([p.actual_victory_points for p in game.players], dtype=np.int8),
             final_bank=np.array(game.resource_bank, dtype=np.int8),
-            actor=np.array([s[0] for s in steps], dtype=np.uint8),
-            action=np.array([s[1] for s in steps], dtype=np.uint16),
-            dice=np.array([s[2] for s in steps], dtype=np.uint8).reshape(-1, 2),
-            stolen=np.array([s[3] for s in steps], dtype=np.int8),
-            card=np.array([s[4] for s in steps], dtype=np.int8),
-            forced=np.array([s[5] for s in steps], dtype=bool),
-            teacher_actions=np.stack([s[6].top_actions for s in steps]).astype(np.int16),
-            teacher_probs=np.stack([s[6].top_probs for s in steps]).astype(np.float32),
-            teacher_value=np.stack([s[6].value for s in steps]).astype(np.float32),
+            actor=np.array([s.actor for s, _ in steps], dtype=np.uint8),
+            action=np.array([s.action for s, _ in steps], dtype=np.uint16),
+            dice=np.array([s.dice for s, _ in steps], dtype=np.uint8).reshape(-1, 2),
+            stolen=np.array([s.stolen for s, _ in steps], dtype=np.int8),
+            card=np.array([s.card for s, _ in steps], dtype=np.int8),
+            forced=np.array([s.forced for s, _ in steps], dtype=bool),
+            teacher_actions=np.stack([d.top_actions for _, d in steps]).astype(np.int16),
+            teacher_probs=np.stack([d.top_probs for _, d in steps]).astype(np.float32),
+            teacher_value=np.stack([d.value for _, d in steps]).astype(np.float32),
         )
 
 
-def log_meta(config: games.GameConfig, dims: Mapping[str, int], policy: Policy, *, seed: int,
+def log_meta(config: games.GameConfig, dims: Mapping[str, int], policy: Policy | Sequence[Policy], *, seed: int,
              turn_limit: int) -> dict[str, Any]:
+    described = policy.describe() if isinstance(policy, Policy) else {
+        "kind": "lineup", "seats": [p.describe() for p in policy],
+        "rotation": "game i seats lineup[(seat + i) % players]"}
     return {"format": FORMAT, "version": VERSION, "game": config.to_dict(), "dims": check_dims(dims),
-            "policy": policy.describe(), "seed": int(seed), "turn_limit": int(turn_limit), "top_k": TOP_K,
+            "policy": described, "seed": int(seed), "turn_limit": int(turn_limit), "top_k": TOP_K,
             "engine": dict(cpp.build_info())}
 
 
-def record_games(config: games.GameConfig, policy: Policy, indices: Sequence[int], *, seed: int,
-                 turn_limit: int = 1000, in_flight: int = 256, dims: Mapping[str, int] | None = None,
-                 progress: Callable[[int, int], None] | None = None) -> GameLog:
-    """Play game ``i`` of seed ``seed`` for every ``i`` in ``indices`` with ``policy`` in every
-    seat, ``in_flight`` games at a time, and return their log (in ``indices``' order).
+def lineup_slot(index: int, seat: int, players: int) -> int:
+    """The lineup entry that plays ``seat`` in game ``index``: the lineup turns by one seat a
+    game, so over ``players`` games in a row every entry plays every seat once."""
+    return (seat + index) % players
 
+
+def record_games(config: games.GameConfig, policy: Policy | Sequence[Policy], indices: Sequence[int], *,
+                 seed: int, turn_limit: int = 1000, in_flight: int = 256, dims: Mapping[str, int] | None = None,
+                 board: Callable[[int], int] | None = None,
+                 progress: Callable[[int, int], None] | None = None) -> GameLog:
+    """Play game ``i`` of seed ``seed`` for every ``i`` in ``indices``, ``in_flight`` games at a
+    time, and return their log (in ``indices``' order).
+
+    ``policy`` plays every seat, or it is a lineup of one policy per seat count: game ``i``
+    seats ``lineup[(seat + i) % players]`` (:func:`lineup_slot`), each told of every step.
     Game ``i``'s board, its random stream and the stream its rolls and action draws come from
-    are derived from ``(seed, i)`` alone. A step with one legal action is played without the
-    policy (``forced``); a game past ``turn_limit`` turns stops with no winner."""
+    are derived from ``(seed, board(i))`` alone (``board``: the identity, or one that gives
+    several games the same board and streams, one for each turn of a lineup). A step with one
+    legal action is played without a policy (``forced``); a game past ``turn_limit`` turns
+    stops with no winner."""
     dims = check_dims(dims or dims_for([config]))
     space = cpp.GraphActionSpace(cpp.EncoderDims(**dims))
+    players = config.num_players
+    lineup = [policy] * players if isinstance(policy, Policy) else list(policy)
+    if len(lineup) != players:
+        raise ValueError(f"a lineup for {config.name} names {players} policies, not {len(lineup)}")
     todo = list(indices)[::-1]
     playing: list[_Playing] = []
     done: dict[int, GameRecord] = {}
@@ -400,27 +458,43 @@ def record_games(config: games.GameConfig, policy: Policy, indices: Sequence[int
     def over(game: cpp.Game) -> bool:
         return game.winning_color is not None or game.num_turns >= turn_limit
 
+    def seated(state: _Playing, seat: int) -> Policy:
+        return lineup[lineup_slot(state.index, seat, players)]
+
+    def play(state: _Playing, action: cpp.Action, index: int, decision: Decision | None) -> None:
+        step = state.play(action, index, decision)
+        for seat in range(players):
+            seated(state, seat).saw((state.index, seat), state.game, step)
+
     while todo or playing:
         while todo and len(playing) < in_flight:
-            playing.append(_Playing(config, todo.pop(), seed, space))
-        deciding: list[_Playing] = []
+            index = todo.pop()
+            state = _Playing(config, index, seed, space, board=index if board is None else board(index))
+            for seat in range(players):
+                seated(state, seat).begin((index, seat), state.game)
+            playing.append(state)
+        deciding: dict[int, tuple[Policy, list[_Playing]]] = {}
         for state in playing:
             game = state.game
             while not over(game):
                 actions = game.playable_actions
                 if len(actions) > 1:
-                    deciding.append(state)
+                    mover = seated(state, game.current_player_index)
+                    deciding.setdefault(id(mover), (mover, []))[1].append(state)
                     break
-                state.play(actions[0], int(space.index(game, actions[0])), None)
-        if deciding:
-            decisions = policy.decide([s.game for s in deciding], [s.rng for s in deciding])
-            for state, decision in zip(deciding, decisions):
-                state.play(space.decode(state.game, decision.action), decision.action, decision)
+                play(state, actions[0], int(space.index(game, actions[0])), None)
+        for mover, states in deciding.values():
+            decisions = mover.decide([s.game for s in states], [s.rng for s in states],
+                                     [(s.index, s.game.current_player_index) for s in states])
+            for state, decision in zip(states, decisions):
+                play(state, space.decode(state.game, decision.action), decision.action, decision)
         still = []
         for state in playing:
             if not over(state.game):
                 still.append(state)
                 continue
+            for seat in range(players):
+                seated(state, seat).end((state.index, seat))
             done[state.index] = state.record()
             if progress is not None:
                 progress(len(done), total)
@@ -468,6 +542,18 @@ def replay(config: games.GameConfig, record: GameRecord, space: cpp.GraphActionS
 
 
 # ---------------------------------------------------------------- episodes
+
+
+def observer_event(step: Step, observer: int, players: int, frame: ActionFrame) -> np.ndarray:
+    """One step as ``observer`` sees it: an event (:data:`EVENT_FIELDS`), as
+    :func:`observer_events` gives it for a recorded game."""
+    record = GameRecord(
+        map_seed=0, game_seed=0, winner=-1, turns=0, final_vps=np.zeros(players), final_bank=np.zeros(5),
+        actor=np.array([step.actor]), action=np.array([step.action]), dice=np.array([step.dice]),
+        stolen=np.array([step.stolen]), card=np.array([step.card]), forced=np.array([step.forced]),
+        teacher_actions=np.zeros((1, TOP_K)), teacher_probs=np.zeros((1, TOP_K)),
+        teacher_value=np.zeros((1, players)))
+    return observer_events(record, observer, players, frame)[0]
 
 
 def observer_events(record: GameRecord, observer: int, players: int, frame: ActionFrame) -> np.ndarray:

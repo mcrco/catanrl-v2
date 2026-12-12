@@ -13,8 +13,9 @@ game). This package moves both into a network (report, "Search in a learned mode
   and keeps a belief in a small memory; a predictor takes its state and the next event to the
   next state with no row, and is rolled forward on its own output; heads read either;
 * :mod:`~catanrl.world.train`: offline training on recorded games (no self-play);
-* :mod:`~catanrl.world.evaluate`: what the trained model knows, against the engine.
+* :mod:`~catanrl.world.evaluate`: what the trained model knows, against the engine;
+* :mod:`~catanrl.world.play`: the trained model in a seat of a real game.
 
-``python -m catanrl.world`` records, trains and evaluates. Nothing here is outcome code of the
-experiment system (``catanrl.provenance.OUTCOME``): no eval record or run depends on it.
+``python -m catanrl.world`` records, trains, evaluates and plays. Nothing here is outcome code
+of the experiment system (``catanrl.provenance.OUTCOME``): no eval record or run depends on it.
 """

@@ -23,7 +23,7 @@ model:
     readout_hidden: 64
     belief_hidden: 96
 train:
-  steps: 6000                   # x 1,024 states
+  steps: 4000                   # x 1,024 states
   streams: 32
   length: 32
   learning_rate: 3.0e-4

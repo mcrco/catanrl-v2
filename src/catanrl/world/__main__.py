@@ -13,11 +13,15 @@
 
     # the same games through the engine's hand tracker: what a perfect card counter knows
     uv run python -m catanrl.world tracker 2p-m3
+
+    # the model in a seat: 100 boards from both seats against the engine's F
+    uv run python -m catanrl.world play 2p-m --against heuristic --boards 100
 """
 
 from __future__ import annotations
 
 import argparse
+import functools
 import json
 import sys
 import time
@@ -101,7 +105,7 @@ def _train(args: argparse.Namespace) -> int:
         key, _, value = item.partition("=")
         overrides[key] = _value(value)
     config = load_config(args.config, overrides)
-    train(config, args.name or Path(args.config).stem, device=args.device)
+    train(config, args.name or Path(args.config).stem, device=args.device, log=functools.partial(print, flush=True))
     return 0
 
 
@@ -140,6 +144,46 @@ def _eval(args: argparse.Namespace) -> int:
     out.write_text(json.dumps(result, indent=2, sort_keys=True))
     print(report(result))
     print(f"\nwrote {out}")
+    return 0
+
+
+def _play(args: argparse.Namespace) -> int:
+    import cppanatron as cpp
+
+    from catanrl import games
+    from catanrl.world.gamelog import HeuristicPolicy, NetworkPolicy
+    from catanrl.world.play import WorldPlayer, play_match
+    from catanrl.world.train import load_model, world_root
+
+    run = Path(args.run) if Path(args.run).exists() else world_root() / "runs" / args.run
+    path = run / "state.pt" if args.step is None else run / "checkpoints" / f"step{args.step:07d}.pt"
+    model, _, header = load_model(path, args.device)
+    config = games.GameConfig.from_dict(header["game"])
+    world = WorldPlayer(model, config, device=args.device, temperature=args.temperature,
+                        name=f"{run.name}@{header['step']}")
+    if args.against == "heuristic":
+        other = HeuristicPolicy(cpp.GraphActionSpace(cpp.EncoderDims(**model.dims)))
+    else:
+        import catanrl
+
+        checkpoint = catanrl.load_checkpoint(args.against)
+        other = NetworkPolicy(checkpoint.model("all", args.device), device=args.device,
+                              temperature=args.temperature, ref=str(checkpoint.ref))
+    started = time.time()
+    log, score = play_match(config, [world, *[other] * (config.num_players - 1)], boards=args.boards,
+                            seed=args.seed, in_flight=args.in_flight)
+    name = "heuristic" if args.against == "heuristic" else args.against.split("#")[0].replace("/", "_").replace("@", "_")
+    out = run / "play" / f"step{header['step']:07d}-{name}"
+    out.parent.mkdir(parents=True, exist_ok=True)
+    log.save(out.with_suffix(".npz"))
+    result = {"run": run.name, "step": header["step"], "against": other.describe(), "seed": args.seed,
+              "temperature": args.temperature, "seconds": time.time() - started, **score}
+    out.with_suffix(".json").write_text(json.dumps(result, indent=2, sort_keys=True))
+    low, high = score["interval"]
+    print(f"{world.name} against {args.against}: {score['wins']} of {score['games']} games, "
+          f"{100 * score['share']:.1f}% ({100 * low:.1f}-{100 * high:.1f}; {100 * score['expected']:.0f}% is level), "
+          f"by seat {score['wins_by_seat']}, {score['turn_limit']} cut at the turn limit, "
+          f"{score['mean_steps']:.0f} steps a game; {result['seconds']:.0f}s; wrote {out.with_suffix('.json')}")
     return 0
 
 
@@ -202,6 +246,17 @@ def main(argv: list[str] | None = None) -> int:
     evaluate.add_argument("--out")
     evaluate.add_argument("--device", default="cuda")
     evaluate.set_defaults(func=_eval)
+
+    play = commands.add_parser("play", help="seat a trained model against another policy in real games")
+    play.add_argument("run", help="a run's name or directory")
+    play.add_argument("--step", type=int, help="a checkpoint's step (default: the latest state)")
+    play.add_argument("--against", default="heuristic", help="'heuristic' (the engine's F) or a checkpoint ref")
+    play.add_argument("--boards", type=int, default=100, help="each board is played from every seat")
+    play.add_argument("--temperature", type=float, default=0.0, help="0: both sides play their top action")
+    play.add_argument("--seed", type=int, default=1)
+    play.add_argument("--in-flight", type=int, default=64)
+    play.add_argument("--device", default="cpu")
+    play.set_defaults(func=_play)
 
     tracker = commands.add_parser("tracker", help="the engine's hand tracker as the belief: the yardstick")
     tracker.add_argument("logs")

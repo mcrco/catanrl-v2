@@ -53,8 +53,10 @@ TRAIN_DEFAULTS: dict[str, Any] = {
     "max_grad_norm": 1.0,
     # The target encoder is this share of itself and the rest the encoder, after every step.
     "target_momentum": 0.99,
-    # Half precision on CUDA.
+    # Half precision on CUDA, and a cap on this process's card memory in GiB (0: none): on a card
+    # shared with another run, this one fails first.
     "amp": True,
+    "gpu_memory_gb": 0.0,
     "seed": 0,
     # Processes that replay games into episodes, and torch's CPU threads (0: torch's own choice).
     "workers": 4,
@@ -227,6 +229,11 @@ def train(config: Mapping[str, Any], name: str, *, device: str = "cuda", log: Ca
     levels = {"level": obs["level"], **({"dice_state": True} if obs["dice_state"] else {})}
     if options["threads"]:
         torch.set_num_threads(int(options["threads"]))
+    if options["gpu_memory_gb"] and torch.device(device).type == "cuda":
+        index = torch.device(device).index
+        index = torch.cuda.current_device() if index is None else index
+        total = torch.cuda.get_device_properties(index).total_memory / 2**30
+        torch.cuda.set_per_process_memory_fraction(min(1.0, options["gpu_memory_gb"] / total), index)
     torch.manual_seed(options["seed"])
     model = WorldModel(config["model"], dims, levels).to(device)
     target = copy.deepcopy(model.encoder).requires_grad_(False)
