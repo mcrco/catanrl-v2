@@ -2316,7 +2316,7 @@ catanrl run configs/experiments/audit-leg-vs-best.yaml  # the head to head, abou
   wandb: (("az-2p-graph-m-uniform-main-2500-audit-b7671bca", "az-2p-graph-m-uniform/main+2500-audit"),),
   records: (),
 )
-#tldr[The leg of @exp:az-graph-m-audit continued unchanged for 1,000 iterations, to iteration 3,400. That leg is the only one of six from `2p-graph-m-3` with a measured gain (52.98% head to head), and its policy had settled only 250 iterations before its end. Two rows at the end, run by the run itself: the standard row and the head to head against `2p-graph-m-3`. About 34.5 h with the card to itself; it stopped once on 2026-12-11 for lack of GPU memory and now shares the card, so it will end later than the first estimate of 2026-12-13 02:30 PST.]
+#tldr[The leg of @exp:az-graph-m-audit continued unchanged for 1,000 iterations, to iteration 3,400. That leg is the only one of six from `2p-graph-m-3` with a measured gain (52.98% head to head), and its policy had settled only 250 iterations before its end. Two rows at the end, run by the run itself: the standard row and the head to head against `2p-graph-m-3`. About 34.5 h with the card to itself; it stopped once on 2026-12-11 for lack of GPU memory and resumed 11 minutes later with the card to itself again; due about 03:45 PST on 2026-12-13.]
 
 *Question.* Does the gain grow with more of the same training?
 
@@ -2330,7 +2330,7 @@ catanrl run configs/experiments/audit-leg-vs-best.yaml  # the head to head, abou
 
 #lead[Watched at every check.] Policy entropy on the replay (0.65 at the start), value loss (0.49), truncated games (none so far in this line). At iteration 2,528: entropy 0.66, value loss 0.495, no truncated game.
 
-#lead[Stopped once: the card ran out of memory.] At iteration 2,528 (2026-12-11 20:52 PST) the run ended with a CUDA out-of-memory error. Another session's jobs had joined the card from 20:06 (a world-model training capped at 3.0 GB, a test run at 1.3 GB, three small processes); with the leg's 3.1 GB that is all 7.6 GB. The same jobs keep about 12 of the 16 CPU cores busy, and the leg's iterations had slowed from 109 s to about 205 s. A launcher (outside the repo) resumes the run from its last saved state, iteration 2,525, once 4.3 GB are free, and again after any further out-of-memory stop, at most six times. Nothing of the other session was touched; it was told of the collision.
+#lead[Stopped once: the card ran out of memory.] At iteration 2,528 (2026-12-11 20:52 PST) the run ended with a CUDA out-of-memory error. Another session's jobs had joined the card from 20:06 (a world-model training capped at 3.0 GB, a test run at 1.3 GB, three small processes); with the leg's 3.1 GB that is all 7.6 GB. The same jobs keep about 12 of the 16 CPU cores busy, and the leg's iterations had slowed from 109 s to about 205 s. A launcher (outside the repo) resumes the run from its last saved state, iteration 2,525, once 4.3 GB are free, and again after any further out-of-memory stop, at most six times. Nothing of the other session was touched. Told of the collision, it stopped its GPU training at 21:01 and keeps its jobs off the card while the leg runs; the launcher resumed the leg at 21:03 (11 minutes and three iterations lost), back at 106 s an iteration.
 
 *Next.* Read both rows. Registering a net as `2p-graph-m-4` is Marco's call.
 
