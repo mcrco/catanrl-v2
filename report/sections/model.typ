@@ -114,8 +114,8 @@ Two runs at full size on the GPU, stopped after 2,000 and 2,900 steps of 512 sta
 #lead[Against the hand tracker at 4p (not trained yet).] On the 150 held-out games of the 4p log the engine's exact tracker has another seat's five counts all right at 79.0% of states (a count right 93.6%, R² 0.974), the pool tracker at 64.3% (90.1%, 0.959); the Markov head of @exp:hidden-aux-4p read them at R² 0.48 to 0.59. That is the bar for `4p-s`.
 
 #lead[Cost, and a crash that was mine.]
-- I ran these on the GPU beside the AlphaZero leg (`az-2p-graph-m-uniform/main+2500-audit`) without asking. Its iterations took 150 to 220 s instead of 108 s while a run of mine was on the card: 41 iterations, 50 minutes lost.
-- At 20:52 the leg crashed with CUDA out of memory: my trainer (capped at 3.0 GB), a pytest run of mine I believed stopped (1.3 GB) and three 102 MB contexts of CPU jobs filled the card around the leg's 3.2 GB peak. The session running the leg resumed it at 21:03 from iteration 2,525.
+- I ran these on the GPU beside the AlphaZero leg (`az-2p-graph-m-uniform/main+2500-audit`) without asking. Its iterations took 150 to 220 s instead of 108 s while a run of mine was on the card: 37 slowed iterations, 50 minutes lost (2,994 s over the 110 s an iteration takes since).
+- At 20:55 the leg crashed with CUDA out of memory (its log's error names my five processes): my trainer (capped at 3.0 GB), a pytest run of mine I believed stopped (1.3 GB) and three 102 MB contexts of CPU jobs filled the card around the leg's 3.2 GB peak. The session running the leg resumed it at 21:03 from the state saved at 20:40 (iteration 2,525): three finished iterations and 493 self-play games were redone, 23 minutes more. About 1.2 hours in all, of a leg of 30.
 - Since 21:01 nothing of mine trains on the GPU. One 4-thread CPU job costs the leg about 2% (109 to 110 s per iteration); the full-size run is on that, at 74 states a second.
 
 #lead[Open for Marco.]
