@@ -2297,7 +2297,7 @@ catanrl run configs/experiments/best-search-headroom.yaml   # 2.6 h + 21 min
 
 #lead[Limits.] Two rows at one search size, and they disagree on whether there is a gain. No row of a net against itself at these settings checks the direct match for a bias (the seat orders cancel a seat's). The three fixes came together and are not separated.
 
-*Next.* Open, for Marco: whether to register this net as `2p-graph-m-4`, and the next leg (more iterations on these settings, or the Gumbel leg of @exp:az-gumbel-full).
+*Next.* Marco (2026-12-11): 1,000 more iterations on these settings (@exp:az-graph-m-audit-2). Whether to register this net as `2p-graph-m-4` is still open.
 
 #repro(```sh
 catanrl fork az-2p-graph-m-uniform/main+900 --as main+1500-audit --set train.iterations=2400 \
@@ -2306,6 +2306,36 @@ catanrl fork az-2p-graph-m-uniform/main+900 --as main+1500-audit --set train.ite
   --set 'eval.final=[{suite: {name: heldout-2p-fr, boards: 1000}, lineup: ["MCTS:ckpt=az-2p-graph-m-uniform/main+1500-audit@latest:sims=1024:dets=1:pending=64:reuse=true:transpositions=true:kernels=fused16:groups=2", "BELIEF:ckpt=ppo-2p-fr3/full@e4350#43eca7ffdd41:worlds=16"]}]'
 catanrl run az-2p-graph-m-uniform/main+1500-audit       # 600 iterations, then the row
 catanrl run configs/experiments/audit-leg-vs-best.yaml  # the head to head, about 2.7 h
+```)
+
+=== 1,000 more iterations on the same settings: `az-2p-graph-m-uniform/main+2500-audit` #chip("running") <exp:az-graph-m-audit-2>
+#meta(
+  dates: "2026-12-11 16:06 –",
+  owner: "Marco (2026-12-11: \"train for 1000 more iterations\")",
+  config: "fork of az-2p-graph-m-uniform/main+1500-audit at iteration 2,400; config hash b7671bca",
+  wandb: (("az-2p-graph-m-uniform-main-2500-audit-b7671bca", "az-2p-graph-m-uniform/main+2500-audit"),),
+  records: (),
+)
+#tldr[The leg of @exp:az-graph-m-audit continued unchanged for 1,000 iterations, to iteration 3,400. That leg is the only one of six from `2p-graph-m-3` with a measured gain (52.98% head to head), and its policy had settled only 250 iterations before its end. Two rows at the end, run by the run itself: the standard row and the head to head against `2p-graph-m-3`. About 34.5 h; due about 02:30 PST on 2026-12-13.]
+
+*Question.* Does the gain grow with more of the same training?
+
+#lead[Setup.] A fork of `az-2p-graph-m-uniform/main+1500-audit` at iteration 2,400 with its replay of 500,000 positions and its optimizer. Every setting is that leg's: learning rate 5e-5, 1,600-sim recorded searches on a tenth of the moves, 64 learning steps of 512 rows per iteration, 4,096 training boards, `policy_target: pruned_keep_better`, weight decay 0.05 on weight matrices only, `collision_retries: 4`. The code is main with the Gumbel root merged and off (@exp:az-gumbel-full).
+
+#lead[Eval.] Two rows at the end, 2,000 held-out games each, no in-run selects:
+- *The standard row* against fr3's fair raw bot, paired by game with `2p-graph-m-3`'s (`00823d23`, 70.10%) and the parent leg's (`e9e4a5eb`, 69.90%). #sym.plus.minus 2.0 pp; a paired difference of about 2.7 pp is detectable.
+- *Head to head against `2p-graph-m-3`,* both in the 1,024-sim search (the parent leg: 52.98%, `1ba55bcb`). #sym.plus.minus 2.2 pp.
+
+#lead[Planned cost.] 109 s an iteration, so 30.4 h of self-play and learning; the rows take 83 and 163 minutes. 34.5 h in all, 12% of it evaluation. Local GPU, no rented time.
+
+#lead[Watched at every check.] Policy entropy on the replay (0.65 at the start), value loss (0.49), truncated games (none so far in this line).
+
+*Next.* Read both rows. Registering a net as `2p-graph-m-4` is Marco's call.
+
+#repro(```sh
+catanrl fork az-2p-graph-m-uniform/main+1500-audit --as main+2500-audit --set train.iterations=3400 \
+  --set 'eval.final=[{suite: {name: heldout-2p-fr, boards: 1000}, lineup: ["MCTS:ckpt=az-2p-graph-m-uniform/main+2500-audit@latest:sims=1024:dets=1:pending=64:reuse=true:transpositions=true:kernels=fused16:groups=2", "BELIEF:ckpt=ppo-2p-fr3/full@e4350#43eca7ffdd41:worlds=16"]}, {suite: {name: heldout-2p-fr, boards: 1000}, lineup: ["MCTS:ckpt=az-2p-graph-m-uniform/main+2500-audit@latest:sims=1024:dets=1:pending=64:reuse=true:transpositions=true:kernels=fused16:groups=2", "MCTS:ckpt=az-2p-graph-m-uniform/main+900@e1800#313282dc2c53:sims=1024:dets=1:pending=64:reuse=true:transpositions=true:kernels=fused16:groups=2"]}]'
+catanrl run az-2p-graph-m-uniform/main+2500-audit     # 1,000 iterations, then both rows
 ```)
 
 === A Gumbel root in the full searches only: `train.full_root: gumbel` #chip("todo") <exp:az-gumbel-full>
