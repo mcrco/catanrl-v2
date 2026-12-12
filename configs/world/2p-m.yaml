@@ -3,15 +3,16 @@
 #
 #   uv run python -m catanrl.world record --game base-2p-fr --name 2p-m3 --games 10000 \
 #       --teacher "az-2p-graph-m-uniform/main+900@e1800#313282dc2c53" --device cuda --in-flight 512
-#   CUDA_VISIBLE_DEVICES= uv run python -m catanrl.world train configs/world/2p-m.yaml --device cpu \
-#       --set train.threads=4 --set train.workers=2
-#   uv run python -m catanrl.world eval 2p-m --device cpu
+#   uv run python -m catanrl.world train configs/world/2p-m.yaml --device cuda
+#   uv run python -m catanrl.world eval 2p-m --device cuda
 #
 # The observer reads its private row and the events: no other seat's cards and no dice input,
 # both of which the recording net read from the engine (obs: {level: full, dice_state: true}).
 #
-# Sized for a night on four CPU threads beside a run that has the GPU (74 states a second;
-# 2026-12-11). On a free GPU the same steps take about 45 minutes: --device cuda, and more of them.
+# Launch with the GPU free and no other run on the box: about 45 minutes for these steps (1,000
+# states a second), and more of them is the next thing to try. Not beside a live run: on the GPU
+# this halved an AlphaZero leg's speed and then crashed it, and on four CPU threads (79 states a
+# second) it still takes cores from the leg's self-play (2026-12-11).
 data: {logs: 2p-m3, heldout: 0.05}
 obs: {level: private}
 model: {args: {}}               # catanrl.world.model.WORLD_DEFAULTS

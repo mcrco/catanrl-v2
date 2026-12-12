@@ -35,7 +35,7 @@ Marco's idea (2026-11-16): MuZero in place of AlphaZero, with a model that predi
 
 *Cost.* Stage 1 is small and could run on Modal beside other work (@exp:recipe-modal). Stages 2 and 3 need a new search on the GPU, the larger part of the work.
 
-=== A world model that reads every step #chip("running") <exp:model-world>
+=== A world model that reads every step #chip("queued") <exp:model-world>
 #meta(
   dates: "2026-12-11",
   dates-label: "built",
@@ -44,7 +44,7 @@ Marco's idea (2026-11-16): MuZero in place of AlphaZero, with a model that predi
   wandb: (),
   records: (),
 )
-#tldr[Marco's idea (2026-12-11): a JEPA-style network of today's size that keeps its own memory of the game and learns what happens next, with no card or dice knowledge handed over by the engine. Stages 0 and 1 are built on `wt/world-model`: games logged step by step, a network that reads every step, a predictor rolled forward on its own output, offline training on 10,000 self-play games of `2p-graph-m-3`. First numbers, from 1.0M training states of a full-size run that was then stopped: the other hand's five resource counts all right at 80% of states (R² 0.98, from the private row and the events alone), every piece a build places right and its cost mostly, 49% of next states exact one step ahead, and nothing of what a roll pays. A path added for that learns a roll's payout exactly when trained alone (4,412 held-out rolls, 100.0%); the full-size run with it is training on the CPU. The roll head has learned nothing of the balanced deck. My GPU runs for this slowed the AlphaZero leg and at 20:52 crashed it (out of card memory); it resumed at 21:03.]
+#tldr[Marco's idea (2026-12-11): a JEPA-style network of today's size that keeps its own memory of the game and learns what happens next, with no card or dice knowledge handed over by the engine. Stages 0 and 1 are built on `wt/world-model`: games logged step by step, a network that reads every step, a predictor rolled forward on its own output, offline training on 10,000 self-play games of `2p-graph-m-3`. First numbers, from 1.0M training states of a full-size run that was then stopped: the other hand's five resource counts all right at 80% of states (R² 0.98, from the private row and the events alone), every piece a build places right and its cost mostly, 49% of next states exact one step ahead, and nothing of what a roll pays. A path added for that learns a roll's payout exactly when trained alone (4,412 held-out rolls, 100.0%); the full-size run with it has not been trained: it waits for a free GPU. The roll head has learned nothing of the balanced deck. My GPU runs for this slowed the AlphaZero leg and at 20:55 crashed it (out of card memory); it resumed at 21:03.]
 
 *Idea.* Marco (2026-12-11): "use something like jepa, or cla 1 […] and teach it to play catan. i still want the model size to be similar to what it is now, but […] predict win probability and action like it does now, but also do world modelling by learning state transitions given an existing board and an action and predicting the next board, and also learning to predict n steps into the future […] it should learn to predict the cards the opponent gets or the opponent has without the engine solving it". This is @exp:model-jump's model with a step per action instead of a jump per dice roll, and the memory that sees every seat's move which @exp:markov-transformer left open.
 
@@ -116,10 +116,10 @@ Two runs at full size on the GPU, stopped after 2,000 and 2,900 steps of 512 sta
 #lead[Cost, and a crash that was mine.]
 - I ran these on the GPU beside the AlphaZero leg (`az-2p-graph-m-uniform/main+2500-audit`) without asking. Its iterations took 150 to 220 s instead of 108 s while a run of mine was on the card: 37 slowed iterations, 50 minutes lost (2,994 s over the 110 s an iteration takes since).
 - At 20:55 the leg crashed with CUDA out of memory (its log's error names my five processes): my trainer (capped at 3.0 GB), a pytest run of mine I believed stopped (1.3 GB) and three 102 MB contexts of CPU jobs filled the card around the leg's 3.2 GB peak. The session running the leg resumed it at 21:03 from the state saved at 20:40 (iteration 2,525): three finished iterations and 493 self-play games were redone, 23 minutes more. About 1.2 hours in all, of a leg of 30.
-- Since 21:01 nothing of mine trains on the GPU. One 4-thread CPU job costs the leg about 2% (109 to 110 s per iteration); the full-size run is on that, at 74 states a second.
+- Since 21:01 nothing of mine trains on the GPU. A 4-thread CPU run of the full-size model (79 states a second) cost the leg about 2% (109 to 110 s per iteration); Marco had it stopped at 22:08, at step 400 of 5,000 and before its first checkpoint: the leg's self-play is on the CPU too. Nothing of this entry runs on the box while the leg does.
 
 #lead[Open for Marco.]
-+ Where to train. The full-size run is 2.6M states on the CPU by the morning; on a free GPU the same takes 45 minutes and a run ten times as long an evening. After the leg, or on Modal?
++ Where to train. The full-size run with the owned effect (2.6M states, `configs/world/2p-m.yaml`) is 45 minutes on a free GPU, and a run ten times as long an evening. After the leg, or on Modal?
 + Stage 2 (the model as the acting net) needs VecEnv to hand out a row per event; today's games are driven from Python at a few thousand steps a second, enough for matches, not for PPO.
 
 #repro(```sh
@@ -129,9 +129,9 @@ $P -m catanrl.world record --game base-2p-fr --name 2p-m3 --games 10000 --in-fli
     --teacher "az-2p-graph-m-uniform/main+900@e1800#313282dc2c53"
 $P -m catanrl.world record --game base-4p --name 4p-s1 --games 3000 --in-flight 512 --device cuda \
     --teacher "ppo-4p/main@e3650#813b2c61338f"
-CUDA_VISIBLE_DEVICES= $P -m catanrl.world train configs/world/2p-m.yaml --device cpu \
-    --set train.threads=4 --set train.workers=2
-CUDA_VISIBLE_DEVICES= $P -m catanrl.world eval 2p-m --device cpu
+# the full-size run with the owned effect, not run yet (GPU free, nothing else training on the box):
+$P -m catanrl.world train configs/world/2p-m.yaml --device cuda
+$P -m catanrl.world eval 2p-m --device cuda
 $P -m catanrl.world tracker 4p-s1                     # the hand tracker on the held-out games
 CUDA_VISIBLE_DEVICES= $P -m pytest tests/test_world_model.py -m train -k owned_effect   # what a roll pays
 ```)
