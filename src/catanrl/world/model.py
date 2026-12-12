@@ -8,10 +8,10 @@ the table, carried from step to step and reset when a game starts. In order:
 
 1. the seat-set trunk on the row with the event's columns (``layers`` message-passing layers;
    no memory, so every step of a batch runs at once);
-2. the memory's step: each seat's cell reads that seat's token, the global vector and the mean
-   of the other seats' memories; the table's cell reads the global vector, the observer's own
-   token and the event's global columns (:class:`BeliefMemory`; the only part that runs step
-   after step);
+2. the memory's step: each seat's cell reads that seat's token, the global vector, the mean
+   of the other seats' memories and what the event did to the seat through what it owns; the
+   table's cell reads the global vector, the observer's own token and the event's global
+   columns (:class:`BeliefMemory`; the only part that runs step after step);
 3. the memory joins the tokens (each seat's into its token, the table's into every node, tile
    and edge), ``post_layers`` more message-passing layers, and the global vector is rebuilt
    from the table's memory and the seats' tokens.
@@ -24,8 +24,10 @@ state with no new row. The row the state stands for (the real one, then the read
 the event are written onto the tokens: each entity's own features; the event's class, roll
 and cards for everyone; a flag and the actor's token on the node, edge or tile the action
 touched; a flag on the tiles a roll's total is on; the touched entity's token on the actor.
-Then ``predictor_layers`` message-passing layers on that working copy, and every token of the
-state moves by a change of any sign read from it. Fed its own output it looks further ahead.
+A seat is also told what the event does to it through what it owns (:class:`OwnedEffect`: a
+message per tile and per node from its features and the event, summed over the seat's tiles
+and buildings; a count, passed on as it is; the encoder's memory reads the same). Then ``predictor_layers`` message-passing layers on that working copy, and
+every token of the state moves by a change of any sign read from it. Fed its own output it looks further ahead.
 Message passing needs who owns what: at the first step that is read from the real row, after
 it from the predicted one (:meth:`WorldModel.row_relations`).
 
@@ -100,6 +102,8 @@ WORLD_DEFAULTS: dict[str, Any] = {
     # The predictor: its layers and the width of an event's vector.
     "predictor_layers": 2,
     "event_hidden": 64,
+    # The width of what an event does to a seat through what it owns (:class:`OwnedEffect`).
+    "effect_hidden": 32,
     # The new heads' widths.
     "readout_hidden": 96,
     "observer_head_hidden": 64,
@@ -240,20 +244,56 @@ def _other_seats(seats: torch.Tensor, present: torch.Tensor, others: torch.Tenso
     return (seats.sum(dim=1, keepdim=True) - seats) / others
 
 
+class OwnedEffect(nn.Module):
+    """What an event does to each seat through what the seat owns.
+
+    A message per tile and per node from its row features and the event's columns (the flag on
+    the tiles a roll's total is on, the event's class), summed over the seat's tiles (by its
+    buildings on them), its settlements and its cities. The sum is a count: what a roll pays a
+    seat is one, over its buildings on the tiles that were rolled. It is handed on as it is,
+    not normalized, to the memory's cells (the encoder) and to the seat's token and the
+    table's summary (the predictor). Which message means "pays a wheat" is learned; nothing
+    here knows the rules."""
+
+    def __init__(self, widths: Mapping[str, int], event_widths: Mapping[str, int], width: int) -> None:
+        super().__init__()
+        event = event_widths["global"]
+        self.tiles = nn.Sequential(nn.Linear(widths["tiles"] + event_widths["tiles"] + event, width), nn.ReLU())
+        self.nodes = nn.Sequential(nn.Linear(widths["nodes"] + event_widths["nodes"] + event, width), nn.ReLU())
+        self.seats = nn.Linear(3 * width, width, bias=False)
+        for module in self.modules():
+            orthogonal_(module, HIDDEN_GAIN)
+
+    def forward(self, tiles: torch.Tensor, nodes: torch.Tensor, flags: Mapping[str, torch.Tensor],
+                rel: Relations) -> torch.Tensor:
+        """[B, 6, W] from the row's plain ``tiles`` and ``nodes`` blocks, the event's columns
+        per block (``flags``: ``global``, ``tiles``, ``nodes``) and who owns what."""
+        everywhere = flags["global"].unsqueeze(1)
+        of_tiles = self.tiles(torch.cat((tiles, flags["tiles"], everywhere.expand(-1, tiles.shape[1], -1)), dim=-1))
+        of_nodes = self.nodes(torch.cat((nodes, flags["nodes"], everywhere.expand(-1, nodes.shape[1], -1)), dim=-1))
+        dtype = of_tiles.dtype
+        by_building = torch.matmul(rel.seat_from_node[:, :2].to(dtype), of_nodes.unsqueeze(1))      # [B, 2, 6, W]
+        owned = torch.cat((torch.bmm(rel.seat_from_tile.to(dtype), of_tiles),
+                           by_building.transpose(1, 2).flatten(2)), dim=-1)                          # [B, 6, 3 W]
+        return self.seats(owned) * rel.present
+
+
 class BeliefMemory(nn.Module):
     """What the encoder carries between steps: a vector per seat (what that seat holds and has
     done, as far as the observer can tell) and one for the table (the dice, the deck).
 
-    One step: each seat's cell reads the seat's token, the global vector and the mean of the
-    other seats' memories; the table's cell reads the global vector, the observer's token and
-    the event's global columns as they are (the roll's total, the action's class).
+    One step: each seat's cell reads the seat's token, the global vector, the mean of the
+    other seats' memories and what the event did to the seat through what it owns
+    (:class:`OwnedEffect`); the table's cell reads the global vector, the observer's token, the
+    event's global columns as they are (the roll's total, the action's class) and the seats'
+    effects summed.
     """
 
-    def __init__(self, seat_hidden: int, global_hidden: int, memory: int, event: int) -> None:
+    def __init__(self, seat_hidden: int, global_hidden: int, memory: int, event: int, effect: int) -> None:
         super().__init__()
         self.size = memory
-        self.seat_cell = nn.GRUCell(seat_hidden + global_hidden + memory, memory)
-        self.table_cell = nn.GRUCell(global_hidden + seat_hidden + event, memory)
+        self.seat_cell = nn.GRUCell(seat_hidden + global_hidden + memory + effect, memory)
+        self.table_cell = nn.GRUCell(global_hidden + seat_hidden + event + effect, memory)
         for cell in (self.seat_cell, self.table_cell):
             # A memory is for keeping: the update gate starts mostly closed to the new value.
             with torch.no_grad():
@@ -264,16 +304,18 @@ class BeliefMemory(nn.Module):
         return (torch.zeros(rows, MAX_PLAYERS, self.size, device=device, dtype=dtype),
                 torch.zeros(rows, self.size, device=device, dtype=dtype))
 
-    def forward(self, seats: torch.Tensor, glob: torch.Tensor, event: torch.Tensor,
+    def forward(self, seats: torch.Tensor, glob: torch.Tensor, event: torch.Tensor, effect: torch.Tensor,
                 memory: tuple[torch.Tensor, torch.Tensor], present: torch.Tensor, others: torch.Tensor
                 ) -> tuple[torch.Tensor, torch.Tensor]:
         seat_memory, table_memory = memory
         batch = seats.shape[0]
         inputs = torch.cat(
-            (seats, glob.unsqueeze(1).expand(-1, MAX_PLAYERS, -1), _other_seats(seat_memory, present, others)), dim=-1)
+            (seats, glob.unsqueeze(1).expand(-1, MAX_PLAYERS, -1), _other_seats(seat_memory, present, others),
+             effect), dim=-1)
         seat_memory = self.seat_cell(inputs.flatten(0, 1), seat_memory.flatten(0, 1).to(inputs.dtype))
         seat_memory = seat_memory.view(batch, MAX_PLAYERS, -1) * present
-        table_memory = self.table_cell(torch.cat((glob, seats[:, 0], event), dim=-1), table_memory.to(glob.dtype))
+        table_memory = self.table_cell(torch.cat((glob, seats[:, 0], event, effect.sum(dim=1)), dim=-1),
+                                       table_memory.to(glob.dtype))
         return seat_memory, table_memory
 
 
@@ -286,6 +328,7 @@ class Embedded:
     edges: torch.Tensor
     seats: torch.Tensor
     glob: torch.Tensor
+    effect: torch.Tensor  # [B, 6, W] what the event did to each seat through what it owns
     context: Context
     relations: Relations
     rows: Rows            # the plain rows with the event's columns
@@ -302,7 +345,9 @@ class Encoder(nn.Module):
                      "attention": bool(args["attention"]), "attention_hidden": args["attention_hidden"],
                      "attention_heads": args["attention_heads"]}
         self.trunk = WorldTrunk(reader, hidden=hidden, global_hidden=global_hidden, layers=args["layers"], **seat_args)
-        self.memory = BeliefMemory(seat_hidden, global_hidden, args["memory"], reader.events.widths["global"])
+        self.effect = OwnedEffect(reader.plain_widths, reader.events.widths, args["effect_hidden"])
+        self.memory = BeliefMemory(seat_hidden, global_hidden, args["memory"], reader.events.widths["global"],
+                                   args["effect_hidden"])
         self.seat_fuse = _fuse(seat_hidden + args["memory"], seat_hidden)
         self.board_fuse = nn.ModuleDict({name: nn.Linear(args["memory"], hidden, bias=False)
                                          for name in ("nodes", "tiles", "edges")})
@@ -325,7 +370,11 @@ class Encoder(nn.Module):
         glob = emb.pooled[:, 3 * trunk.hidden : 3 * trunk.hidden + trunk.global_hidden]
         context = Context(emb.topo, rows.players[..., trunk.present])
         relations, trunk.latest_relations = trunk.latest_relations, None
-        return Embedded(emb.nodes, emb.tiles, emb.edges, emb.players, glob, context, relations, rows)
+        plain = self.reader.plain_widths
+        flags = {"global": rows.glob[:, plain["global"] :], "tiles": rows.tiles[..., plain["tiles"] :],
+                 "nodes": rows.nodes[..., plain["nodes"] :]}
+        effect = self.effect(rows.tiles[..., : plain["tiles"]], rows.nodes[..., : plain["nodes"]], flags, relations)
+        return Embedded(emb.nodes, emb.tiles, emb.edges, emb.players, glob, effect, context, relations, rows)
 
     def remember(self, emb: Embedded, memory: tuple[torch.Tensor, torch.Tensor], reset: torch.Tensor
                  ) -> tuple[torch.Tensor, torch.Tensor, tuple[torch.Tensor, torch.Tensor]]:
@@ -336,6 +385,7 @@ class Encoder(nn.Module):
         seats = emb.seats.view(batch, length, *emb.seats.shape[1:])
         glob = emb.glob.view(batch, length, -1)
         event = emb.rows.glob[:, self.reader.plain_widths["global"] :].to(glob.dtype).view(batch, length, -1)
+        effect = emb.effect.to(glob.dtype).view(batch, length, MAX_PLAYERS, -1)
         present = emb.relations.present.view(batch, length, MAX_PLAYERS, 1)
         others = emb.relations.others.view(batch, length, MAX_PLAYERS, 1)
         keep = (~reset.bool()).to(seats.dtype)
@@ -343,7 +393,8 @@ class Encoder(nn.Module):
         for t in range(length):
             k = keep[:, t]
             memory = (memory[0] * k[:, None, None], memory[1] * k[:, None])
-            memory = self.memory(seats[:, t], glob[:, t], event[:, t], memory, present[:, t], others[:, t])
+            memory = self.memory(seats[:, t], glob[:, t], event[:, t], effect[:, t], memory, present[:, t],
+                                 others[:, t])
             seat_steps.append(memory[0])
             table_steps.append(memory[1])
         return (torch.stack(seat_steps, dim=1).flatten(0, 1), torch.stack(table_steps, dim=1).flatten(0, 1), memory)
@@ -433,6 +484,10 @@ class Predictor(nn.Module):
         self.actor_to_board = nn.Linear(seat_hidden, width, bias=False)
         self.board_to_actor = nn.Linear(hidden, width, bias=False)
         event = events.widths["global"]
+        # What the event does to a seat through what it owns (a count, read as it is).
+        effect = args["effect_hidden"]
+        self.effect = OwnedEffect(widths, events.widths, effect)
+        self.effect_write = nn.Linear(effect, width, bias=False)
         self.node_write = _Write(hidden, widths["nodes"], width, event)
         self.tile_write = _Write(hidden, widths["tiles"], width, event)
         self.edge_write = _Write(hidden, widths["edges"], width, event)
@@ -447,7 +502,8 @@ class Predictor(nn.Module):
         self.edge_change = _Change(hidden)
         self.seat_change = _Change(seat_hidden)
         summary = global_hidden + width + 2 * seat_hidden + 3 * hidden
-        self.glob_summary = nn.Sequential(nn.LayerNorm(summary), nn.Linear(summary, global_hidden), nn.ReLU())
+        self.summary_norm = nn.LayerNorm(summary)
+        self.glob_summary = nn.Sequential(nn.Linear(summary + effect, global_hidden), nn.ReLU())
         self.glob_change = nn.Linear(global_hidden, global_hidden)
         for module in self.modules():
             orthogonal_(module, HIDDEN_GAIN)
@@ -456,13 +512,14 @@ class Predictor(nn.Module):
             orthogonal_(change, OUTPUT_GAIN)
 
     def forward(self, state: State, context: Context, rel: Relations, features: Mapping[str, torch.Tensor],
-                event: torch.Tensor) -> tuple[State, State, State]:
-        """``(next state, working state, working change)`` from a state, who owns what in it
-        (``rel``), its row's plain ``features`` per block and the next ``event``. The working
-        state holds the tokens the layers worked on (the row and the event written in, messages
-        passed) and the global summary; the working change is what the write and the layers
-        added to each token (and the summary again). The row readout reads the step's changes
-        from the two."""
+                event: torch.Tensor) -> tuple[State, State, State, torch.Tensor]:
+        """``(next state, working state, working change, effect)`` from a state, who owns what
+        in it (``rel``), its row's plain ``features`` per block and the next ``event``. The
+        working state holds the tokens the layers worked on (the row and the event written in,
+        messages passed) and the global summary; the working change is what the write and the
+        layers added to each token (and the summary again); the effect is what the event does
+        to each seat through what it owns ([B, 6, We]). The row readout reads the step's
+        changes from the three."""
         topo = context.topo
         dtype = state.nodes.dtype
         row = {name: value.to(dtype) for name, value in features.items()}
@@ -483,16 +540,20 @@ class Predictor(nn.Module):
                                 self.tile_flags(flags["tiles"]) + on_tile * actor_token)
         edges = self.edge_write(state.edges, row["edges"], every,
                                 self.edge_flags(flags["edges"]) + on_edge * actor_token)
-        seats = self.seat_write(state.seats, row["players"], every,
-                                self.seat_flags(flags["players"]) + actor * self.board_to_actor(touched).unsqueeze(1))
+        effect = self.effect(row["tiles"], row["nodes"], flags, rel)                           # [B, 6, We]
+        seats = self.seat_write(
+            state.seats, row["players"], every,
+            self.seat_flags(flags["players"]) + actor * self.board_to_actor(touched).unsqueeze(1)
+            + self.effect_write(effect))
         nodes, tiles, edges, seats = (nodes * topo.node_valid, tiles * topo.tile_valid, edges * topo.edge_valid,
                                       seats * rel.present)
         for layer in self.layers:
             nodes, tiles, edges, seats = layer(nodes, tiles, edges, seats, topo, rel)
         others = _other_seats(seats, rel.present, rel.others)[:, 0]
-        summary = self.glob_summary(torch.cat(
+        gathered = self.summary_norm(torch.cat(
             (state.glob, context, seats[:, 0], others, _masked_mean(nodes, topo.node_valid),
              _masked_mean(tiles, topo.tile_valid), _masked_mean(edges, topo.edge_valid)), dim=-1))
+        summary = self.glob_summary(torch.cat((gathered, effect.sum(dim=1)), dim=-1))
         after = State(
             nodes=(state.nodes + self.node_change(nodes)) * topo.node_valid,
             tiles=(state.tiles + self.tile_change(tiles)) * topo.tile_valid,
@@ -501,7 +562,7 @@ class Predictor(nn.Module):
             glob=state.glob + self.glob_change(summary),
         )
         change = State(nodes - state.nodes, tiles - state.tiles, edges - state.edges, seats - state.seats, summary)
-        return after, State(nodes, tiles, edges, seats, summary), change
+        return after, State(nodes, tiles, edges, seats, summary), change, effect
 
 
 class ObserverPolicyHead(GraphPolicyHead):
@@ -604,13 +665,14 @@ class RowReadout(nn.Module):
     (:mod:`catanrl.world.features`). The row before sets the start (a flag keeps its value with
     logit :data:`COPY_LOGIT`, a ratio keeps its value) and the readout adds the change, read
     from the predictor's working state (the tokens with the event written in and the
-    messages passed, :meth:`Predictor.forward`) and from what the step added to each token:
-    nodes, tiles and edges from their tokens, each seat's features from the pooled state and
-    its token, the global features from the pooled state and the step's summary. ``features``
-    turns the output into the feature values the next step starts from."""
+    messages passed, :meth:`Predictor.forward`), from what the step added to each token and
+    from what the event does to each seat through what it owns: nodes, tiles and edges from
+    their tokens, each seat's features from the pooled state, its token and its effect, the
+    global features from the pooled state, the step's summary and the seats' effects summed.
+    ``features`` turns the output into the feature values the next step starts from."""
 
     def __init__(self, shape: HeadShape, widths: Mapping[str, int], binary: Mapping[str, list[bool]],
-                 steps: Mapping[str, list[float]], *, hidden: int, global_hidden: int) -> None:
+                 steps: Mapping[str, list[float]], *, hidden: int, global_hidden: int, effect: int) -> None:
         super().__init__()
 
         def blind(layer: nn.Linear, width: int) -> None:
@@ -631,8 +693,9 @@ class RowReadout(nn.Module):
         self.edges = linear(widths["edges"])
         self.pooled_norm = nn.LayerNorm(shape.pooled_dim)
         self.seat_norm = nn.LayerNorm(shape.seat_hidden)
-        self.players = _mlp(shape.pooled_dim + 2 * shape.seat_hidden, hidden, widths["players"], 1, READOUT_GAIN)
-        self.glob = _mlp(shape.pooled_dim + global_hidden, hidden, widths["global"], 1, READOUT_GAIN)
+        self.players = _mlp(shape.pooled_dim + 2 * shape.seat_hidden + effect, hidden, widths["players"], 1,
+                            READOUT_GAIN)
+        self.glob = _mlp(shape.pooled_dim + global_hidden + effect, hidden, widths["global"], 1, READOUT_GAIN)
         blind(self.players[0], shape.seat_hidden)
         blind(self.glob[0], global_hidden)
         for block, flags in binary.items():
@@ -645,20 +708,23 @@ class RowReadout(nn.Module):
     def binary(self, block: str) -> torch.Tensor:
         return getattr(self, f"binary_{block}")
 
-    def forward(self, emb: Embeddings, added: State, previous: Mapping[str, torch.Tensor]) -> dict[str, torch.Tensor]:
+    def forward(self, emb: Embeddings, added: State, effect: torch.Tensor,
+                previous: Mapping[str, torch.Tensor]) -> dict[str, torch.Tensor]:
         """``emb``: the predictor's working state as embeddings; ``added``: its working change
         (what the step added to each token, at its own scale: a count is a size, which a
-        normalized token only keeps in proportion); ``previous``: the feature values of the
-        row before, per block (flags as probabilities)."""
+        normalized token only keeps in proportion); ``effect``: what the event does to each
+        seat through what it owns ([B, 6, We], a count too: each seat's features read its own,
+        the global features their sum); ``previous``: the feature values of the row before,
+        per block (flags as probabilities)."""
         pooled = self.pooled_norm(emb.pooled)
         seats = torch.cat((pooled.unsqueeze(1).expand(-1, MAX_PLAYERS, -1), self.seat_norm(emb.players),
-                           added.seats), dim=-1)
+                           effect, added.seats), dim=-1)
 
         def tokens(name: str, working: torch.Tensor, change: torch.Tensor) -> torch.Tensor:
             return getattr(self, name)(torch.cat((self.token_norm[name](working), change), dim=-1))
 
         change = {
-            "global": self.glob(torch.cat((pooled, added.glob), dim=-1)),
+            "global": self.glob(torch.cat((pooled, effect.sum(dim=1), added.glob), dim=-1)),
             "players": self.players(seats),
             "tiles": tokens("tiles", emb.tiles, added.tiles),
             "nodes": tokens("nodes", emb.nodes, added.nodes),
@@ -728,7 +794,7 @@ class WorldModel(nn.Module):
         base_game = games.GameConfig(name="base", num_players=self.num_players)
         self.readout = RowReadout(shape, reader.plain_widths, binary_features(self.plain_names),
                                   feature_steps(self.plain_names, base_game), hidden=args["readout_hidden"],
-                                  global_hidden=args["global_hidden"])
+                                  global_hidden=args["global_hidden"], effect=args["effect_hidden"])
         self.parts = {
             "play": ["encoder.", "policy_head.", "value_head."],
             "predictor": ["predictor."],
@@ -769,8 +835,8 @@ class WorldModel(nn.Module):
         through ``event`` [B, 5] to the next ``(state, embeddings, readout, features)``. Start
         from an encoder's state with ``Embedded.relations`` and :meth:`plain_features`; go on
         with ``row_relations(features, context)``."""
-        state, working, added = self.predictor(state, context, relations, features, event)
-        readout = self.readout(self.embeddings(working, context), added, features)
+        state, working, added, effect = self.predictor(state, context, relations, features, event)
+        readout = self.readout(self.embeddings(working, context), added, effect, features)
         return state, self.embeddings(state, context), readout, self.readout.features(readout)
 
     # ---------------------------------------------------------------- heads
