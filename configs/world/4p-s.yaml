@@ -23,6 +23,11 @@ model:
     readout_hidden: 64
     belief_hidden: 96
 train:
-  steps: 20000
-  streams: 16
+  steps: 6000                   # x 1,024 states
+  streams: 32
   length: 32
+  learning_rate: 3.0e-4
+  final_learning_rate: 1.0e-4
+  eval_interval: 1000
+  eval_batches: 20
+  checkpoint_interval: 500

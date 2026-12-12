@@ -56,7 +56,9 @@ TRAIN_DEFAULTS: dict[str, Any] = {
     # Half precision on CUDA.
     "amp": True,
     "seed": 0,
+    # Processes that replay games into episodes, and torch's CPU threads (0: torch's own choice).
     "workers": 4,
+    "threads": 0,
     "log_interval": 100,
     "eval_interval": 2000,
     "eval_batches": 40,
@@ -223,6 +225,8 @@ def train(config: Mapping[str, Any], name: str, *, device: str = "cuda", log: Ca
     dims = dict(logs.meta["dims"])
     train_games, heldout_games = split_games(len(logs), config["data"]["heldout"])
     levels = {"level": obs["level"], **({"dice_state": True} if obs["dice_state"] else {})}
+    if options["threads"]:
+        torch.set_num_threads(int(options["threads"]))
     torch.manual_seed(options["seed"])
     model = WorldModel(config["model"], dims, levels).to(device)
     target = copy.deepcopy(model.encoder).requires_grad_(False)

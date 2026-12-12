@@ -341,25 +341,28 @@ not outcome code (6.7), so no record's key holds it.
     message-passing layer, and the global vector rebuilt. Its output, the
     **state**, is a vector per node, tile, edge and seat and a global one;
   * the **predictor** (the transition model): a state and the *next* event to
-    the next state with no row. The event is written onto the tokens it
-    touches, two message-passing layers work on a copy, and every token
-    moves by a change of any sign (near zero at the start). Fed its own
-    output it looks further ahead;
-  * the **row readout**: a predicted state read as its row, as a change of
-    the row before it (the real row under the first predicted step, its own
-    output after). Who owns what, which the predictor's messages pass along,
-    is read from that row;
+    the next state with no new row. The state's row (the real one, then the
+    readout's) and the event are written onto the tokens, two
+    message-passing layers work on a copy, and every token moves by a change
+    of any sign (near zero at the start). Fed its own output it looks
+    further ahead;
+  * the **row readout**: a predicted step read as the row it leads to, as a
+    change of the row before it (the real row under the first predicted
+    step, its own output after), read from the predictor's working tokens.
+    Who owns what, which the predictor's messages pass along, is read from
+    that row. So a rollout carries the state and the predicted row;
   * the **heads**, on a state from either part: the graph network's policy,
     value and outcome heads unchanged, and new ones for another seat's move
     (unmasked, in the observer's frame), every other seat's cards (a count
-    and a precision per resource and per kind of development card), the next
-    roll, the stolen card and the bought card.
+    and a precision per resource and per kind of development card, the count
+    a linear read of the row plus what the state adds), the next roll, the
+    stolen card and the bought card.
 
   A seat receives the *sum* of its settlements', cities' and tiles' messages
   where the seat-set network takes their mean: what a roll pays is a count
   over buildings. At the default widths the encoder with the policy and
-  value heads is 2,398,580 parameters (graph-m at play: 2,331,908); the
-  predictor and the other heads are 2.3M more, training only until a search
+  value heads is 2,422,196 parameters (graph-m at play: 2,331,908); the
+  predictor and the other heads are 2.46M more, training only until a search
   runs in the model.
 * **Training** (`world/train.py`, `world/losses.py`). Streams of episodes cut
   into batches of consecutive states; each stream's memory is carried from
