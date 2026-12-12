@@ -270,6 +270,26 @@ def test_rollouts_stop_at_a_games_end(log, episodes):
     means = summarize(stats)
     assert 0.0 <= means["belief/hand_exact"] <= 1.0 and "belief/resource_r2" in means
     assert 0.0 <= means["im_belief@2/hand_exact"] <= 1.0 and "im_belief@2/resource_r2" in means
+    # A row held to itself is exact in every group, and the rows before a step are not the rows
+    # after it (the copy baseline is below 1).
+    assert means["copy/all@1"] < 1.0 and means["copy/state@1"] < 1.0
+    assert all(0.0 <= means[f"exact/{group}@1"] <= 1.0 for group in ("state", "all", "bank", "own_cards"))
+
+
+def test_a_row_is_exactly_itself(log, episodes):
+    from catanrl.world.losses import row_exact
+
+    model = tiny_model(log)
+    tables = Tables(model, log.config, torch.device("cpu"))
+    batch = batch_of(episodes, 2, 12)
+    _, emb, _ = model.encoder(batch["obs"], batch["event"], model.initial_memory(2), batch["reset"])
+    plain = model.plain_features(emb.rows)
+    exact = row_exact(model, tables, plain, plain, emb.context)
+    assert all(bool(ok.all()) for ok in exact.values()), [group for group, ok in exact.items() if not ok.all()]
+    moved = {block: value.clone() for block, value in plain.items()}
+    moved["global"][:, model.plain_names["global"].index("bank_wood")] -= 1.0 / 19.0     # one card off
+    off = row_exact(model, tables, moved, plain, emb.context)
+    assert not off["bank"].any() and not off["state"].any() and not off["all"].any() and off["own_cards"].all()
     assert set(LOSS_DEFAULTS) >= {"horizon", "anchors", "latent", "row"}
 
 
@@ -357,6 +377,12 @@ def test_a_tiny_run_trains_checkpoints_and_resumes(tmp_path):
     assert any("resumed tiny at step 4" in line for line in lines)
     rows = [json.loads(line) for line in (run / "metrics.jsonl").read_text().splitlines()]
     assert [row["step"] for row in rows] == [2, 4, 6]
+    # More steps as a new run from the old one's weights.
+    onward = {**config, "data": {**config["data"], "init": str(run / "checkpoints" / "step0000004.pt")},
+              "train": {**config["train"], "steps": 1, "log_interval": 1, "eval_interval": 1}}
+    second = train(onward, "tiny-onward", device="cpu", log=lines.append, root=tmp_path / "runs")
+    assert any("tiny-onward starts from" in line and "(step 4)" in line for line in lines)
+    assert load_model(second / "state.pt")[2]["step"] == 1
 
 
 def test_configs_refuse_what_they_do_not_know(tmp_path):

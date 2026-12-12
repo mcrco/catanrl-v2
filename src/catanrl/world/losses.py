@@ -84,8 +84,10 @@ LOSS_DEFAULTS: dict[str, Any] = {
 #: feature's grid step) with this beta: half a count off, where a prediction stops reading as
 #: the right count, is where the loss turns linear.
 COUNT_BETA = 0.5
-#: The grid step taken for a ratio no step of a game moves (so its error still costs something).
+#: The grid step taken for a ratio no step of a game moves (so its error still costs something),
+#: and how far such a ratio may be off and still read as right.
 STILL_STEP = 0.05
+STILL_TOLERANCE = 1e-4
 FAIR_DICE = (1, 2, 3, 4, 5, 6, 5, 4, 3, 2, 1)
 
 
@@ -150,10 +152,12 @@ class Tables:
         plain = model.plain_names
         self.groups = {name: (block, torch.tensor(index, device=self.device))
                        for name, (block, index) in group_indices(plain).items()}
-        # A prediction within half a grid step reads as the right count (0: a feature no step moves).
+        # A prediction within half a grid step reads as the right count; a feature no step moves
+        # has to stay what it was.
         steps = {block: torch.tensor(values, device=self.device)
                  for block, values in feature_steps(plain, self.config).items()}
-        self.tolerance = {block: value / 2.0 for block, value in steps.items()}
+        self.tolerance = {block: torch.where(value > 0, value / 2.0, torch.full_like(value, STILL_TOLERANCE))
+                          for block, value in steps.items()}
         # Per block, the positions of its flags and of its ratios (index tensors: a boolean mask
         # would make every use wait for the GPU) and each ratio's grid step.
         self.flags, self.ratios, self.ratio_step = {}, {}, {}

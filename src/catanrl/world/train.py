@@ -4,6 +4,7 @@ A run is a YAML (``configs/world/*.yaml``) with four sections, each checked agai
 defaults (an unknown key is an error)::
 
     data:  {logs: 2p-m3, heldout: 0.05}     # a log directory under <runs>/_world/logs, or a path
+                                            # (init: a run or a checkpoint to start from)
     obs:   {level: private}                 # what the observer's rows show (no dice input)
     model: {args: {...}}                    # catanrl.world.model.WORLD_DEFAULTS
     loss:  {...}                            # catanrl.world.losses.LOSS_DEFAULTS
@@ -66,7 +67,10 @@ TRAIN_DEFAULTS: dict[str, Any] = {
     "eval_batches": 40,
     "checkpoint_interval": 2000,
 }
-DATA_DEFAULTS: dict[str, Any] = {"logs": None, "heldout": 0.05}
+#: ``logs``: the games; ``heldout``: the share of them (the last) kept for evaluation; ``init``: a
+#: run's name (its latest state) or a checkpoint's path whose weights the run starts from (a
+#: budget never grows in place: more steps are a new run from the old one's weights).
+DATA_DEFAULTS: dict[str, Any] = {"logs": None, "heldout": 0.05, "init": None}
 OBS_DEFAULTS: dict[str, Any] = {"level": "private", "dice_state": False}
 SECTIONS: dict[str, dict[str, Any]] = {"data": DATA_DEFAULTS, "obs": OBS_DEFAULTS, "loss": LOSS_DEFAULTS,
                                        "train": TRAIN_DEFAULTS}
@@ -217,7 +221,7 @@ def train(config: Mapping[str, Any], name: str, *, device: str = "cuda", log: Ca
     run_dir.mkdir(parents=True, exist_ok=True)
     config_path = run_dir / "config.json"
     if config_path.exists():
-        stored = json.loads(config_path.read_text())
+        stored = resolve_config(json.loads(config_path.read_text()))   # a key added since takes its default
         if stored != json.loads(json.dumps(config)):
             raise ValueError(f"{run_dir} holds a run of another config; pick another name")
     else:
@@ -245,6 +249,13 @@ def train(config: Mapping[str, Any], name: str, *, device: str = "cuda", log: Ca
     scaler = torch.amp.GradScaler(enabled=amp, init_scale=256.0)
     step = 0
     state_path = run_dir / "state.pt"
+    if config["data"]["init"] and not state_path.exists():
+        source = Path(str(config["data"]["init"]))
+        source = source if source.suffix == ".pt" else world_root() / "runs" / source / "state.pt"
+        payload = torch.load(source, map_location="cpu", weights_only=False)
+        model.load_state_dict(payload["state_dict"])
+        target.load_state_dict(payload["target"])
+        log(f"{name} starts from {source} (step {payload['step']})")
     if state_path.exists():
         payload = torch.load(state_path, map_location="cpu", weights_only=False)
         model.load_state_dict(payload["state_dict"])
