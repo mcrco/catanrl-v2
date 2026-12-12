@@ -12,7 +12,7 @@ data: {logs: 2p-m3, heldout: 0.05}
 obs: {level: private}
 model: {args: {}}               # catanrl.world.model.WORLD_DEFAULTS
 train:
-  steps: 12000                  # x 512 states = 6.1M: a little over one pass over 9,500 games from both seats
+  steps: 8000                   # x 512 states = 4.1M: three quarters of a pass over 9,500 games from both seats
   streams: 16                   # x 32 states: 2.6 GB of card memory in half precision
   length: 32
   learning_rate: 3.0e-4

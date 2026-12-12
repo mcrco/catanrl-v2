@@ -54,7 +54,7 @@ import torch.nn.functional as F
 from catanrl.envs.encoding import HIDDEN_FEATURES
 from catanrl.models.graph import OUTCOME_TURNS, Embeddings, Topology
 from catanrl.world.events import ACTION, ACTOR, CARD, KINDS, ROLL, STEP_KINDS, STOLEN, step_kinds
-from catanrl.world.features import STATE_GROUPS, feature_steps, group_indices
+from catanrl.world.features import STATE_GROUPS, derived_features, feature_steps, group_indices
 from catanrl.world.model import Context, State, WorldModel, index_relations
 
 LOSS_DEFAULTS: dict[str, Any] = {
@@ -76,6 +76,9 @@ LOSS_DEFAULTS: dict[str, Any] = {
     # ... and of the terms on predicted states (each a mean over the horizon).
     "latent": 1.0,
     "row": 0.2,
+    # Within the row term, the weight of the features the engine derives from the state
+    # (distances, production, where one may build) beside the state's own (cards, pieces, turns).
+    "derived": 0.25,
     "im_belief": 1.0,
     "im_value": 0.5,
     "im_policy": 0.5,
@@ -135,6 +138,8 @@ class Tables:
     flags: dict = field(init=False)
     ratios: dict = field(init=False)
     ratio_step: dict = field(init=False)
+    flag_derived: dict = field(init=False)
+    ratio_derived: dict = field(init=False)
     fair: torch.Tensor = field(init=False)
 
     def __post_init__(self) -> None:
@@ -160,13 +165,17 @@ class Tables:
                           for block, value in steps.items()}
         # Per block, the positions of its flags and of its ratios (index tensors: a boolean mask
         # would make every use wait for the GPU) and each ratio's grid step.
-        self.flags, self.ratios, self.ratio_step = {}, {}, {}
+        self.flags, self.ratios, self.ratio_step, self.flag_derived, self.ratio_derived = {}, {}, {}, {}, {}
+        derived = derived_features(plain)
         for block, value in steps.items():
             binary = model.readout.binary(block)
             self.flags[block] = binary.nonzero().squeeze(1)
             self.ratios[block] = (~binary).nonzero().squeeze(1)
             step = torch.where(value > 0, value, torch.full_like(value, STILL_STEP))
             self.ratio_step[block] = step.index_select(0, self.ratios[block])
+            is_derived = torch.tensor(derived[block], device=self.device, dtype=torch.float32)
+            self.flag_derived[block] = is_derived.index_select(0, self.flags[block])
+            self.ratio_derived[block] = is_derived.index_select(0, self.ratios[block])
         self.fair = torch.tensor(FAIR_DICE, device=self.device, dtype=torch.float32) / 36.0
 
 
@@ -186,9 +195,10 @@ def _entity_masks(context: Context) -> dict[str, torch.Tensor]:
 
 
 def row_loss(model: WorldModel, tables: Tables, out: Mapping[str, torch.Tensor],
-             target: Mapping[str, torch.Tensor], context: Context) -> torch.Tensor:
+             target: Mapping[str, torch.Tensor], context: Context, derived: float = 1.0) -> torch.Tensor:
     """The row readout's loss per row [B]: a logistic loss per flag and, per ratio, smooth-L1
-    of the error in the feature's counts, summed over the features of the row's entities."""
+    of the error in the feature's counts, summed over the features of the row's entities, a
+    feature the engine derives from the state weighing ``derived``."""
     masks = _entity_masks(context)
     total = out["global"].new_zeros(out["global"].shape[0])
     for block, value in out.items():
@@ -198,6 +208,8 @@ def row_loss(model: WorldModel, tables: Tables, out: Mapping[str, torch.Tensor],
                                                    reduction="none")
         counts = (value.index_select(-1, ratio) - truth.index_select(-1, ratio)) / tables.ratio_step[block]
         ratios = F.smooth_l1_loss(counts, torch.zeros_like(counts), reduction="none", beta=COUNT_BETA)
+        flags = flags * (1.0 + (derived - 1.0) * tables.flag_derived[block])
+        ratios = ratios * (1.0 + (derived - 1.0) * tables.ratio_derived[block])
         per_entity = flags.sum(dim=-1) + ratios.sum(dim=-1)
         total = total + (per_entity if block == "global" else (per_entity * masks[block]).sum(dim=1))
     return total
@@ -459,7 +471,8 @@ def compute(model: WorldModel, target_encoder, batch: Mapping[str, torch.Tensor]
             current, step_embeddings, readout, features = model.imagine(current, ctx, relations, features, step_event)
             relations = model.row_relations(features, ctx)
             truth = _index_blocks(plain, rows)
-            row_term = row_term + term(f"row@{k}", row_loss(model, tables, readout, truth, ctx), weight)
+            row_term = row_term + term(f"row@{k}", row_loss(model, tables, readout, truth, ctx, opt["derived"]),
+                                       weight)
             if target_state is not None:
                 distance = latent_distance(current, target_state.index(rows), ctx)
                 loss = loss + opt["latent"] / horizon * term(f"latent@{k}", distance, weight)

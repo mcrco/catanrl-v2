@@ -59,6 +59,10 @@ STATE_GROUPS = ("own_cards", "hand_sizes", "bank", "buildings", "roads", "robber
                 "cards_public", "deck")
 
 
+#: The groups of what the engine derives from the state; the row loss can weigh them down.
+DERIVED_GROUPS = ("derived_seats", "derived_board", "derived_edges", "tile_buildings")
+
+
 def binary_features(names: Mapping[str, Sequence[str]]) -> dict[str, list[bool]]:
     """Per block, whether each feature of ``names`` is binary (:data:`BINARY`)."""
     return {block: [name.startswith(BINARY[block]) for name in names[block]] for block in BINARY}
@@ -128,4 +132,15 @@ def feature_steps(names: Mapping[str, Sequence[str]], config) -> dict[str, list[
             rule = next((r for prefix, r in RATIOS[block] if name.startswith(prefix)), None)
             steps.append(0.0 if rule is None else 1.0 / (totals[rule] if isinstance(rule, str) else float(rule)))
         out[block] = steps
+    return out
+
+
+def derived_features(names: Mapping[str, Sequence[str]]) -> dict[str, list[bool]]:
+    """Per block, whether each feature is one the engine derives from the state (:data:`DERIVED_GROUPS`)."""
+    groups = group_indices(names)
+    out = {block: [False] * len(block_names) for block, block_names in names.items()}
+    for group in DERIVED_GROUPS:
+        block, index = groups[group]
+        for j in index:
+            out[block][j] = True
     return out

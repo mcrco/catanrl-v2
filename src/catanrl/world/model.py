@@ -372,16 +372,19 @@ class Encoder(nn.Module):
 
 class _Write(nn.Module):
     """A token, its entity's row features and what the event says to it, as the token the
-    predictor's layers work on. Besides a linear read of all three, a product of a read of the
-    features and a read of the event: whether a step touches an entity is mostly a conjunction
-    of the two (a roll's total and a tile's number), which a product states directly."""
+    predictor's layers work on. The event is the shared context vector, what lands on this
+    entity, and the event's global columns as they are (its class, the roll, the cards).
+    Besides a linear read of all of it, a product of a read of the features and a read of the
+    event: what a step does to an entity is mostly a conjunction of the two (this seat, and a
+    road was bought; this tile's resource, and its number was rolled), which a product states
+    directly."""
 
-    def __init__(self, token: int, features: int, width: int) -> None:
+    def __init__(self, token: int, features: int, width: int, event: int) -> None:
         super().__init__()
         self.norm = nn.LayerNorm(token)
-        self.linear = nn.Linear(token + features + 2 * width, token)
+        self.linear = nn.Linear(token + features + 2 * width + event, token)
         self.of_features = nn.Linear(features, token, bias=False)
-        self.of_event = nn.Linear(2 * width, token)
+        self.of_event = nn.Linear(2 * width + event, token)
 
     def forward(self, tokens: torch.Tensor, features: torch.Tensor, every: torch.Tensor, touch: torch.Tensor
                 ) -> torch.Tensor:
@@ -427,10 +430,11 @@ class Predictor(nn.Module):
         self.seat_flags = nn.Linear(events.widths["players"], width, bias=False)
         self.actor_to_board = nn.Linear(seat_hidden, width, bias=False)
         self.board_to_actor = nn.Linear(hidden, width, bias=False)
-        self.node_write = _Write(hidden, widths["nodes"], width)
-        self.tile_write = _Write(hidden, widths["tiles"], width)
-        self.edge_write = _Write(hidden, widths["edges"], width)
-        self.seat_write = _Write(seat_hidden, widths["players"], width)
+        event = events.widths["global"]
+        self.node_write = _Write(hidden, widths["nodes"], width, event)
+        self.tile_write = _Write(hidden, widths["tiles"], width, event)
+        self.edge_write = _Write(hidden, widths["edges"], width, event)
+        self.seat_write = _Write(seat_hidden, widths["players"], width, event)
         self.layers = nn.ModuleList(SeatLayer(hidden, seat_hidden, args["relation_hidden"],
                                               attention=bool(args["attention"]),
                                               attention_hidden=args["attention_hidden"],
@@ -450,20 +454,24 @@ class Predictor(nn.Module):
             orthogonal_(change, OUTPUT_GAIN)
 
     def forward(self, state: State, context: Context, rel: Relations, features: Mapping[str, torch.Tensor],
-                event: torch.Tensor) -> tuple[State, State]:
-        """``(next state, working state)`` from a state, who owns what in it (``rel``), its
-        row's plain ``features`` per block and the next ``event``. The working state holds the
-        tokens the layers worked on (the row and the event written in, messages passed) and the
-        global summary, which the row readout reads the step's changes from."""
+                event: torch.Tensor) -> tuple[State, State, State]:
+        """``(next state, working state, working change)`` from a state, who owns what in it
+        (``rel``), its row's plain ``features`` per block and the next ``event``. The working
+        state holds the tokens the layers worked on (the row and the event written in, messages
+        passed) and the global summary; the working change is what the write and the layers
+        added to each token (and the summary again). The row readout reads the step's changes
+        from the two."""
         topo = context.topo
         dtype = state.nodes.dtype
-        flags = self.events(event, tiles=state.tiles.shape[1], nodes=state.nodes.shape[1], edges=state.edges.shape[1])
-        flags = {name: value.to(dtype) for name, value in flags.items()}
         row = {name: value.to(dtype) for name, value in features.items()}
-        every = self.context(torch.cat((state.glob, row["global"], flags["global"]), dim=-1)).unsqueeze(1)   # [B, 1, W]
+        flags = self.events(event, tiles=state.tiles.shape[1], nodes=state.nodes.shape[1], edges=state.edges.shape[1],
+                            tile_features=row["tiles"])
+        flags = {name: value.to(dtype) for name, value in flags.items()}
+        context = self.context(torch.cat((state.glob, row["global"], flags["global"]), dim=-1))
+        every = torch.cat((context, flags["global"]), dim=-1).unsqueeze(1)                     # [B, 1, W + G]
         actor = flags["players"][..., :1]                                                      # [B, 6, 1]
         on_node = flags["nodes"].sum(dim=-1, keepdim=True)
-        on_tile, on_edge = flags["tiles"], flags["edges"]
+        on_tile, on_edge = flags["tiles"][..., :1], flags["edges"]          # the robber's tile; a road's edge
         actor_token = self.actor_to_board((state.seats * actor).sum(dim=1)).unsqueeze(1)       # [B, 1, W]
         touched = ((state.nodes * on_node).sum(dim=1) + (state.tiles * on_tile).sum(dim=1)
                    + (state.edges * on_edge).sum(dim=1))
@@ -481,7 +489,7 @@ class Predictor(nn.Module):
             nodes, tiles, edges, seats = layer(nodes, tiles, edges, seats, topo, rel)
         others = _other_seats(seats, rel.present, rel.others)[:, 0]
         summary = self.glob_summary(torch.cat(
-            (state.glob, every.squeeze(1), seats[:, 0], others, _masked_mean(nodes, topo.node_valid),
+            (state.glob, context, seats[:, 0], others, _masked_mean(nodes, topo.node_valid),
              _masked_mean(tiles, topo.tile_valid), _masked_mean(edges, topo.edge_valid)), dim=-1))
         after = State(
             nodes=(state.nodes + self.node_change(nodes)) * topo.node_valid,
@@ -490,7 +498,8 @@ class Predictor(nn.Module):
             seats=(state.seats + self.seat_change(seats)) * rel.present,
             glob=state.glob + self.glob_change(summary),
         )
-        return after, State(nodes, tiles, edges, seats, summary)
+        change = State(nodes - state.nodes, tiles - state.tiles, edges - state.edges, seats - state.seats, summary)
+        return after, State(nodes, tiles, edges, seats, summary), change
 
 
 class ObserverPolicyHead(GraphPolicyHead):
@@ -593,27 +602,37 @@ class RowReadout(nn.Module):
     (:mod:`catanrl.world.features`). The row before sets the start (a flag keeps its value with
     logit :data:`COPY_LOGIT`, a ratio keeps its value) and the readout adds the change, read
     from the predictor's working state (the tokens with the event written in and the
-    messages passed, :meth:`Predictor.forward`): nodes, tiles and edges from their tokens,
-    each seat's features from the pooled state and its token, the global features from the
-    pooled state. ``features`` turns the output into the feature values the next step starts
-    from."""
+    messages passed, :meth:`Predictor.forward`) and from what the step added to each token:
+    nodes, tiles and edges from their tokens, each seat's features from the pooled state and
+    its token, the global features from the pooled state and the step's summary. ``features``
+    turns the output into the feature values the next step starts from."""
 
     def __init__(self, shape: HeadShape, widths: Mapping[str, int], binary: Mapping[str, list[bool]],
-                 steps: Mapping[str, list[float]], *, hidden: int) -> None:
+                 steps: Mapping[str, list[float]], *, hidden: int, global_hidden: int) -> None:
         super().__init__()
 
-        def linear(outputs: int) -> nn.Sequential:
-            module = nn.Sequential(nn.LayerNorm(shape.hidden), nn.Linear(shape.hidden, outputs))
-            orthogonal_(module[1], READOUT_GAIN)
+        def blind(layer: nn.Linear, width: int) -> None:
+            """Start a layer blind to its last ``width`` inputs (the working change, which is
+            not normalized): the readout begins as a read of the normalized tokens."""
+            with torch.no_grad():
+                layer.weight[:, -width:].zero_()
+
+        def linear(outputs: int) -> nn.Linear:
+            module = nn.Linear(2 * shape.hidden, outputs)
+            orthogonal_(module, READOUT_GAIN)
+            blind(module, shape.hidden)
             return module
 
+        self.token_norm = nn.ModuleDict({name: nn.LayerNorm(shape.hidden) for name in ("nodes", "tiles", "edges")})
         self.nodes = linear(widths["nodes"])
         self.tiles = linear(widths["tiles"])
         self.edges = linear(widths["edges"])
         self.pooled_norm = nn.LayerNorm(shape.pooled_dim)
         self.seat_norm = nn.LayerNorm(shape.seat_hidden)
-        self.players = _mlp(shape.pooled_dim + shape.seat_hidden, hidden, widths["players"], 1, READOUT_GAIN)
-        self.glob = _mlp(shape.pooled_dim, hidden, widths["global"], 1, READOUT_GAIN)
+        self.players = _mlp(shape.pooled_dim + 2 * shape.seat_hidden, hidden, widths["players"], 1, READOUT_GAIN)
+        self.glob = _mlp(shape.pooled_dim + global_hidden, hidden, widths["global"], 1, READOUT_GAIN)
+        blind(self.players[0], shape.seat_hidden)
+        blind(self.glob[0], global_hidden)
         for block, flags in binary.items():
             self.register_buffer(f"binary_{block}", torch.tensor(flags, dtype=torch.bool), persistent=False)
             # What an output of 1 adds: FLAG_SCALE logits to a flag, COUNT_SCALE grid steps to a ratio.
@@ -624,16 +643,24 @@ class RowReadout(nn.Module):
     def binary(self, block: str) -> torch.Tensor:
         return getattr(self, f"binary_{block}")
 
-    def forward(self, emb: Embeddings, previous: Mapping[str, torch.Tensor]) -> dict[str, torch.Tensor]:
-        """``previous``: the feature values of the row before, per block (flags as probabilities)."""
+    def forward(self, emb: Embeddings, added: State, previous: Mapping[str, torch.Tensor]) -> dict[str, torch.Tensor]:
+        """``emb``: the predictor's working state as embeddings; ``added``: its working change
+        (what the step added to each token, at its own scale: a count is a size, which a
+        normalized token only keeps in proportion); ``previous``: the feature values of the
+        row before, per block (flags as probabilities)."""
         pooled = self.pooled_norm(emb.pooled)
-        seats = torch.cat((pooled.unsqueeze(1).expand(-1, MAX_PLAYERS, -1), self.seat_norm(emb.players)), dim=-1)
+        seats = torch.cat((pooled.unsqueeze(1).expand(-1, MAX_PLAYERS, -1), self.seat_norm(emb.players),
+                           added.seats), dim=-1)
+
+        def tokens(name: str, working: torch.Tensor, change: torch.Tensor) -> torch.Tensor:
+            return getattr(self, name)(torch.cat((self.token_norm[name](working), change), dim=-1))
+
         change = {
-            "global": self.glob(pooled),
+            "global": self.glob(torch.cat((pooled, added.glob), dim=-1)),
             "players": self.players(seats),
-            "tiles": self.tiles(emb.tiles),
-            "nodes": self.nodes(emb.nodes),
-            "edges": self.edges(emb.edges),
+            "tiles": tokens("tiles", emb.tiles, added.tiles),
+            "nodes": tokens("nodes", emb.nodes, added.nodes),
+            "edges": tokens("edges", emb.edges, added.edges),
         }
         out = {}
         for block, value in change.items():
@@ -680,7 +707,8 @@ class WorldModel(nn.Module):
         reader = EventRowReader(layout, feature_names(self.dims, levels["level"], dice), action_layout,
                                 canonical=canonical)
         self.encoder = Encoder(reader, args)
-        self.predictor = Predictor(EventFeatures(action_layout), reader.plain_widths, args)
+        self.predictor = Predictor(EventFeatures(action_layout, reader.base.canonical["tiles"]),
+                                   reader.plain_widths, args)
         trunk = self.encoder.trunk
         shape = HeadShape(trunk.hidden, trunk.seat_hidden, trunk.pooled_dim)
         self.shape = shape
@@ -697,7 +725,8 @@ class WorldModel(nn.Module):
         self.plain_names = {block: list(names) for block, names in reader.base.canonical.items()}
         base_game = games.GameConfig(name="base", num_players=self.num_players)
         self.readout = RowReadout(shape, reader.plain_widths, binary_features(self.plain_names),
-                                  feature_steps(self.plain_names, base_game), hidden=args["readout_hidden"])
+                                  feature_steps(self.plain_names, base_game), hidden=args["readout_hidden"],
+                                  global_hidden=args["global_hidden"])
         self.parts = {
             "play": ["encoder.", "policy_head.", "value_head."],
             "predictor": ["predictor."],
@@ -738,8 +767,8 @@ class WorldModel(nn.Module):
         through ``event`` [B, 5] to the next ``(state, embeddings, readout, features)``. Start
         from an encoder's state with ``Embedded.relations`` and :meth:`plain_features`; go on
         with ``row_relations(features, context)``."""
-        state, working = self.predictor(state, context, relations, features, event)
-        readout = self.readout(self.embeddings(working, context), features)
+        state, working, added = self.predictor(state, context, relations, features, event)
+        readout = self.readout(self.embeddings(working, context), added, features)
         return state, self.embeddings(state, context), readout, self.readout.features(readout)
 
     # ---------------------------------------------------------------- heads

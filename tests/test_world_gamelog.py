@@ -241,6 +241,7 @@ def test_event_features_land_where_the_action_did(log):
         name = names[int(frame.actor_action(action, actor, log.config.num_players))]
         assert out["players"][t, :, 0].tolist() == [float(k == actor) for k in range(6)]
         touched = {"nodes": out["nodes"][t].sum(-1), "edges": out["edges"][t, :, 0], "tiles": out["tiles"][t, :, 0]}
+        assert not out["tiles"][t, :, 1].any()                       # no row given: no tile reads as rolled
         where = {"SETTLEMENT@": "nodes", "CITY@": "nodes", "ROAD@": "edges", "ROBBER@": "tiles"}
         block = next((b for prefix, b in where.items() if name.startswith(prefix)), None)
         for b, flags in touched.items():
@@ -272,3 +273,11 @@ def test_the_event_reader_widens_the_rows(log):
         assert reader.feature(block, reader.base.canonical[block][3]) == 3
     assert torch.equal(wide.mask, plain.mask) and torch.equal(wide.edge_nodes, plain.edge_nodes)
     assert reader.feature("nodes", "event_city") == reader.plain_widths["nodes"] + 1
+    # A roll flags the tiles that carry its total, as the row's own number features say.
+    rolled = wide.tiles[..., reader.feature("tiles", "event_rolled")]
+    names = reader.base.canonical["tiles"]
+    for t in range(len(event)):
+        total = int(event[t, ROLL]) + 1 if event[t, ROLL] else 0
+        carries = plain.tiles[t, :, names.index(f"number_{total}")] if total not in (0, 7) else torch.zeros(19)
+        assert torch.equal(rolled[t], carries)
+    assert rolled.sum() > 0

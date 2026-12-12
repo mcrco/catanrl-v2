@@ -25,8 +25,9 @@ the victim's slot is relative to the observer, and "nobody" is the actor's own s
 never robs itself), so the observer's own robber moves keep the engine's indices.
 
 :class:`EventFeatures` turns a batch of events into per-block feature columns (the action's
-class, the roll, the cards; a flag on the node, edge or tile the action touched; a flag on the
-actor's and the victim's seat), and :class:`EventRowReader` appends them to the rows a
+class, the roll, the cards; a flag on the node, edge or tile the action touched, and on the
+tiles that carry a roll's total; a flag on the actor's and the victim's seat), and
+:class:`EventRowReader` appends them to the rows a
 :class:`~catanrl.models.rows.RowReader` reads, under ``event_*`` names: the seat-set trunk
 (:mod:`catanrl.models.seat`) then reads an event as it reads any feature.
 """
@@ -163,7 +164,7 @@ def event_feature_names(num_classes: int) -> dict[str, list[str]]:
             *(f"event_card_{c}" for c in range(KINDS)), "event_card_hidden",
         ],
         "players": ["event_actor", "event_victim"],
-        "tiles": ["event_robber"],
+        "tiles": ["event_robber", "event_rolled"],
         "nodes": ["event_settlement", "event_city"],
         "edges": ["event_road"],
     }
@@ -172,16 +173,27 @@ def event_feature_names(num_classes: int) -> dict[str, list[str]]:
 class EventFeatures(nn.Module):
     """Events [B, 5] (long, :data:`EVENT_FIELDS`) as feature columns per block.
 
-    ``forward`` gives ``{"global": [B, G], "players": [B, 6, 2], "tiles": [B, T, 1],
+    ``forward`` gives ``{"global": [B, G], "players": [B, 6, 2], "tiles": [B, T, 2],
     "nodes": [B, N, 2], "edges": [B, E, 1]}`` for a board of ``T`` tiles, ``N`` nodes and ``E``
     edges (the rows' padded dims): one-hots of the action's class, the roll and the cards on
     the global block; a flag on the actor's seat and the victim's; a flag on the tile, node or
-    edge the action touched. The null event is all zeros but its class.
+    edge the action touched. A roll touches the tiles that carry its total, as the board shows
+    them: with the row's ``tiles`` block (and ``tile_names``, its features) those tiles are
+    flagged ``event_rolled``. Which of them pays whom (the robber, the buildings, the bank) is
+    not in the flag. The null event is all zeros but its class.
     """
 
-    def __init__(self, action_layout: Mapping[str, Any]) -> None:
+    def __init__(self, action_layout: Mapping[str, Any], tile_names: Sequence[str] | None = None) -> None:
         super().__init__()
         frame = ActionFrame(action_layout)
+        # Per total 2..12, the tiles feature that says a tile carries it (none for 7).
+        names = list(tile_names or ())
+        numbers = [names.index(f"number_{total}") if f"number_{total}" in names else -1
+                   for total in range(2, 2 + ROLL_TOTALS)]
+        self.reads_numbers = any(index >= 0 for index in numbers)
+        self.register_buffer("number_index", torch.tensor([max(index, 0) for index in numbers]), persistent=False)
+        self.register_buffer("number_valid", torch.tensor([float(index >= 0) for index in numbers]),
+                             persistent=False)
         self.num_classes = frame.num_classes
         self.noop = frame.noop
         self.names = event_feature_names(frame.num_classes)
@@ -197,7 +209,9 @@ class EventFeatures(nn.Module):
         self.settlement, self.city, self.road, self.robber = (base + BOARD_CLASSES.index(name)
                                                               for name in ("settlement", "city", "road", "robber"))
 
-    def forward(self, event: torch.Tensor, *, tiles: int, nodes: int, edges: int) -> dict[str, torch.Tensor]:
+    def forward(self, event: torch.Tensor, *, tiles: int, nodes: int, edges: int,
+                tile_features: torch.Tensor | None = None) -> dict[str, torch.Tensor]:
+        """``tile_features``: the row's plain ``tiles`` block [B, T, Ft], for ``event_rolled``."""
         event = event.long()
         actor, action = event[:, ACTOR], event[:, ACTION]
         cls = self.action_class[action]
@@ -229,10 +243,16 @@ class EventFeatures(nn.Module):
         def at(kind: int, size: int) -> torch.Tensor:
             return one_hot(torch.where(cls == kind, target, torch.full_like(target, -1)), size)
 
+        roll = one_hot(event[:, ROLL], ROLL_TOTALS, offset=1)                                  # [B, 11]
+        if tile_features is not None and self.reads_numbers:
+            carries = tile_features.index_select(-1, self.number_index).float() * self.number_valid  # [B, T, 11]
+            rolled = (carries * roll.unsqueeze(1)).sum(dim=-1)
+        else:
+            rolled = glob.new_zeros(glob.shape[0], tiles)
         return {
             "global": glob,
             "players": players,
-            "tiles": at(self.robber, tiles).unsqueeze(-1),
+            "tiles": torch.stack((at(self.robber, tiles), rolled), dim=-1),
             "nodes": torch.stack((at(self.settlement, nodes), at(self.city, nodes)), dim=-1),
             "edges": at(self.road, edges).unsqueeze(-1),
         }
@@ -248,7 +268,7 @@ class EventRowReader(nn.Module):
                  *, canonical: Mapping[str, Sequence[str]] | None = None) -> None:
         super().__init__()
         self.base = RowReader(layout, names, canonical=canonical)
-        self.events = EventFeatures(action_layout)
+        self.events = EventFeatures(action_layout, self.base.canonical["tiles"])
         self.num_players = self.base.num_players
         self.canonical = {block: [*self.base.canonical[block], *self.events.names[block]] for block in FEATURE_BLOCKS}
         self.widths = {block: len(self.canonical[block]) for block in FEATURE_BLOCKS}
@@ -261,7 +281,8 @@ class EventRowReader(nn.Module):
 
     def widen(self, rows: Rows, event: torch.Tensor) -> Rows:
         """``rows`` (plain) with the event's columns appended to every feature block."""
-        extra = self.events(event, tiles=rows.tiles.shape[1], nodes=rows.nodes.shape[1], edges=rows.edges.shape[1])
+        extra = self.events(event, tiles=rows.tiles.shape[1], nodes=rows.nodes.shape[1], edges=rows.edges.shape[1],
+                            tile_features=rows.tiles)
         return Rows(
             glob=torch.cat((rows.glob, extra["global"]), dim=-1),
             players=torch.cat((rows.players, extra["players"]), dim=-1),
