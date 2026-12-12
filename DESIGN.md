@@ -302,6 +302,87 @@ measures it: puffer-graph2/full with aux-hidden/main's head against BELIEF
 (16 worlds) of the same network, against F, rounded against BELIEF, and against
 the private-level arch-ablation/graph-s, on heldout-2p.
 
+### 2.2 The world model
+
+Every network above is a function of one row: the engine remembers for it
+(the other seats' cards at `public` / `full`, the dice input, a dealt world
+for a fair search) and predicts for it (the search steps the real game).
+`catanrl.world` is a network that does both itself (report, "Search in a
+learned model"; Marco, 2026-12-11: JEPA-style, same size, win probability and
+move as now, plus the next board from a board and an action, several steps
+ahead, and the other seats' cards without the engine working them out). It is
+trained offline on recorded games so far: nothing plays with it yet, and it is
+not outcome code (6.7), so no record's key holds it.
+
+* **Events** (`world/events.py`). A step of a game as one seat sees it, five
+  integers in that seat's frame: the actor's slot, the action's index (the
+  robber's victim relative to the observer; the actor's own slot stands for
+  nobody), the roll's total, the stolen card (shown to thief and victim) and
+  the bought card (shown to its buyer). No gains per seat, no costs, no legal
+  moves: what a roll pays is left to learn. `tests/test_world_gamelog.py`
+  holds the visibility to the engine's own account (`HandTracker.events`).
+* **Game logs** (`world/gamelog.py`). VecEnv hands out a row only where a
+  seat decides; the world model reads every step, forced ones and other
+  seats' included. So games are played by driving `cpp.Game` directly, a
+  policy in every seat (a checkpoint's raw policy sampled as in its
+  self-play, or F), and what is stored is the game, not rows: seeds, and per
+  step the actor, the action, the dice, the stolen and the bought card, and
+  the policy's top actions and win probabilities (about 60 bytes a step). A
+  log replays to the identical game (checked against the stored end state),
+  so rows at any level, labels and tracker beliefs are recomputed on demand:
+  an episode per observing seat, about ten milliseconds a game.
+* **The network** (`world/model.py`), on the seat-set network's pieces
+  (`models/seat.py`):
+  * the **encoder** (what plays): the seat-set trunk on the private row with
+    the event as extra feature columns (two message-passing layers, no
+    memory, so a batch of steps runs at once); a **memory**, a vector per
+    seat and one for the table, stepped by GRU cells after every step and
+    reset at a game's start; the memory joined to the tokens, one more
+    message-passing layer, and the global vector rebuilt. Its output, the
+    **state**, is a vector per node, tile, edge and seat and a global one;
+  * the **predictor** (the transition model): a state and the *next* event to
+    the next state with no row. The event is written onto the tokens it
+    touches, two message-passing layers work on a copy, and every token
+    moves by a change of any sign (near zero at the start). Fed its own
+    output it looks further ahead;
+  * the **row readout**: a predicted state read as its row, as a change of
+    the row before it (the real row under the first predicted step, its own
+    output after). Who owns what, which the predictor's messages pass along,
+    is read from that row;
+  * the **heads**, on a state from either part: the graph network's policy,
+    value and outcome heads unchanged, and new ones for another seat's move
+    (unmasked, in the observer's frame), every other seat's cards (a count
+    and a precision per resource and per kind of development card), the next
+    roll, the stolen card and the bought card.
+
+  A seat receives the *sum* of its settlements', cities' and tiles' messages
+  where the seat-set network takes their mean: what a roll pays is a count
+  over buildings. At the default widths the encoder with the policy and
+  value heads is 2,398,580 parameters (graph-m at play: 2,331,908); the
+  predictor and the other heads are 2.3M more, training only until a search
+  runs in the model.
+* **Training** (`world/train.py`, `world/losses.py`). Streams of episodes cut
+  into batches of consecutive states; each stream's memory is carried from
+  batch to batch without gradient. At every state: the policy to the
+  recording policy's distribution, the value to the result blended with the
+  recorder's value, the belief to the true cards, the chance heads to what
+  chance did. From a share of the states the predictor is rolled `horizon`
+  steps through the events that followed and held, at each step, to a slow
+  copy of the encoder on the real later step (the JEPA part: smooth-L1 on
+  layer-normalized tokens, no gradient to the target), to the real row
+  (the readout), and to the real step's cards, value and policy. The engine's
+  knowledge of hidden cards enters as these labels only.
+* **Measured** (`python -m catanrl.world eval`): the heads on real states;
+  rows predicted exactly by feature group, per horizon and per kind of
+  step, beside copying the last row; the belief against the truth, and the
+  engine's exact tracker on the same games as its yardstick (`tracker`); the
+  roll head against the engine's odds.
+
+Runs are YAMLs under `configs/world/`, logs and runs live under
+`<runs>/_world/`. Not built: a VecEnv mode that hands out a row per event, a
+recurrent agent that steps on every event (PPO, the harness), search with a
+memory per node, search in the model.
+
 ## 3. Agents, evaluation, experiments
 
 Agent specs use Catanatron's registry syntax (grammar in 6.5):

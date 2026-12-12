@@ -1,0 +1,19 @@
+# The world model at graph-s scale on the best 1v1 net's self-play: the cell for trying things
+# (a quarter of 2p-m's cost per row). See 2p-m.yaml.
+data: {logs: 2p-m3, heldout: 0.05}
+obs: {level: private}
+model:
+  args:
+    hidden: 96
+    global_hidden: 64
+    head_hidden: 128
+    seat_hidden: 48
+    relation_hidden: 8
+    memory: 48
+    event_hidden: 48
+    readout_hidden: 64
+    belief_hidden: 96
+train:
+  steps: 20000
+  streams: 16
+  length: 32

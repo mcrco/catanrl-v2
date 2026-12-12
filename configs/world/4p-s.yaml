@@ -1,0 +1,28 @@
+# The world model at graph-s scale on self-play games of the 4p net (4p-graph-s-1, a private-level
+# policy on base-4p: random dice, 10 VP), every step logged. Four seats is where a row alone
+# does not give the other hands (a robber's card between two other seats is hidden; the bank
+# only gives the three others' total), so the belief is measured against the engine's exact
+# tracker on the same games:
+#
+#   uv run python -m catanrl.world record --game base-4p --name 4p-s1 --games 10000 \
+#       --teacher "ppo-4p/main@e3650#813b2c61338f" --device cuda
+#   uv run python -m catanrl.world train configs/world/4p-s.yaml --device cuda
+#   uv run python -m catanrl.world eval 4p-s --device cuda
+#   uv run python -m catanrl.world tracker 4p-s1
+data: {logs: 4p-s1, heldout: 0.05}
+obs: {level: private}
+model:
+  args:
+    hidden: 96
+    global_hidden: 64
+    head_hidden: 128
+    seat_hidden: 48
+    relation_hidden: 8
+    memory: 48
+    event_hidden: 48
+    readout_hidden: 64
+    belief_hidden: 96
+train:
+  steps: 20000
+  streams: 16
+  length: 32
