@@ -369,10 +369,19 @@ not outcome code (6.7), so no record's key holds it.
 
   A seat receives the *sum* of its settlements', cities' and tiles' messages
   where the seat-set network takes their mean: what a roll pays is a count
-  over buildings. At the default widths the encoder with the policy and
-  value heads is 2,422,388 parameters (graph-m at play: 2,331,908); the
-  predictor and the other heads are 2.65M more, training only until a search
-  runs in the model.
+  over buildings. And what an event does to a seat through what it owns is
+  computed apart (`OwnedEffect`: a message per tile and per node from its
+  row features and the event's columns, summed over the seat's tiles,
+  settlements and cities) and handed on as a count, not normalized: to the
+  memory's cells, to the predictor's seat tokens and summary, and to the row
+  readout. Trained alone on the rolls of 150 games, that path has the
+  observer's cards, both hand sizes and the bank right after 100.0% of the
+  4,412 rolls of 50 other games (a train-tier test repeats it on games of
+  F); the first full-size run, without it, had learned nothing of what a
+  roll pays. At the default widths the encoder with the policy and value
+  heads is 2,447,700 parameters (graph-m at play: 2,331,908); the predictor
+  and the other heads are 2.68M more, training only until a search runs in
+  the model.
 * **Training** (`world/train.py`, `world/losses.py`). Streams of episodes cut
   into batches of consecutive states; each stream's memory is carried from
   batch to batch without gradient. At every state: the policy to the
