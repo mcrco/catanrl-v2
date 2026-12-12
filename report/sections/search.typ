@@ -577,6 +577,29 @@ python tools/eval_speed_check.py --arms fused16+cache pipeline pipeline+groups  
 # a standard row: the spec of the block above with :groups=2 appended
 ```)
 
+=== A whole-turn search with play-outs on shared luck (Clairo's method on our engine) #chip("running") <exp:search-turn>
+#meta(
+  dates: "2026-12-11 –",
+  owner: "Marco (\"can you try implementing the clairo search harness and come up with settings for both clairo search and our search such that they have equivalent computational efficiency?\")",
+  config: "branch wt/turn-search (worktree, not merged); proposed agent name TURN",
+  wandb: (),
+  records: (),
+)
+#tldr[Being built. Clairo's search method (@exp:deploy-clairo), written afresh on our engine so our own net can play with it, beside the `MCTS` agent. No game has been played with it yet.]
+
+#lead[Question.] With our net and the same compute per game, does planning whole turns and comparing the best moves by play-outs on shared luck beat our tree over single moves?
+
+#lead[What is built.] In this order, each step usable alone:
++ the searching seat's whole turn planned by a beam over move sequences, positions valued after the opponent's roll expanded over every outcome with its odds, then the opponent's turn planned by a smaller beam;
++ play-outs for the best first moves on the same dice, draws and thefts, over several deals of the opponent's hidden cards, with the luck correction, and the earlier choice kept unless a rival beats it by more than one standard error;
++ the check for a certain win near the end;
++ the plan of our following turn.
+Nothing of Clairo's code is copied, and nothing from its files ported from the unlicensed `colonizing-pig`.
+
+#lead[Equal cost.] The unit is network rows per game for the searching seat, counted on one set of positions for both searches (rows asked for and rows sent after the cache), with the engine's own CPU time beside it. Two pairs are wanted: the settings of the new search that cost what our standard 1,024 simulations cost, and the number of simulations that costs what Clairo's full preset costs. Wall-clock on the GPU is measured after the running leg (@exp:az-graph-m-audit-2) frees the card.
+
+*Next.* When the build and the row counts are in: the matched settings here, then, on Marco's word, one row of the two searches against each other with the same net.
+
 == Sampling noise at chance nodes
 
 === What limits the search: seed agreement and depth in dice rolls #chip("done") <exp:search-noise>

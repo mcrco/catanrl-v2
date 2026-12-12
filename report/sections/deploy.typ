@@ -402,7 +402,7 @@ catanrl openhex deploy/openhex.yaml --check --keys --device cuda
   [], [Clairo (its README and thread)], [Ours (`2p-graph-m-3`; deployed: `2p-graph-m-2`)],
   [Rules], [15 VP, discard above 9, friendly robber, balanced dice], [The same (`base-2p-fr`)],
   [Network], [2.0M-parameter graph net with a global token, plus a 1.3M opening net], [2.32M-parameter graph net (`graph-m`), one net for all phases],
-  [Training], [Self-play without search, PPO-style, dice luck subtracted from the returns; 7.8M games in 67 h on one GPU (about \$90)], [PPO, then 1,800 iterations of search self-play (305,000 games) on an RTX 2070 Super],
+  [Training], [Self-play without search, PPO-style, dice luck subtracted from the returns; 7.8M games in 67 h on one GPU (about \$90)], [PPO (7.55M games, 3.0 billion decisions), then 1,800 iterations of search self-play (305,000 games) on an RTX 2070 Super],
   [Search at play], [Whole turns (trade, road, settlement) with exact dice odds and the opponent's reply, then 64 playouts of 5 turns], [Tree search over single actions with sampled dice and one sampled world; 262,144 sims on OpenHex],
   [Search against its own raw net], [about 65%], [100 sims 57.95%; 1,600 sims against 100 sims 57.90% (@exp:az-search-headroom)],
   [Against the pig], [74.0% #ci[69.5][78.1], 296 of 400 ("OversizedPig, \#1 on Colonist's 1v1 ladder")], [62.7% #ci[53.7][70.9], 74 of 118 (`search-v4` against `oversized-pig` on OpenHex, 23 November to 1 December)],
