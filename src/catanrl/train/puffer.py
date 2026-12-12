@@ -61,6 +61,16 @@ docs/experiments-implementation.md are handled here:
   plays the finals and a relaunch does not resume it). The learning-rate
   schedule is still the whole ``total_timesteps``' (PuffeRL's cosine), so the
   run follows the first ``stop_epoch`` epochs of the full run's.
+* ``train.luck_baseline`` (optional, :data:`catanrl.config.TRAIN_OPTIONAL`; off: the plain
+  PPO, bitwise) subtracts chance luck from the returns (:mod:`catanrl.train.luck`): the
+  VecEnv records every step's chance events, the rollout values their outcomes with its own
+  network, and :meth:`CatanPuffeRL.apply_luck` subtracts each row's luck from the stored
+  rewards before the update, so the advantages and the critic's lambda targets are built
+  from luck-corrected residuals. The critic's targets are then not clamped to [0, 1].
+  ``train.luck_fraction`` (optional, in (0, 1)) covers that share of the events. Every
+  epoch logs ``luck/*``: the luck's size, the variance of the advantages and targets with
+  and without it on the same rollout, the events and outcome rows per decision and the
+  time of the extra forwards.
 """
 
 from __future__ import annotations
@@ -105,7 +115,8 @@ RUNNER_KEYS = frozenset({
 })
 #: Keys of the ``train`` section that catanrl reads and PuffeRL does not.
 CATANRL_TRAIN_KEYS = frozenset({"algo", "lr_schedule", "kl_target", "lr_min", "lr_max", "log_interval",
-                                "muon_exclude", "muon_exclude_lr", "aux_coef", "freeze", "stop_epoch"})
+                                "muon_exclude", "muon_exclude_lr", "aux_coef", "freeze", "stop_epoch",
+                                "luck_baseline", "luck_fraction"})
 
 
 def resolve_device(device: str) -> str:
@@ -406,6 +417,7 @@ class CatanPuffeRL(pufferl.PuffeRL):
         self.uncompiled_policy.begin_rollout()
         self.evaluate()
         collected = time.time()
+        luck = self.apply_luck(env.decisions - decisions, collected - start)
         self.decisions += env.decisions - decisions
         self.last_log_time = 0.0  # PuffeRL logs at most every 0.25 s otherwise
         self.capture.logs = None
@@ -440,6 +452,9 @@ class CatanPuffeRL(pufferl.PuffeRL):
         logs.update({f"aux/{k}": v for k, v in self.uncompiled_policy.pop_aux().items()})
         if self.dice_probe is not None:
             logs.update(self.dice_probe.metrics(self.model, self.observations, self.epoch))
+        if luck is not None:
+            luck.update(self.uncompiled_policy.pop_luck())
+            logs.update({f"luck/{k}": v for k, v in luck.items()})
         if self.scaler is not None:
             logs.update(probe)
             logs.update({"amp/scale": self.scaler.get_scale(), "amp/optimizer_steps": self.amp_steps,
@@ -448,6 +463,56 @@ class CatanPuffeRL(pufferl.PuffeRL):
         if self._checkpoint_due:
             self.save_checkpoint()
         return logs
+
+    def apply_luck(self, decisions: int, collect_s: float) -> dict[str, float] | None:
+        """train.luck_baseline: subtract the rollout's luck from the stored rewards, so every
+        residual PuffeRL's advantage kernel forms is ``reward + gamma V' - V - luck``, for the
+        policy's advantages and the critic's targets alike. Returns the epoch's ``luck/*``
+        metrics (None without the option, and the rewards are untouched).
+
+        On the same rollout, with and without the luck, over the steps that have a residual
+        (all but a segment's last) of the rows that acted: ``advantage_var[_raw]``, the
+        variance of the critic's advantages (lambda-returns minus values, every ratio 1, at
+        the critic's discount: the error its targets carry), ``mc_advantage_var[_raw]``, the
+        same at lambda 1 (returns to the game's end or the segment's last value), and
+        ``target_var[_raw]``, the variance of the lambda targets themselves; ``*_ratio`` is
+        corrected over raw. ``abs_mean``, ``mean`` and ``std`` are the luck's per step."""
+        baseline = self.uncompiled_policy.luck
+        if baseline is None:
+            return None
+        config = self.config
+        luck = torch.from_numpy(baseline.luck).to(self.rewards.device)
+        gamma = config.get("critic_gamma")
+        gamma = float(config["gamma"] if gamma is None else gamma)
+        ones = torch.ones_like(self.ratio)
+
+        def advantages(lam: float) -> torch.Tensor:
+            return pufferl.compute_puff_advantage(self.values, self.rewards, self.terminals, ones,
+                                                  torch.zeros_like(self.values), gamma, lam, 1.0, 1.0)
+
+        lam = float(config["gae_lambda"])
+        steps = self.uncompiled_policy.acted(self.observations).any(dim=1, keepdim=True).expand_as(luck).clone()
+        steps[:, -1] = False
+        count = int(steps.sum())
+        raw = (advantages(lam), advantages(1.0))
+        self.rewards.sub_(luck)
+        corrected = (advantages(lam), advantages(1.0))
+        out = baseline.pop_stats(decisions, collect_s)
+        if count > 1:
+            def var(x: torch.Tensor) -> float:
+                return float(x[steps].var())
+
+            step_luck = luck[:, 1:][steps[:, :-1]]  # the luck of the transition out of each counted step
+            out.update(abs_mean=float(step_luck.abs().mean()), mean=float(step_luck.mean()),
+                       std=float(step_luck.std()))
+            for name, before, after in (("advantage_var", raw[0], corrected[0]),
+                                        ("mc_advantage_var", raw[1], corrected[1]),
+                                        ("target_var", raw[0] + self.values, corrected[0] + self.values)):
+                a, b = var(before), var(after)
+                out[f"{name}_raw"], out[name] = a, b
+                if a > 0:
+                    out[f"{name}_ratio"] = b / a
+        return out
 
     def _adapt_lr(self, logs: dict[str, Any]) -> None:
         """rl_games' KL-adaptive step size (v1's ``kl-adaptive``), when configured."""
@@ -677,14 +742,26 @@ def _train_ppo(variant, writer, cfg, seed, launch, env_cfg, train, runtime, stri
     obs = cfg.get("obs") or {}
     level = obs.get("level", "private")
     rollout_seed = _derive_seed(seed, "rollout", launch)
+    luck_on = bool(train.get("luck_baseline", False))
+    if luck_on and getattr(model, "recurrent", False):
+        raise ValueError("train.luck_baseline needs a feed-forward network (a recurrent one would need each "
+                         "chance outcome's memory)")
     vecenv = make_vecenv(
         plan, num_envs=int(env_cfg["num_envs"]), level=level, critic_level=obs.get("critic_level"),
         threads=int(runtime.get("threads", 1)), seed=rollout_seed,
         log_interval=int(train.get("log_interval", 32)), dice_state=dice_state_of(model.levels),
+        **({"luck": True, "luck_fraction": float(train.get("luck_fraction", 1.0))} if luck_on else {}),
     )
     critic_gamma = train["critic_gamma"] if train["critic_gamma"] is not None else float(train["gamma"])
+    luck = None
+    if luck_on:
+        from catanrl.train.luck import LuckBaseline
+
+        luck = LuckBaseline(vecenv.envs[0], horizon=int(train["bptt_horizon"]),
+                            chunk=int(train["max_minibatch_size"]))
     policy = PufferPolicy(model, num_rows=vecenv.num_agents, compile=bool(runtime.get("compile", False)),
-                          critic_gamma=critic_gamma, aux_coef=_aux_coef(train, model), amp_dtype=half)
+                          critic_gamma=critic_gamma, aux_coef=_aux_coef(train, model), amp_dtype=half,
+                          **({"luck": luck} if luck is not None else {}))
     config = puffer_config(train, runtime, rows=vecenv.num_agents, seed=rollout_seed,
                            data_dir=str(getattr(writer, "path", ".")), strict=strict, recurrent=policy.recurrent)
     stop_epoch = train.get("stop_epoch")

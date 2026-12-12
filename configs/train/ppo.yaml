@@ -58,3 +58,9 @@ log_interval: 32               # VecEnv steps between episode-stat pops
 # Optional, absent by default (a config without it keeps its hash; config.TRAIN_OPTIONAL):
 # stop_epoch: N                # end the run after epoch N: its checkpoint, then the finals, status finished
 #                              # (a relaunch does not resume it); the cosine is still total_timesteps'
+# luck_baseline: true          # subtract chance luck from the returns (catanrl.train.luck, DESIGN 1.4): at every dice
+#                              # roll, card drawn and steal the rollout's critic values every outcome, and the value
+#                              # of the one that happened minus the odds-weighted mean leaves the residuals behind the
+#                              # advantages and the critic's targets (which are then not clamped to [0, 1])
+# luck_fraction: 0.5           # with luck_baseline: the share of chance events covered, in (0, 1); the rest keep
+#                              # their noise and cost nothing
