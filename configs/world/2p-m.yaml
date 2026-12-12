@@ -1,19 +1,23 @@
-# The world model at graph-m's size (2.42M parameters at play against 2.33M) on self-play games of
+# The world model at graph-m's size (2.45M parameters at play against 2.33M) on self-play games of
 # the best 1v1 net, 2p-graph-m-3, every step logged:
 #
 #   uv run python -m catanrl.world record --game base-2p-fr --name 2p-m3 --games 10000 \
 #       --teacher "az-2p-graph-m-uniform/main+900@e1800#313282dc2c53" --device cuda --in-flight 512
-#   uv run python -m catanrl.world train configs/world/2p-m.yaml --device cuda
-#   uv run python -m catanrl.world eval 2p-m --device cuda
+#   CUDA_VISIBLE_DEVICES= uv run python -m catanrl.world train configs/world/2p-m.yaml --device cpu \
+#       --set train.threads=4 --set train.workers=2
+#   uv run python -m catanrl.world eval 2p-m --device cpu
 #
 # The observer reads its private row and the events: no other seat's cards and no dice input,
 # both of which the recording net read from the engine (obs: {level: full, dice_state: true}).
+#
+# Sized for a night on four CPU threads beside a run that has the GPU (74 states a second;
+# 2026-12-11). On a free GPU the same steps take about 45 minutes: --device cuda, and more of them.
 data: {logs: 2p-m3, heldout: 0.05}
 obs: {level: private}
 model: {args: {}}               # catanrl.world.model.WORLD_DEFAULTS
 train:
-  steps: 8000                   # x 512 states = 4.1M: three quarters of a pass over 9,500 games from both seats
-  streams: 16                   # x 32 states: 2.6 GB of card memory in half precision
+  steps: 5000                   # x 512 states = 2.6M: half a pass over 9,500 games from both seats
+  streams: 16
   length: 32
   learning_rate: 3.0e-4
   final_learning_rate: 1.0e-4
