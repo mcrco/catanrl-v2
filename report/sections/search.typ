@@ -581,24 +581,109 @@ python tools/eval_speed_check.py --arms fused16+cache pipeline pipeline+groups  
 #meta(
   dates: "2026-12-11 –",
   owner: "Marco (\"can you try implementing the clairo search harness and come up with settings for both clairo search and our search such that they have equivalent computational efficiency?\")",
-  config: "branch wt/turn-search (worktree, not merged); proposed agent name TURN",
+  config: "branch wt/turn-search at b7dfc47, engine branch wt/turn-search at 12dbda5 (worktree, not merged: a leg trains from main); agent name TURN",
   wandb: (),
   records: (),
 )
-#tldr[Being built. Clairo's search method (@exp:deploy-clairo), written afresh on our engine so our own net can play with it, beside the `MCTS` agent. No game has been played with it yet.]
+#tldr[Built and tested on a branch; no strength measured yet. Clairo's search method (@exp:deploy-clairo), written afresh on our engine, runs with our net as the agent `TURN` beside `MCTS`. With each decision searched alone on 60 positions, Clairo's full preset sends the network 6,651 rows a decision, what our search sends at about 8,900 simulations; our standard 1,024 simulations (874 rows) cost what the new search's `light` preset (765) or a small play-out preset (932) costs. Inside a game the new search repeats much of its own work, so over a whole game the full preset cost 2.3 times our standard search in the one game played so far. The GPU run that settles the per-game pairs starts by itself when the leg ends.]
 
 #lead[Question.] With our net and the same compute per game, does planning whole turns and comparing the best moves by play-outs on shared luck beat our tree over single moves?
 
-#lead[What is built.] In this order, each step usable alone:
+#lead[What is built.] All four steps, each usable alone:
 + the searching seat's whole turn planned by a beam over move sequences, positions valued after the opponent's roll expanded over every outcome with its odds, then the opponent's turn planned by a smaller beam;
 + play-outs for the best first moves on the same dice, draws and thefts, over several deals of the opponent's hidden cards, with the luck correction, and the earlier choice kept unless a rival beats it by more than one standard error;
 + the check for a certain win near the end;
 + the plan of our following turn.
-Nothing of Clairo's code is copied, and nothing from its files ported from the unlicensed `colonizing-pig`.
+- *Engine.* `TurnSearchPool` runs many searches in lockstep and is pulled like `SearchPool` (collect rows, one network batch, apply). It uses the same evaluation cache, hand tracker with its deals, and worker threads.
+- *Agent.* `TURN:ckpt=…:preset=…` plus any setting under Clairo's own name (`samples`, `finalists`, `worlds`, `reply_plans`, `ply2_plans`, `control`, …). Preset `v53` is Clairo's full preset, `v53-fast` its fast one, `light` is step 1 alone. Fair (no hidden card is read) unless `oracle=true`; two players only; the native and Catanatron harnesses.
+- *Written afresh.* Of 1,448 new lines of code not already in our repo, 12 also occur in Clairo's files: ten generic C++ lines and one line of settings in its own search, and the two constants of a public hash mixer in a file ported from the unlicensed `colonizing-pig`. Nothing else is shared.
 
-#lead[Equal cost.] The unit is network rows per game for the searching seat, counted on one set of positions for both searches (rows asked for and rows sent after the cache), with the engine's own CPU time beside it. Two pairs are wanted: the settings of the new search that cost what our standard 1,024 simulations cost, and the number of simulations that costs what Clairo's full preset costs. Wall-clock on the GPU is measured after the running leg (@exp:az-graph-m-audit-2) frees the card.
+#lead[Where it differs from Clairo's own search.]
+- *Left out*, all of it switched off in Clairo's full preset: the plan of a third turn, the check for the opponent's certain win, the temperature options, guessing hidden cards from the net's prediction. Clairo's separate opening search is not built either: `TURN` plans placements with the same search.
+- *Hidden cards.* The plan runs in one deal from the tracker, the replies in up to 8 deals, the play-outs in `worlds` deals. Clairo redeals only the opponent's development cards.
+- *The opponent's choice.* The opponent takes the line best for its own value output, not for one minus ours.
+- *Threads.* One search steps its play-outs on one thread and the pool runs searches in parallel; Clairo runs one search on 4 threads.
 
-*Next.* When the build and the row counts are in: the matched settings here, then, on Marco's word, one row of the two searches against each other with the same net.
+#lead[Tests.]
+- *Engine, 9 tests.* Legal choices over random positions with every stage on; batch size, threads and neighbouring searches change nothing; the cache changes nothing; the roll is expanded at the balanced deck's exact odds; candidates share their dice; the luck correction; no hidden card is read; the certain win at one and at three actions; refusals and cancel.
+- *Python, 10 tests.* The presets and the spec's canonical form, harness games equal at 1 and 2 environments, the Catanatron player, the forward pipeline on a CPU.
+- *Rerun on 2026-12-12.* The engine tests pass; 61 Python tests pass (the two new files with the spec, golden-eval and harness files). Four existing specs (the standard `MCTS` row, the deployed search, `BELIEF`, `POLICY`) resolve to the same canonical strings as on main, so no record changes its id.
+- *Luck correction.* Over 3,840 play-outs with a synthetic value function the correction averages −0.0011 (standard deviation 0.057) and cuts the variance of a play-out's result from 0.0041 to 0.0031.
+- *Not run.* The full suite, and any GPU path.
+
+#lead[Cost of a decision searched alone.] 60 of the 1,138 decisions with more than one legal move in 6 raw-policy games of `2p-graph-m-3` on `heldout-2p-fr`; a seat makes 94.8 such decisions a game, 2.68 per own turn. Each is searched alone from an empty cache, on the CPU with 4 threads beside the training leg. Rows asked are what the search wanted from the network, rows sent what reached it after the cache. The `MCTS` rows use the standard spec's options (`dets=1:pending=64:reuse=true:transpositions=true:groups=2`).
+#figure(
+  btable(
+    columns: (1fr, auto, auto, auto, auto),
+    align: (left, right, right, right, right),
+    header: ([Search], [Rows asked], [Rows sent], [`MCTS` sims of equal rows sent], [CPU s]),
+    [`MCTS`, 256 sims], [251], [235], [], [0.55],
+    [`MCTS`, 1,024 sims (our standard)], [994], [*874*], [], [1.96],
+    [`MCTS`, 4,096 sims], [3,979], [3,215], [], [6.70],
+    [`MCTS`, 8,192 sims], [7,975], [6,148], [], [12.13],
+    [`MCTS`, 16,384 sims (24 positions)], [15,912], [11,635], [], [22.40],
+    [`TURN`, `light`], [994], [*765*], [890], [1.60],
+    [`TURN`, `pig:reply_plans=8:gap=0.15:` `samples=4:finalists=2:worlds=4`], [1,251], [*932*], [1,100], [1.95],
+    [`TURN`, `v53:ply2_plans=0:samples=8:` `finalists=3:worlds=8`], [2,955], [2,155], [2,700], [4.49],
+    [`TURN`, `v53:samples=8:finalists=3:worlds=8`], [5,689], [3,768], [4,850], [7.50],
+    [`TURN`, `v53:control=false`], [6,149], [4,118], [5,350], [8.56],
+    [`TURN`, `v53-fast` (Clairo's fast preset)], [8,057], [5,103], [6,700], [10.94],
+    [`TURN`, `v53` (Clairo's full preset)], [11,047], [*6,651*], [*8,900*], [13.49],
+  ),
+  caption: [Mean cost of one decision searched alone, `2p-graph-m-3`, 60 positions, CPU. The fourth column is the number of our simulations that send as many rows, read off the `MCTS` rows.],
+) <tab:search-turn-cost>
+- *Rows are the unit.* Over 98% of the time is the network, and the engine's own time per row asked is alike: 13 to 34 µs for `TURN`, 25 to 35 µs for `MCTS`.
+- *Uneven.* The median decision asks 118 rows under every `TURN` preset, because one plan settles it. The full preset's ninth decile is 18,890 rows sent and its largest decision 62,425 (107,602 asked, 118 s on the CPU). `MCTS` asks the same at every decision.
+- *Where the full preset's rows go.* Luck correction 44%, values of the replies 24%, values of the second turn 22%, play-out policy 5%, the rest 5%.
+
+#lead[Cost of a game as played.] The search plays one seat against the raw policy with its cache kept between decisions (and an `MCTS` seat its tree), as in an eval. One or two games each, so indicative only.
+#figure(
+  btable(
+    columns: (1fr, auto, auto, auto, auto),
+    align: (left, right, right, right, right),
+    header: ([Search], [Games], [Decisions a game], [Rows sent a game], [Rows sent a decision]),
+    [`MCTS`, 1,024 sims], [2], [127], [110,000], [866],
+    [`TURN`, `light`], [2], [131], [73,500], [561],
+    [`TURN`, the small play-out preset (932 rows alone)], [2], [103], [45,000], [437],
+    [`TURN`, `v53`], [1], [93], [256,000], [2,755],
+  ),
+  caption: [Rows sent over a game as played, one seat against the raw policy, CPU.],
+) <tab:search-turn-game>
+A turn planned again after its first move asks mostly rows already in the cache, so in a game `TURN` costs well under its decisions searched alone (the full preset 2,755 rows a decision against 6,651). `MCTS` does not (866 against 874).
+
+#lead[Settings of equal cost.]
++ *At our standard search* (1,024 sims, 874 rows a decision): `TURN:preset=light` (765 rows, 0.88 times) or, with play-outs, `TURN:preset=pig:reply_plans=8:gap=0.15:samples=4:finalists=2:worlds=4` (932 rows, 1.07 times). The CPU time agrees: 1.60 s and 1.95 s against 1.96 s.
++ *At Clairo's full preset* (`TURN:preset=v53`, 6,651 rows a decision): `MCTS` at about 8,900 simulations.
++ *Over a game as played* the pairs move, because only `TURN` repeats its own rows. `light` cost 0.67 times our standard search's game and the small play-out preset 0.41 times (two games each); the full preset cost 2.3 times (one game), which is `MCTS` at roughly 2,500 simulations. An eval pays the per-game cost, so these are the pairs to firm up before a row is played.
+
+#lead[What to cut first.] To make the full preset cheaper: `samples`, then `finalists`, since the luck correction grows with the play-outs (`samples=8:finalists=3:worlds=8` takes 43% off). Then `ply2_plans=0` (43% of what is left), then the breadth of the replies. Not `control`: turning it off saves 38% and gives up the correction.
+
+#lead[Against Clairo's own counters.] Clairo's player (full preset, its own net) on 28 of the first 30 positions; two placements are left out, one of which took 283 s. It asked 7,307 rows a decision on average (1,092 for the policy, 6,215 for values; 27.7 s on the CPU), ours on the same positions 13,232, which is 1.8 times. Where both ran play-outs (9 positions) ours asked 1.5 times as many, and several positions agree within 10% in every count. Ours played out more often (14 positions against 12) and planned more second turns. The nets differ and the cause is not isolated, so `v53` here is a somewhat dearer stand-in for Clairo's own search.
+
+#lead[Limits.]
+- CPU measurements. The GPU path of `TURN` (half-precision kernels, the forward pipeline at speed) has not run.
+- The per-game figures rest on one or two games.
+- No strength: no eval row has been played.
+- The search asks values at positions whose only legal move is the roll after a forced end of turn, which training never shows the net: 727 of the full preset's 11,047 rows a decision.
+- No cut-off. One decision in 60 asked 107,602 rows; a deadline on the site needs a limit, and memory with hundreds of games in lockstep is unmeasured.
+- Every decision plans afresh; only the cache carries over.
+
+*Next.* A script started on 2026-12-12 waits for the leg (@exp:az-graph-m-audit-2) to end and then measures on the GPU: the first table with half-precision kernels, the wall-clock of a decision with the pipeline on, and 20 games as played per search (`MCTS` at 1,024, 2,048 and 4,096 simulations, `TURN` at five presets). Then the merge into main. On Marco's word, one row of the two searches against each other with the same net at equal cost per game.
+
+#repro(```sh
+# on branch wt/turn-search; raw files of the tables in ~/.cache/catanrl-turn-search-2026-12-12/
+M="MCTS:ckpt={ckpt}:dets=1:pending=64:reuse=true:transpositions=true:groups=2"
+T="TURN:ckpt={ckpt}:preset"
+.venv/bin/python tools/search_cost.py --out OUT/mcts --positions 60 --boards 6 --single 8 \
+  "${M}:sims=256" "${M}:sims=1024" "${M}:sims=4096" "${M}:sims=8192"
+.venv/bin/python tools/search_cost.py --out OUT/turn --positions 60 --boards 6 --single 8 \
+  --mcts-from OUT/mcts/search_cost.json "${T}=light" "${T}=v53-fast" "${T}=v53" \
+  "${T}=pig:reply_plans=8:gap=0.15:samples=4:finalists=2:worlds=4"
+.venv/bin/python tools/search_cost.py --out OUT/play --positions 2 --single 0 --play 2 \
+  "${M}:sims=1024" "${T}=light"
+.venv/bin/python tools/clairo/search_stats.py --out OUT/clairo --positions 30 \
+  --ours OUT/turn/search_cost.json --ours-spec ":preset=v53"
+```)
 
 == Sampling noise at chance nodes
 
