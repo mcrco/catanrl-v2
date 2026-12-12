@@ -1,0 +1,76 @@
+{
+  "data": {
+    "heldout": 0.05,
+    "init": null,
+    "logs": "2p-m3"
+  },
+  "loss": {
+    "anchors": 0.25,
+    "belief": 1.0,
+    "card": 0.25,
+    "derived": 0.25,
+    "horizon": 5,
+    "im_belief": 1.0,
+    "im_policy": 0.5,
+    "im_value": 0.5,
+    "latent": 1.0,
+    "observer": 0.25,
+    "outcome_turns": 0.5,
+    "outcome_vp": 0.5,
+    "policy": 1.0,
+    "roll": 0.5,
+    "row": 0.2,
+    "steal": 0.25,
+    "value": 1.0,
+    "value_blend": 0.5
+  },
+  "model": {
+    "args": {
+      "attention": true,
+      "attention_heads": 4,
+      "attention_hidden": 24,
+      "belief_cards": 7,
+      "belief_hidden": 128,
+      "belief_resources": 24,
+      "chance_hidden": 64,
+      "effect_hidden": 32,
+      "event_hidden": 64,
+      "global_hidden": 96,
+      "head_hidden": 256,
+      "hidden": 192,
+      "layers": 2,
+      "memory": 64,
+      "observer_head_hidden": 64,
+      "outcome": true,
+      "post_layers": 1,
+      "predictor_layers": 2,
+      "readout_hidden": 96,
+      "relation_hidden": 8,
+      "seat_hidden": 96
+    }
+  },
+  "obs": {
+    "dice_state": false,
+    "level": "private"
+  },
+  "train": {
+    "amp": true,
+    "checkpoint_interval": 500,
+    "eval_batches": 20,
+    "eval_interval": 1000,
+    "final_learning_rate": 0.0001,
+    "gpu_memory_gb": 5.0,
+    "learning_rate": 0.0003,
+    "length": 32,
+    "log_interval": 100,
+    "max_grad_norm": 1.0,
+    "seed": 0,
+    "steps": 5000,
+    "streams": 16,
+    "target_momentum": 0.99,
+    "threads": 0,
+    "warmup": 500,
+    "weight_decay": 0.0001,
+    "workers": 4
+  }
+}
