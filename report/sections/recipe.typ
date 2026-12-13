@@ -653,15 +653,15 @@ python tools/modal_train.py launch configs/experiments/gen-base-h512-big.yaml --
 
 == Chance luck taken out of the returns
 
-=== Luck-corrected returns in PPO: built, run queued #chip("queued") <exp:recipe-luck>
+=== Luck-corrected returns in PPO, continued from `graph-m-2p-lr`'s epoch 8,000 #chip("running") <exp:recipe-luck>
 #meta(
   dates: "2026-12-12 –",
   owner: "Marco (\"incorporating dice luck subtraction into our ppo and then training another ppo run and comparing the policy compared to before\")",
   config: "configs/experiments/graph-m-2p-luck.yaml on branch wt/luck-baseline at 5b0d581 (engine 00d88d1), not merged; config hash e7880d0d92a751e4",
-  wandb: (),
+  wandb: (("graph-m-2p-luck-warm-main-46415110", "graph-m-2p-luck-warm/main"),),
   records: (),
 )
-#tldr[Built and tested on a branch, not run. At every dice roll, development card bought and robber theft between two of a seat's decisions, the critic values every outcome; the outcome that happened minus the odds-weighted average is that event's luck, and it is taken off the reward. With the weights of `2p-graph-m-1` the correction leaves 23 to 35% of the advantages' variance. It costs time: on the CPU a rollout takes 6 times as long and an epoch 1.65 times; the GPU cost is estimated at 1.5 to 1.65 times, not measured.]
+#tldr[*Running since 2026-12-13 04:11 PST.* Built and tested on a branch. At every dice roll, development card bought and robber theft between two of a seat's decisions, the critic values every outcome; the outcome that happened minus the odds-weighted average is that event's luck, and it is taken off the reward. With the weights of `2p-graph-m-1` the correction leaves 23 to 35% of the advantages' variance. It costs time: on the CPU a rollout takes 6 times as long and an epoch 1.65 times; the GPU cost is estimated at 1.5 to 1.65 times, not measured.]
 
 #lead[Question.] Does a PPO run whose returns have the chance luck removed (the method Clairo's author reports, @exp:deploy-clairo) learn a stronger policy per hour than `graph-m-2p-lr` (@exp:arch-graph-m-2p-lr)?
 
@@ -688,11 +688,19 @@ A learner decision has 0.6 chance events and 4.4 outcome rows on average; the ex
 
 #lead[Tests.] Odds sum to 1 and match an independent replay of the decks; luck averages zero under the engine's own draws; a hand-built case for sign and seat; a synthetic critic (same mean, variance ratio 0.08); the stored config hashes unchanged. Rerun on 2026-12-12: 32 pass (the two new files and the hash file). Two golden training tests (`adam-2p`, `muon-4p`) fail on the branch with and without the change; the cause is not found.
 
-*Next.* The run on the GPU after the leg (@exp:az-graph-m-audit-2) and the search timing (@exp:search-turn). Open, for Marco: the run's length, the full correction or half of it, and whether the baseline is rerun.
+#lead[The run] (`graph-m-2p-luck-warm`, config hash 46415110; Marco, 2026-12-13: "why don't we start training from an existing checkpoint?").
+- *Start.* The weights of `graph-m-2p-lr/main` at epoch 8,000 (1.06 billion decisions, 45.9% against fr3's raw policy on the select row), so the critic removes noise from the first epoch.
+- *Length.* 4,000 epochs (528 million decisions): the stretch the earlier run covered from epoch 8,000 to 12,000.
+- *Control.* The earlier run's own checkpoints over that stretch, on the same select row every 100 epochs (1,000 games, #sym.plus.minus 3 pp each): 44.7% at 10,000, 47.6% at 12,000.
+- *Differences besides the luck setting.* A fresh optimizer state, and a cosine learning rate from 0.00188 to 0.00127, the earlier run's values at the two ends of the stretch (close to its curve, not equal).
+- *First epochs.* 3,250 decisions a second against 6,092 without the correction (1.9 times slower; about 45 h for the run); 44% of the advantages' variance left; 0.58 chance events and 4.2 outcome rows a decision; 2.8% of targets outside 0 to 1; no truncated game.
+- *A first attempt from scratch* (`graph-m-2p-luck`, 8 epochs, stopped): 2,750 decisions a second and no variance removed, since an untrained critic sees no luck and early games are long.
+
+*Next.* Compare the select row with the earlier run's at equal decisions as checkpoints arrive; then the search timing (@exp:search-turn).
 
 #repro(```sh
-# on branch wt/luck-baseline (worktree ../catanrl-v2-luck); not launched
-PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True catanrl run configs/experiments/graph-m-2p-luck.yaml
+# on branch wt/luck-baseline (worktree ../catanrl-v2-luck)
+PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True catanrl run configs/experiments/graph-m-2p-luck-warm.yaml
 ```)
 
 == Mixed precision
