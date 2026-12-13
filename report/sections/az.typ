@@ -2308,15 +2308,15 @@ catanrl run az-2p-graph-m-uniform/main+1500-audit       # 600 iterations, then t
 catanrl run configs/experiments/audit-leg-vs-best.yaml  # the head to head, about 2.7 h
 ```)
 
-=== 1,000 more iterations on the same settings: `az-2p-graph-m-uniform/main+2500-audit` #chip("running") <exp:az-graph-m-audit-2>
+=== 1,000 more iterations on the same settings: `az-2p-graph-m-uniform/main+2500-audit` #chip("done") <exp:az-graph-m-audit-2>
 #meta(
-  dates: "2026-12-11 16:06 –",
+  dates: "2026-12-11 16:06 – 2026-12-13 03:52",
   owner: "Marco (2026-12-11: \"train for 1000 more iterations\")",
   config: "fork of az-2p-graph-m-uniform/main+1500-audit at iteration 2,400; config hash b7671bca",
   wandb: (("az-2p-graph-m-uniform-main-2500-audit-b7671bca", "az-2p-graph-m-uniform/main+2500-audit"),),
-  records: (),
+  records: ("37faf29419a061dd", "5691d5b38f8efae1"),
 )
-#tldr[The leg of @exp:az-graph-m-audit continued unchanged for 1,000 iterations, to iteration 3,400. That leg is the only one of six from `2p-graph-m-3` with a measured gain (52.98% head to head), and its policy had settled only 250 iterations before its end. Two rows at the end, run by the run itself: the standard row and the head to head against `2p-graph-m-3`. About 34.5 h with the card to itself; it stopped once on 2026-12-11 for lack of GPU memory and resumed 11 minutes later with the card to itself again; due about 03:45 PST on 2026-12-13.]
+#tldr[*No further gain.* The leg of @exp:az-graph-m-audit continued unchanged for 1,000 iterations, to iteration 3,400 (564,770 games in the line). The standard row gives 70.75% against 70.10% for `2p-graph-m-3` (paired p = 0.62) and 69.90% for the parent leg (p = 0.52). Head to head against `2p-graph-m-3` it wins 51.95% (1,039 of 2,000, p = 0.085), where the parent leg had 52.98%: the edge did not grow. 35.8 h in all.]
 
 *Question.* Does the gain grow with more of the same training?
 
@@ -2332,7 +2332,24 @@ catanrl run configs/experiments/audit-leg-vs-best.yaml  # the head to head, abou
 
 #lead[Stopped once: the card ran out of memory.] At iteration 2,528 (2026-12-11 20:52 PST) the run ended with a CUDA out-of-memory error. Another session's jobs had joined the card from 20:06 (a world-model training capped at 3.0 GB, a test run at 1.3 GB, three small processes); with the leg's 3.1 GB that is all 7.6 GB. The same jobs keep about 12 of the 16 CPU cores busy, and the leg's iterations had slowed from 109 s to about 205 s. A launcher (outside the repo) resumes the run from its last saved state, iteration 2,525, once 4.3 GB are free, and again after any further out-of-memory stop, at most six times. Nothing of the other session was touched. Told of the collision, it stopped its GPU training at 21:01 and keeps its jobs off the card while the leg runs; the launcher resumed the leg at 21:03 (11 minutes and three iterations lost), back at 106 s an iteration.
 
-*Next.* Read both rows. Registering a net as `2p-graph-m-4` is Marco's call.
+#lead[Result.]
+#figure(
+  btable(
+    columns: (1fr, auto, auto, auto),
+    align: (left, right, right, left),
+    header: ([Row, 2,000 held-out games], [This leg, iteration 3,400], [Parent leg, iteration 2,400], [Record]),
+    [Standard row against fr3's fair raw bot], [*70.75* #ci[68.7][72.7]], [69.90], [`37faf294`],
+    [Head to head against `2p-graph-m-3`, both searching], [*51.95* #ci[49.8][54.1]], [52.98], [`5691d5b3`],
+  ),
+  caption: [Both final rows of the leg. `2p-graph-m-3` has 70.10% on the standard row (`00823d23`).],
+) <tab:az-graph-m-audit-2>
+- *Standard row, paired by game.* Against `2p-graph-m-3`: 303 games only this leg won, 290 only the other (exact McNemar p = 0.62). Against the parent leg: 311 and 294 (p = 0.52).
+- *Head to head.* 54.5% from the first seat, 49.4% from the second. Not different from even at the 5% level (p = 0.085), and not above the parent's 52.98%.
+- *Training.* No truncated game; value loss 0.498 and policy entropy 0.66 at the end, where they started.
+
+*Reading.* A thousand more iterations of the same recipe moved neither row. The plateau of this line holds with the fixed targets too.
+
+*Next.* Registering a net as `2p-graph-m-4` is Marco's call; this leg's end is not better than its parent's. Marco's next experiment is the luck-corrected PPO run (@exp:recipe-luck).
 
 #repro(```sh
 catanrl fork az-2p-graph-m-uniform/main+1500-audit --as main+2500-audit --set train.iterations=3400 \
