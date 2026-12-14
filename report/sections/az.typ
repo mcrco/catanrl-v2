@@ -653,7 +653,7 @@ pytest tests/test_search_pipeline.py tests/test_alphazero.py tests/test_graph_ke
 - *A GPU simulator* is not supported by these numbers: the time goes to tree bookkeeping on one thread, not to stepping games.
 - *Limits.* 5 iterations and 8 epochs a cell; this box was measured with other processes on the CPU (load average 3.0 before the self-play benchmark); Modal's cores are 0.83× this box's on one thread; `graph-m` in self-play (@exp:az-graph-m) was not measured.
 
-*Next* (Claude's suggestions). Free trees on the worker threads, a small engine change that leaves results as they are: built, 1.22× (@exp:az-free-trees). Keep the board's sets as bit masks, a larger change that removes most allocations: built at Marco's request, 1.04× on the GPU (@exp:az-bitboard).
+*Next* (Claude's suggestions). Free trees on the worker threads, a small engine change that leaves results as they are: built, 1.22× (@exp:az-free-trees). Keep the board's sets as bit masks, a larger change that removes most allocations: built at Marco's request, 1.04× on the GPU (@exp:az-bitboard). Then the whole state in place: built, the CPU's share of an iteration falls from 90 s to 32 s (@exp:az-flat-state).
 
 #repro(```sh
 # from the wt/modal worktree
@@ -899,6 +899,83 @@ pytest engine/cppanatron/tests/python      # golden trajectories among them
 # self-play on the GPU, run once in a checkout of each engine
 python tools/eval_cache_check.py --config runs/az-2p-graph-m-uniform/main+1500/config.json \
   --ckpt runs/az-2p-graph-m-uniform/main+900/checkpoints/e001800.pt --cache-mb 256
+```)
+
+=== The engine's state in place: no allocation in a board copy #chip("done") <exp:az-flat-state>
+#meta(
+  dates: "2026-12-12 to 2026-12-13",
+  owner: "Marco (\"let's do 1\", after a look at Elliot Arledge's C and CUDA environments)",
+  config: "engine branch flat-state at e11f589 (from 5367621); branch wt/flat-state; merged into main on 2026-12-13 as engine 33f50a4",
+  wandb: (),
+  records: ("report/data/az-flat-state-b1-old.json", "report/data/az-flat-state-b1-flat.json"),
+)
+#tldr[Marco asked how Elliot Arledge's GPU environments (Counter-Strike 2, Minecraft, Craftax) get their speed and whether Catan could have the same. A CUDA engine would not pay here: the network, not the engine, limits PPO, and tree bookkeeping limits self-play. The part of his recipe that does apply is the state: one flat struct per game, no pointers, nothing allocated per step. The engine now keeps its state that way. A copy of a game was 7.7 KB in about a hundred heap blocks and is one block of 8 KB plus the list of legal actions. The games are the same, bit for bit. On yang (GTX 1080, i7-7700K) `graph-s` self-play goes from *120.5 to 104.8 s an iteration (1.15×)* and the card is now the limit (95% busy, from 83%); the CPU's own time in an iteration falls from *90 s to 32 s*, so with a card twice as fast the trace predicts 52 s against 91 s. Built on a branch; not merged, and the bots need a new tag to run from it.]
+
+*Question.* Does keeping the game's state in fixed arrays, as the fast C environments do, remove the CPU cost of search that @exp:az-hardware found?
+
+#lead[How his environments work] (read from his repositories on 2026-12-12; none of it run here).
+- *Three designs.* `craftax.cu` steps the game on the GPU, one thread an environment: 312M steps a second alone, about 30M with a small policy in the loop and 7 to 8M while training (RTX PRO 6000). `netherite` (Minecraft 1.7.10) steps its worlds on the CPU and uses the GPU for the ray-cast observation and the policy: 283,000 steps a second with the learner on (RTX 3090). `cs2.c`'s 945,000 frames a second are mostly its ray-traced 64×64 renderer.
+- *What they share.* Each environment is one flat struct with no pointers and no allocation per step, the same source for CPU and GPU; every optimisation is held to a bit-exact reference by a trajectory hash; the trainer is native, around a policy of a few hundred units.
+- *His own rule for placement:* small flat state goes on the GPU, large branching worlds step faster on CPU cores, and a CUDA rewrite is worth it only when stepping is over 60% of training time.
+- *For us.* Catan's state is small and would fit the GPU. But a `graph-m` PPO epoch is 96 to 98% network (@exp:az-hardware), and the engine alone already steps 300,000 decisions a second on yang's 8 threads against the 6,000 to 60,000 a second our trainers use. His numbers say the same from the other side: 312M steps a second become 7M once a small network learns from them.
+
+#lead[Change] (engine only; nothing under `src/catanrl` changes).
+- *Board.* Buildings, roads, the spots still open and every color's road networks were `std::map` and `std::set`; they are arrays and bit sets indexed by the map's node and edge slots. The map gained each node's neighbors and edges by slot.
+- *Game.* Seats, their pieces, the deck, the discards owed and the trade's answers were `std::vector`; they are fixed arrays with a length.
+- *Left as it was.* The list of legal actions is still a `std::vector` (an action can hold a list of cards), and the random generator is still the 2.5 KB Mersenne Twister, which the golden tests fix.
+- *Merged into main, 2026-12-13* (Marco: "merge the yang speedups into main"). Main's engine already held an earlier rewrite of the same code (@exp:az-bitboard), so the gain over main is smaller than over the old base. On this box, one thread, beside a training run: a search of 512 simulations in 64 games runs at 208,500 simulations a second against main's 141,500 (1.47 times); a copy of a game takes 123 ns against 307 ns; two-player self-play in the vector env is level (69,200 against 66,800 decisions a second, inside the #sym.plus.minus 5% spread). All 36 recorded games and main's golden games keep their digests. Main's bit-mask header `slots.hpp` is removed, the merged layout replaces it. The limits on a map are raised to 256 land nodes and 320 land edges, since main's golden six-player extension map has 216 and 306; a game is 8,208 bytes for it instead of 7,680.
+- *New limits.* As written on yang, before the merge raised the first two: a board plays on at most 192 land nodes and 256 land edges (a hexagon of radius 4 has 150 and 210; our largest map, a 30-tile blob, at most 122 and 151) and holds at most 48 road networks; a seat has at most 32 roads, 16 settlements and 16 cities, a deck at most 64 cards. Rules or maps past them are refused.
+
+#lead[The same games.]
+- *Template maps.* A new tool, `cppanatron_trajectory_hash`, hashes everything each step of a random game shows (state, legal actions, road networks, the copies played on from): 36 cells of players (2, 3, 4, 6), maps and rules (base, OpenHex's, the extension's bank and deck), 1.0M steps. The hashes are those of the engine before.
+- *Generated maps.* 408,000 steps of random games on blob, extension and hexagon maps through the Python API, both rule sets: the same.
+- *VecEnv.* Every array of 1,500 steps of four scenarios (self-play, against F, against R, mixed maps): the same.
+- *Self-play.* Both arms of the timing below sent the same 5,866,500 rows to the network in iteration 1 and had the same replay sizes after every iteration.
+- *Tests.* The engine's C++ suites and its 667 Python tests (the differential tests against Catanatron among them), this repo's fast tier (1,331 passed), and the board, search and hash runs under the address and undefined-behaviour sanitizers. A new test counts allocations: none in a board copy, one in a game copy.
+
+#lead[Result.]
+#figure(
+  btable(
+    columns: (1fr, auto, auto, auto),
+    align: (left, right, right, right),
+    header: ([], [Before], [In place], [Ratio]),
+    tgroup(4)[Search alone, a network that answers at once (`cppanatron_search_bench`, 2p)],
+    [Simulations a second, 1 thread], [72,500], [201,000], [2.8×],
+    [Simulations a second, 8 threads], [231,000], [439,000], [1.9×],
+    [A round of self-play's remove and search, 256 trees of 1,024, s], [1.79], [0.65], [2.8×],
+    [The same with tree reuse, s], [1.28], [0.49], [2.6×],
+    tgroup(4)[VecEnv, decisions a second in `step`, 8 threads],
+    [2p self-play], [300,800], [369,500], [1.23×],
+    [2p against F], [19,900], [61,000], [3.1×],
+    [4p mixed maps, self-play], [245,300], [296,400], [1.21×],
+    [4p mixed maps, against R], [168,200], [252,100], [1.50×],
+    tgroup(4)[`graph-s` self-play on yang, `tools/gpu_bench.py b1` (iterations 4 and 5)],
+    [Seconds an iteration], [120.5], [*104.8*], [1.15×],
+    [Leaves a second], [47,700], [55,200], [1.16×],
+    [GPU busy share], [83%], [95%], [],
+    [Main thread waiting for the GPU], [21%], [68%], [],
+    [CPU time in an iteration (the trace with an instant card), s], [90.5], [31.9], [2.8×],
+    [Predicted with a card 2× as fast, s], [90.8], [52.4], [1.7×],
+    [Predicted with a card 4.3× as fast (an L40S against a 2070 Super), s], [90.5], [32.0], [2.8×],
+  ),
+  caption: [The engine before (5367621) and with its state in place (e11f589) on yang: GTX 1080, i7-7700K, 8 threads. Search and VecEnv rows are medians of runs in the order old, new, new, old. The predictions replay each arm's recorded GPU calls with a faster device.],
+) <tab:az-flat-state>
+- *Self-play is now limited by the card.* Before, an iteration on yang needed 90 s of CPU whatever the card; now 32 s. On the GTX 1080 that buys 1.15×; the rest shows only with a faster card or a cheaper network.
+- *Against F the engine is 3× as fast:* F copies the game for every move it weighs.
+- *Where search time goes now* (`perf`, the search benchmark): 29% in the tree's own selection and backup, 6% copying games, 3.5% in `malloc`. The engine is no longer the place to look.
+
+#lead[Limits of the measurement.] One run of five iterations an arm, the old arm first, with another session's jobs on the CPU (load average 3 to 5 in both). Not measured: this box's RTX 2070 Super, `graph-m` self-play, PPO (whose collection was 2 to 4% of an epoch), evals and the deployed search.
+
+*Next.* Merge the engine branch and bump the submodule (Marco's call; tagged bots need a new tag). A CUDA engine stays unsupported by these numbers. If search in the learned model loses to search in the engine, an exact engine on the GPU under a GPU tree is the fallback, and this struct is what it would start from.
+
+#repro(```sh
+# engine, from engine/cppanatron: the gate and the benchmarks, each build in its own directory
+cmake -S . -B build/flat -DCMAKE_BUILD_TYPE=Release && cmake --build build/flat -j
+./build/flat/cppanatron_trajectory_hash 20 4000        # the same lines from both builds
+./build/flat/cppanatron_search_bench pool 2 64 2048 1  # then: pool 2 256 2048 8 | churn 2 256 1024 8 4 6 | reuse ...
+.venv/bin/python engine/cppanatron/tools/bench_vec_env.py --envs 1024 --steps 200 --threads 1 8
+env -u WANDB_API_KEY WANDB_MODE=disabled .venv/bin/python tools/gpu_bench.py b1 --iterations 5 --runs RUNS --out OUT
+.venv/bin/python tools/gpu_bench.py predict OUT/b1.trace.npz --speedup 2 --speedup 4.3
 ```)
 
 === Several self-play processes on one rented card, and what \$100 buys #chip("done") <exp:az-modal-scale>
@@ -2308,15 +2385,15 @@ catanrl run az-2p-graph-m-uniform/main+1500-audit       # 600 iterations, then t
 catanrl run configs/experiments/audit-leg-vs-best.yaml  # the head to head, about 2.7 h
 ```)
 
-=== 1,000 more iterations on the same settings: `az-2p-graph-m-uniform/main+2500-audit` #chip("running") <exp:az-graph-m-audit-2>
+=== 1,000 more iterations on the same settings: `az-2p-graph-m-uniform/main+2500-audit` #chip("done") <exp:az-graph-m-audit-2>
 #meta(
-  dates: "2026-12-11 16:06 –",
+  dates: "2026-12-11 16:06 – 2026-12-13 03:52",
   owner: "Marco (2026-12-11: \"train for 1000 more iterations\")",
   config: "fork of az-2p-graph-m-uniform/main+1500-audit at iteration 2,400; config hash b7671bca",
   wandb: (("az-2p-graph-m-uniform-main-2500-audit-b7671bca", "az-2p-graph-m-uniform/main+2500-audit"),),
-  records: (),
+  records: ("37faf29419a061dd", "5691d5b38f8efae1"),
 )
-#tldr[The leg of @exp:az-graph-m-audit continued unchanged for 1,000 iterations, to iteration 3,400. That leg is the only one of six from `2p-graph-m-3` with a measured gain (52.98% head to head), and its policy had settled only 250 iterations before its end. Two rows at the end, run by the run itself: the standard row and the head to head against `2p-graph-m-3`. About 34.5 h with the card to itself; it stopped once on 2026-12-11 for lack of GPU memory and resumed 11 minutes later with the card to itself again; due about 03:45 PST on 2026-12-13.]
+#tldr[*No further gain.* The leg of @exp:az-graph-m-audit continued unchanged for 1,000 iterations, to iteration 3,400 (564,770 games in the line). The standard row gives 70.75% against 70.10% for `2p-graph-m-3` (paired p = 0.62) and 69.90% for the parent leg (p = 0.52). Head to head against `2p-graph-m-3` it wins 51.95% (1,039 of 2,000, p = 0.085), where the parent leg had 52.98%: the edge did not grow. 35.8 h in all.]
 
 *Question.* Does the gain grow with more of the same training?
 
@@ -2332,7 +2409,24 @@ catanrl run configs/experiments/audit-leg-vs-best.yaml  # the head to head, abou
 
 #lead[Stopped once: the card ran out of memory.] At iteration 2,528 (2026-12-11 20:52 PST) the run ended with a CUDA out-of-memory error. Another session's jobs had joined the card from 20:06 (a world-model training capped at 3.0 GB, a test run at 1.3 GB, three small processes); with the leg's 3.1 GB that is all 7.6 GB. The same jobs keep about 12 of the 16 CPU cores busy, and the leg's iterations had slowed from 109 s to about 205 s. A launcher (outside the repo) resumes the run from its last saved state, iteration 2,525, once 4.3 GB are free, and again after any further out-of-memory stop, at most six times. Nothing of the other session was touched. Told of the collision, it stopped its GPU training at 21:01 and keeps its jobs off the card while the leg runs; the launcher resumed the leg at 21:03 (11 minutes and three iterations lost), back at 106 s an iteration.
 
-*Next.* Read both rows. Registering a net as `2p-graph-m-4` is Marco's call.
+#lead[Result.]
+#figure(
+  btable(
+    columns: (1fr, auto, auto, auto),
+    align: (left, right, right, left),
+    header: ([Row, 2,000 held-out games], [This leg, iteration 3,400], [Parent leg, iteration 2,400], [Record]),
+    [Standard row against fr3's fair raw bot], [*70.75* #ci[68.7][72.7]], [69.90], [`37faf294`],
+    [Head to head against `2p-graph-m-3`, both searching], [*51.95* #ci[49.8][54.1]], [52.98], [`5691d5b3`],
+  ),
+  caption: [Both final rows of the leg. `2p-graph-m-3` has 70.10% on the standard row (`00823d23`).],
+) <tab:az-graph-m-audit-2>
+- *Standard row, paired by game.* Against `2p-graph-m-3`: 303 games only this leg won, 290 only the other (exact McNemar p = 0.62). Against the parent leg: 311 and 294 (p = 0.52).
+- *Head to head.* 54.5% from the first seat, 49.4% from the second. Not different from even at the 5% level (p = 0.085), and not above the parent's 52.98%.
+- *Training.* No truncated game; value loss 0.498 and policy entropy 0.66 at the end, where they started.
+
+*Reading.* A thousand more iterations of the same recipe moved neither row. The plateau of this line holds with the fixed targets too.
+
+*Next.* Registering a net as `2p-graph-m-4` is Marco's call; this leg's end is not better than its parent's. Marco's next experiment is the luck-corrected PPO run (@exp:recipe-luck).
 
 #repro(```sh
 catanrl fork az-2p-graph-m-uniform/main+1500-audit --as main+2500-audit --set train.iterations=3400 \
