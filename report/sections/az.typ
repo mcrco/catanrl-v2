@@ -903,9 +903,9 @@ python tools/eval_cache_check.py --config runs/az-2p-graph-m-uniform/main+1500/c
 
 === The engine's state in place: no allocation in a board copy #chip("done") <exp:az-flat-state>
 #meta(
-  dates: "2026-12-12",
+  dates: "2026-12-12 to 2026-12-13",
   owner: "Marco (\"let's do 1\", after a look at Elliot Arledge's C and CUDA environments)",
-  config: "engine branch flat-state at e11f589 (from 5367621); branch wt/flat-state; not merged",
+  config: "engine branch flat-state at e11f589 (from 5367621); branch wt/flat-state; merged into main on 2026-12-13 as engine 33f50a4",
   wandb: (),
   records: ("report/data/az-flat-state-b1-old.json", "report/data/az-flat-state-b1-flat.json"),
 )
@@ -923,7 +923,8 @@ python tools/eval_cache_check.py --config runs/az-2p-graph-m-uniform/main+1500/c
 - *Board.* Buildings, roads, the spots still open and every color's road networks were `std::map` and `std::set`; they are arrays and bit sets indexed by the map's node and edge slots. The map gained each node's neighbors and edges by slot.
 - *Game.* Seats, their pieces, the deck, the discards owed and the trade's answers were `std::vector`; they are fixed arrays with a length.
 - *Left as it was.* The list of legal actions is still a `std::vector` (an action can hold a list of cards), and the random generator is still the 2.5 KB Mersenne Twister, which the golden tests fix.
-- *New limits.* A board plays on at most 192 land nodes and 256 land edges (a hexagon of radius 4 has 150 and 210; our largest map, a 30-tile blob, at most 122 and 151) and holds at most 48 road networks; a seat has at most 32 roads, 16 settlements and 16 cities, a deck at most 64 cards. Rules or maps past them are refused.
+- *Merged into main, 2026-12-13* (Marco: "merge the yang speedups into main"). Main's engine already held an earlier rewrite of the same code (@exp:az-bitboard), so the gain over main is smaller than over the old base. On this box, one thread, beside a training run: a search of 512 simulations in 64 games runs at 208,500 simulations a second against main's 141,500 (1.47 times); a copy of a game takes 123 ns against 307 ns; two-player self-play in the vector env is level (69,200 against 66,800 decisions a second, inside the #sym.plus.minus 5% spread). All 36 recorded games and main's golden games keep their digests. Main's bit-mask header `slots.hpp` is removed, the merged layout replaces it. The limits on a map are raised to 256 land nodes and 320 land edges, since main's golden six-player extension map has 216 and 306; a game is 8,208 bytes for it instead of 7,680.
+- *New limits.* As written on yang, before the merge raised the first two: a board plays on at most 192 land nodes and 256 land edges (a hexagon of radius 4 has 150 and 210; our largest map, a 30-tile blob, at most 122 and 151) and holds at most 48 road networks; a seat has at most 32 roads, 16 settlements and 16 cities, a deck at most 64 cards. Rules or maps past them are refused.
 
 #lead[The same games.]
 - *Template maps.* A new tool, `cppanatron_trajectory_hash`, hashes everything each step of a random game shows (state, legal actions, road networks, the copies played on from): 36 cells of players (2, 3, 4, 6), maps and rules (base, OpenHex's, the extension's bank and deck), 1.0M steps. The hashes are those of the engine before.
