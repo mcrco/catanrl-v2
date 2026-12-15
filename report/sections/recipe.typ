@@ -653,15 +653,15 @@ python tools/modal_train.py launch configs/experiments/gen-base-h512-big.yaml --
 
 == Chance luck taken out of the returns
 
-=== Luck-corrected returns in PPO, continued from `graph-m-2p-lr`'s epoch 8,000 #chip("running") <exp:recipe-luck>
+=== Luck-corrected returns in PPO, continued from `graph-m-2p-lr`'s epoch 8,000 #chip("done") <exp:recipe-luck>
 #meta(
-  dates: "2026-12-12 –",
+  dates: "2026-12-12 – 2026-12-15",
   owner: "Marco (\"incorporating dice luck subtraction into our ppo and then training another ppo run and comparing the policy compared to before\")",
   config: "configs/experiments/graph-m-2p-luck.yaml on branch wt/luck-baseline at 5b0d581 (engine 00d88d1), not merged; config hash e7880d0d92a751e4",
   wandb: (("graph-m-2p-luck-warm-main-46415110", "graph-m-2p-luck-warm/main"),),
   records: (),
 )
-#tldr[*Running since 2026-12-13 04:11 PST.* *At epoch 1,100 of 4,000 its select rows average 2.9 pp above the earlier run's at the same decision counts (48.6% against 45.8%).* Built and tested on a branch. At every dice roll, development card bought and robber theft between two of a seat's decisions, the critic values every outcome; the outcome that happened minus the odds-weighted average is that event's luck, and it is taken off the reward. With the weights of `2p-graph-m-1` the correction leaves 23 to 35% of the advantages' variance. It costs time: on the CPU a rollout takes 6 times as long and an epoch 1.65 times; the GPU cost is estimated at 1.5 to 1.65 times, not measured.]
+#tldr[*Done 2026-12-15 06:19 PST: after 4,000 epochs the luck-corrected net is level with `2p-graph-m-1`, which took 14,711 epochs from the same start.* Raw policy on the held-out boards, 5,000 games a row: 55.1% against fr3, 49.4% against `2p-graph-m-1`, 57.6% against the earlier run at equal decisions (epoch 12,000), 47.7% against `2p-graph-m-3`. An epoch is 1.76 times slower with the correction (37.5 s against 21.3 s), so the same strength came in about 42 h where the earlier run needed about 87 h. Built and tested on a branch. At every dice roll, development card bought and robber theft between two of a seat's decisions, the critic values every outcome; the outcome that happened minus the odds-weighted average is that event's luck, and it is taken off the reward. With the weights of `2p-graph-m-1` the correction leaves 23 to 35% of the advantages' variance. It costs time: on the CPU a rollout takes 6 times as long and an epoch 1.65 times; the GPU cost is estimated at 1.5 to 1.65 times, not measured.]
 
 #lead[Question.] Does a PPO run whose returns have the chance luck removed (the method Clairo's author reports, @exp:deploy-clairo) learn a stronger policy per hour than `graph-m-2p-lr` (@exp:arch-graph-m-2p-lr)?
 
@@ -697,7 +697,44 @@ A learner decision has 0.6 chance events and 4.4 outcome rows on average; the ex
 - *Epoch 1,100 of 4,000* (2026-12-13 15:10, 11.0 h in). The 11 select rows from epoch 100 to 1,100 average 48.6% against fr3's raw policy; the earlier run's 11 rows at the same decision counts (epochs 8,100 to 9,100) average 45.8%: +2.9 pp on 11,000 games a side (standard error 0.7 pp). At equal training time the lead is about the same: the earlier run covered 1,830 epochs in 11.0 h, and its rows from epoch 9,300 to 9,800 average 47.0% against 49.3% for this run's from 600 to 1,100. Speed is 3,620 decisions a second (1.7 times slower, about 40 h for the run), 37% of the advantages' variance is left, no game is truncated, value loss 0.500, entropy 0.096.
 - *A first attempt from scratch* (`graph-m-2p-luck`, 8 epochs, stopped): 2,750 decisions a second and no variance removed, since an untrained critic sees no luck and early games are long.
 
-*Next.* Compare the select row with the earlier run's at equal decisions as checkpoints arrive; then the search timing (@exp:search-turn).
+#lead[Result] (2026-12-15).
+- *Interruption.* The machine was rebooted at epoch 3,577 (2026-12-14 18:11, not by the run); resumed 2026-12-15 01:13 from the trainer state of epoch 3,500. `metrics.jsonl` holds epochs 3,501 to 3,577 twice (launch 0 and 1).
+- *Select rows* (raw policy against fr3's, 1,000 games each), averaged in blocks of five checkpoints, against the earlier run's rows at the same decision counts (its epoch 8,000 + N):
+#figure(
+  btable(
+    columns: (1fr, auto, auto),
+    align: (left, right, right),
+    header: ([Epochs], [Luck-corrected], [Earlier run]),
+    [100–500], [47.8%], [45.3%],
+    [600–1,000], [49.1%], [46.3%],
+    [1,100–1,500], [50.9%], [46.0%],
+    [1,600–2,000], [51.4%], [46.4%],
+    [2,100–2,500], [51.8%], [47.6%],
+    [2,600–3,000], [53.1%], [47.7%],
+    [3,100–3,500], [54.5%], [48.1%],
+    [3,600–4,000], [55.0%], [48.1%],
+    [All 40], [51.7%], [47.0%],
+  ),
+  caption: [Select rows of the luck-corrected run and of `graph-m-2p-lr` at equal decisions.],
+) <tab:recipe-luck-select>
+- *Held-out rows*, the final net's raw policy on `heldout-2p-fr`, 5,000 games each (#sym.plus.minus 1.4 pp):
+#figure(
+  btable(
+    columns: (1fr, auto, auto),
+    align: (left, right, right),
+    header: ([Opponent (raw policy)], [Luck net's score], [Record]),
+    [fr3], [55.11% #ci[53.73][56.48]], [`a5289db8`],
+    [`graph-m-2p-lr/main` at epoch 12,000 (equal decisions)], [57.62% #ci[56.24][58.98]], [`9d765f4b`],
+    [`2p-graph-m-1` (the earlier run's end, epoch 22,711)], [49.35% #ci[47.97][50.74]], [`a59fc2ae`],
+    [`2p-graph-m-3` (best-2p)], [47.72% #ci[46.34][49.11]], [`95936fae`],
+  ),
+  caption: [The final luck-corrected net against the reference nets.],
+) <tab:recipe-luck-final>
+- *Reading.* `2p-graph-m-1` scored 56.5% against fr3 on this suite; the luck net scores 55.1% and is level with it head to head. It reached that from epoch 8,000 in 4,000 epochs (0.53 billion decisions, about 42 h at 37.5 s an epoch); the earlier run needed 14,711 epochs (1.94 billion decisions, about 87 h at 21.3 s). `2p-graph-m-3`, which added 1,800 iterations of search training, is still ahead by 4.6 pp head to head.
+- *Health at the end.* No truncated game, value loss 0.50, entropy 0.08 to 0.10, 34 to 37% of the advantages' variance left, 3,700 decisions a second.
+- *One seed, one start.* The control is the earlier run's own course, not a second run with the fresh optimizer and no correction.
+
+*Next.* Faster luck rows and a faster update (branch `wt/luck-actions`), then Marco's call on continuing this run.
 
 #repro(```sh
 # on branch wt/luck-baseline (worktree ../catanrl-v2-luck)
