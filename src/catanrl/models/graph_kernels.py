@@ -252,10 +252,46 @@ class FusedGraph:
               for b, x in (("nodes", pre[0]), ("tiles", tiles), ("edges", pre[1]))]
         return torch.relu_(glob), us
 
+    def refresh(self, model) -> None:
+        """Fold ``model``'s weights of this moment again, in place of the copies made when this
+        was built (a trainer's weights move at every update; most of what the kernels read are
+        copies: transposed, stacked, folded or rounded). No kernel is built: the extension is
+        :func:`kernels_for`'s cached one, and the folding is some hundred small tensor
+        operations on the device (tools/luck_rows_bench.py times it)."""
+        self.__init__(model)
+
     @torch.inference_mode()
     def forward(self, obs: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        K = self.K
         obs = obs.float().contiguous()
+        nodes, tiles, edges, pooled, en, enc, overflow = self._trunk(obs)
+        logits, values = self._heads(obs, nodes, tiles, edges, pooled, None, en, enc)
+        return logits, values, overflow
+
+    @torch.inference_mode()
+    def value_only(self, obs: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """(values, overflow) without the policy head: the trunk, the pooling and the value head
+        (:meth:`_values`). The values are :meth:`forward`'s up to the last bits (the sigmoid
+        is torch's here, the assembling kernel's there)."""
+        obs = obs.float().contiguous()
+        _, _, _, pooled, _, _, overflow = self._trunk(obs)
+        return self._values(obs, pooled), overflow
+
+    def _values(self, obs: torch.Tensor, pooled: torch.Tensor) -> torch.Tensor:
+        """The value head alone, as the assembling kernel finishes it: ``present x
+        sigmoid(value logit + prior)`` per slot, the prior ``-log(max(seats, 2) - 1)``."""
+        B = obs.shape[0]
+        players = self._players(obs)
+        vin = torch.cat((pooled.unsqueeze(1).expand(-1, self.vP, -1), players[:, : self.vP]), -1)
+        vl = self._mlp(vin.reshape(B * self.vP, -1), self.value).reshape(B, self.vP)
+        start, width = self.spans["players"][0], self.spans["players"][1][-1]
+        present = obs[:, start: start + self.vP * width].reshape(B, self.vP, width)[..., self.present]
+        prior = -torch.log(present.sum(dim=1, keepdim=True).clamp_min(2.0) - 1.0)
+        return present * torch.sigmoid(vl + prior)
+
+    def _trunk(self, obs: torch.Tensor):
+        """The trunk on float32 contiguous rows: the final embeddings (nodes, tiles, edges), the
+        pooled state, the edges' end lists (the road head's) and the topology's overflow flag."""
+        K = self.K
         B, H, N, T, E = obs.shape[0], self.H, self.N, self.T, self.E
         (xn, xt, xe, vn, vt, ve, nn, nnc, ne, nec, nt, ntc, tn, tnc, en, enc, overflow) = K.topo(obs, self.layout)
         glob, us = self._first(obs, xn, xt, xe)
@@ -288,8 +324,7 @@ class FusedGraph:
                        valid, [None] * 3 if last else Z, zs, g, bt, eps, per_row)
         nodes, tiles, edges = x
         pooled = K.pool(nodes, tiles, edges, vn, vt, ve, glob, N, T, E)
-        logits, values = self._heads(obs, nodes, tiles, edges, pooled, None, en, enc)
-        return logits, values, overflow
+        return nodes, tiles, edges, pooled, en, enc, overflow
 
     def _players(self, obs: torch.Tensor) -> torch.Tensor:
         """The seat embeddings the heads read, [B, P, H]: the player projection of each slot."""
@@ -371,8 +406,30 @@ class FusedGraph16(FusedGraph):
 
     @torch.inference_mode()
     def forward(self, obs: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        K = self.K
         obs = obs.float().contiguous()
+        nodes, tiles, XR, pooled, en, enc, overflow = self._trunk16(obs)
+        logits, values = self._heads16(obs, nodes, tiles, XR, pooled, None, en, enc, overflow)
+        return logits, values, overflow
+
+    @torch.inference_mode()
+    def value_only(self, obs: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """(values, overflow) without the policy head, on the half trunk: the last layer writes
+        no half embeddings for the heads, and the pooling and the value head are float32 as in
+        :meth:`forward`. ``overflow`` flags a half GEMM's output that is not finite; a value
+        that is not is the caller's to check (:meth:`forward`'s assembling kernel is not run)."""
+        obs = obs.float().contiguous()
+        _, _, _, pooled, _, _, overflow = self._trunk16(obs, heads=False)
+        return self._values(obs, pooled), overflow
+
+    def exact_value_only(self, obs: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """The float32 :meth:`value_only` (:class:`FusedGraph`'s) of the same weights."""
+        return super().value_only(obs)
+
+    def _trunk16(self, obs: torch.Tensor, heads: bool = True):
+        """The trunk with its layers' GEMMs in half, on float32 contiguous rows: the heads' half
+        inputs (the nodes, the tiles and the road head's [edge | ...]; None without ``heads``),
+        the pooled state (float32), the edges' end lists and the overflow flag."""
+        K = self.K
         B, H, N, T, E = obs.shape[0], self.H, self.N, self.T, self.E
         (xn, xt, xe, vn, vt, ve, nn, nnc, ne, nec, nt, ntc, tn, tnc, en, enc, overflow) = K.topo(obs, self.layout)
         glob, us = self._first(obs, xn, xt, xe)
@@ -395,7 +452,7 @@ class FusedGraph16(FusedGraph):
                      [self.proj[b]["ln"][2] for b in types], valid, Z, zs, *norms(0), per_row, overflow)
         # The heads' half inputs, written by the last layer: the nodes, the tiles and the road
         # head's [edge | sum of its two ends].
-        nodes, tiles, XR = half(B * N, H), half(B * T, H), half(B * E, 2 * H)
+        nodes, tiles, XR = (half(B * N, H), half(B * T, H), half(B * E, 2 * H)) if heads else none
         for i, (L, L16) in enumerate(zip(self.layers, self.layers16)):
             K.gathers16([XN, XT, XE, XN, XN], [4 * H, 2 * H, 2 * H, 4 * H, 4 * H], [N, T, E, N, N],
                         [XN.narrow(1, H, H), XN.narrow(1, 2 * H, H), XN.narrow(1, 3 * H, H), XT.narrow(1, H, H),
@@ -410,8 +467,7 @@ class FusedGraph16(FusedGraph):
                 K.entities16(x, u, none, bias, none, [0] * 3, none, none, [0.0] * 3, valid, [nodes, tiles, XR],
                              [H, H, 2 * H], none, none, [0.0] * 3, per_row, overflow)
         pooled = K.pool(*x, vn, vt, ve, glob, N, T, E)
-        logits, values = self._heads16(obs, nodes, tiles, XR, pooled, None, en, enc, overflow)
-        return logits, values, overflow
+        return nodes, tiles, XR, pooled, en, enc, overflow
 
     def _heads16(self, obs, nodes, tiles, XR, pooled, players, en, enc, overflow) -> tuple[torch.Tensor, torch.Tensor]:
         """:meth:`_heads` on the half embeddings the last layer wrote: the nodes, the tiles and

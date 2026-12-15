@@ -78,6 +78,13 @@ docs/experiments-implementation.md are handled here:
   decision leads and the rollout values those positions too. More ``luck/*``: the moves,
   legal actions and rows per decision, the move luck's size and the variances with the chance
   luck alone.
+* ``train.luck_kernels`` (optional, with ``luck_baseline``; ``torch`` or unset: the luck rows on
+  the rollout's own module, bitwise as before the key) ``fused`` / ``fused16`` values the luck
+  rows with the search's CUDA kernels (:class:`catanrl.train.luck.LuckKernels`), folded from
+  the live weights before every rollout, value head only; every term of a luck then comes from
+  the kernels (byte-identical rows are counted, not skipped: they are about 1%). More
+  ``luck/*``: ``duplicate_share``, ``valued_rows_per_decision``, ``exact_steps``,
+  ``refresh_s``. CUDA only.
 """
 
 from __future__ import annotations
@@ -123,7 +130,7 @@ RUNNER_KEYS = frozenset({
 #: Keys of the ``train`` section that catanrl reads and PuffeRL does not.
 CATANRL_TRAIN_KEYS = frozenset({"algo", "lr_schedule", "kl_target", "lr_min", "lr_max", "log_interval",
                                 "muon_exclude", "muon_exclude_lr", "aux_coef", "freeze", "stop_epoch",
-                                "luck_baseline", "luck_fraction", "luck_moves"})
+                                "luck_baseline", "luck_fraction", "luck_moves", "luck_kernels"})
 
 
 def resolve_device(device: str) -> str:
@@ -765,6 +772,13 @@ def _train_ppo(variant, writer, cfg, seed, launch, env_cfg, train, runtime, stri
             check_policy_frozen(model, [spec.game for spec in plan.specs])
     device = resolve_device(runtime.get("device", "auto"))
     half = amp_dtype(train, device)  # float16's device check, before the VecEnv's threads start
+    luck_kernels = train.get("luck_kernels") or "torch"
+    if luck_kernels != "torch":  # refused before the VecEnv's threads start, and before the device is touched
+        from catanrl.train.luck import check_luck_kernels
+
+        if not train.get("luck_baseline", False):
+            raise ValueError("train.luck_kernels needs train.luck_baseline: true")
+        check_luck_kernels(model, luck_kernels, device)
     model.to(device)
 
     obs = cfg.get("obs") or {}
@@ -788,10 +802,21 @@ def _train_ppo(variant, writer, cfg, seed, launch, env_cfg, train, runtime, stri
         from catanrl.train.luck import LuckBaseline
 
         luck = LuckBaseline(vecenv.envs[0], horizon=int(train["bptt_horizon"]),
-                            chunk=int(train["max_minibatch_size"]), **({"moves": True} if luck_moves else {}))
+                            chunk=int(train["max_minibatch_size"]), **({"moves": True} if luck_moves else {}),
+                            **({"own_values": True, "count_duplicates": True} if luck_kernels != "torch" else {}))
+    kernels = None
+    if luck_kernels != "torch":
+        from catanrl.train.luck import LuckKernels
+
+        try:
+            kernels = LuckKernels(model, luck_kernels, device)
+        except BaseException:
+            vecenv.close()
+            raise
     policy = PufferPolicy(model, num_rows=vecenv.num_agents, compile=bool(runtime.get("compile", False)),
                           critic_gamma=critic_gamma, aux_coef=_aux_coef(train, model), amp_dtype=half,
-                          **({"luck": luck} if luck is not None else {}))
+                          **({"luck": luck} if luck is not None else {}),
+                          **({"luck_kernels": kernels} if kernels is not None else {}))
     config = puffer_config(train, runtime, rows=vecenv.num_agents, seed=rollout_seed,
                            data_dir=str(getattr(writer, "path", ".")), strict=strict, recurrent=policy.recurrent)
     stop_epoch = train.get("stop_epoch")

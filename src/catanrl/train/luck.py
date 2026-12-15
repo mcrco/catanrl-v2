@@ -124,6 +124,54 @@ What it does not cover, and costs:
   actions' afterstate rows (``luck/move_rows_per_decision``), several times
   the chance rows; ``luck_fraction`` does not thin them;
 * a recurrent network is refused, as for the chance luck.
+
+The luck rows on the search's kernels (``train.luck_kernels``)
+--------------------------------------------------------------
+
+The luck rows are inference only, several per decision, and by default (``torch``) run through
+the rollout's own module. ``fused`` / ``fused16`` value them with the search's CUDA kernels
+instead (:class:`~catanrl.models.graph_kernels.FusedGraph` / ``FusedGraph16``, the same
+network from the same weights; float32 up to summation order, or with its layers' GEMMs in
+half precision): :class:`LuckKernels`.
+
+* **The weights of the moment.** The kernels read copies of the weights (transposed, stacked,
+  folded, rounded), and every update moves the weights, so :meth:`LuckKernels.refresh` folds
+  them again before each rollout (``PufferPolicy.begin_rollout``). The compiled extension is
+  cached per width: nothing is built or compiled again (``luck/refresh_s``).
+* **One evaluator per luck term.** A luck is unbiased with any value function as long as the
+  outcome that happened and the mean it is held against are valued by the same one. The
+  kernels' values are not the module's bits (and in half not its float32), so with them no
+  term of a luck may come from the rollout's stored values. The chance luck never did (the
+  outcome that happened has a row of its own among the event's). The move luck did: an action
+  that led straight to the step's decision took that decision's stored value as its
+  afterstate. With ``own_values`` (set with the kernels) the baseline values that decision's
+  row with the luck evaluator too, and is not handed the stored values at all. The values in
+  the residuals around the luck (``reward + V' - V``) stay the rollout's: they are not part
+  of a luck term, so the mean is untouched; the two evaluators' difference only leaves a
+  little of the variance the same evaluator would have removed
+  (tools/luck_rows_bench.py measures it).
+* **A half past its range.** ``fused16`` flags a forward in which a half was not finite. The
+  whole rollout step (its chance rows, move rows and decision rows) is then valued again with
+  the float32 kernels, so that no event mixes the two (``luck/exact_steps``).
+* **Value only.** The luck reads no logits: the kernels' forward stops at the value head
+  (``FusedGraph.value_only``).
+* **Identical rows.** The engine already merges the outcomes of one event that leave the
+  same position (a roll that pays nobody and another such roll are one row with their odds
+  added), so byte-identical luck rows are rare: on a rollout of graph-m-2p-luck-warm's epoch
+  3,500 (tools/luck_rows_bench.py on the CPU, 2026-12-15) 0 of 4,726 chance rows, and with
+  ``luck_moves`` 123 of 10,890 chance and move rows (1.1%). Valuing each distinct row once
+  would save that share at most, so the trainer does not do it; it only counts them
+  (``count_duplicates``, set with the kernels: a 64-bit hash of every valued row's bits on
+  the device, :func:`row_hashes`) and logs ``luck/duplicate_share``, the share of the live
+  luck rows whose hash another row of the same forward call had. Should the share ever be
+  large, ``LuckBaseline(dedup=True)`` values each distinct row once, exactly:
+  :func:`distinct_rows` groups by the hash and then compares each row bitwise with its
+  group's first row (a collision costs a forward, never a value), and every row takes its
+  group's value.
+
+Refused: a CPU device (the kernels are CUDA's), a recurrent network, a seat-set network, and
+what ``FusedGraph`` refuses (a split or aux-headed network, a width that is not a multiple of
+32): :func:`check_luck_kernels`.
 """
 
 from __future__ import annotations
@@ -189,6 +237,201 @@ def position_values(policy: Any, device: torch.device, observations: np.ndarray,
     return values, int(live.size), single
 
 
+#: Rows hashed at a time by :func:`distinct_rows` (an int64 temporary of rows x width).
+HASH_ROWS = 4096
+_HASH_WEIGHTS: dict[tuple[str, int], torch.Tensor] = {}
+
+
+def _hash_weights(width: int, device: torch.device) -> torch.Tensor:
+    """Fixed odd int64 multipliers per column (a generator of their own: no global RNG is drawn)."""
+    key = (str(device), int(width))
+    if key not in _HASH_WEIGHTS:
+        generator = torch.Generator().manual_seed(0x1F0C)
+        weights = torch.randint(-2**62, 2**62, (width,), generator=generator, dtype=torch.int64) * 2 + 1
+        _HASH_WEIGHTS[key] = weights.to(device)
+    return _HASH_WEIGHTS[key]
+
+
+def row_hashes(rows: torch.Tensor) -> torch.Tensor:
+    """A 64-bit hash [N] of each float32 row's bits (wrapping int64 arithmetic)."""
+    bits = rows.contiguous().view(torch.int32)
+    weights = _hash_weights(rows.shape[1], rows.device)
+    if not rows.shape[0]:
+        return torch.zeros(0, dtype=torch.int64, device=rows.device)
+    return torch.cat([(bits[at: at + HASH_ROWS].to(torch.int64) * weights).sum(dim=1)
+                      for at in range(0, rows.shape[0], HASH_ROWS)])
+
+
+def distinct_rows(rows: torch.Tensor, hashes: torch.Tensor | None = None) -> tuple[torch.Tensor, torch.Tensor]:
+    """The byte-identical rows of ``rows`` [N, D] (float32): ``(first [U], group [N])`` with
+    ``rows[first[group[i]]]`` bit for bit ``rows[i]``, ``first`` the index of a group's first
+    row. Rows are grouped by a 64-bit hash of their bits (:func:`row_hashes`; ``hashes``: any
+    int64 [N] in its place) and then compared bitwise with their group's first row; a row
+    that differs from it (a hash collision) becomes a group of its own, so the grouping is
+    exact whatever the hash does."""
+    if rows.dtype != torch.float32 or rows.dim() != 2:
+        raise ValueError("distinct_rows reads float32 rows [N, D]")
+    count = rows.shape[0]
+    if not count:
+        empty = torch.zeros(0, dtype=torch.int64, device=rows.device)
+        return empty, empty
+    bits = rows.contiguous().view(torch.int32)
+    _, group = torch.unique(row_hashes(rows) if hashes is None else hashes, return_inverse=True)
+    index = torch.arange(count, device=rows.device)
+    groups = int(group.max()) + 1
+    first = torch.full((groups,), count, dtype=torch.int64, device=rows.device)
+    first.scatter_reduce_(0, group, index, reduce="amin")
+    same = (bits == bits[first[group]]).all(dim=1)
+    if not bool(same.all()):  # a collision: those rows stand alone
+        alone = torch.nonzero(~same).squeeze(1)
+        group = group.clone()
+        group[alone] = groups + torch.arange(alone.numel(), device=rows.device)
+        first = torch.cat((first, alone))
+    return first, group
+
+
+def distinct_position_values(policy: Any, device: torch.device, observations: np.ndarray, observer: np.ndarray,
+                             winner: np.ndarray, max_players: int, chunk: int
+                             ) -> tuple[np.ndarray, int, int, int]:
+    """:func:`position_values` with each byte-identical live row valued once
+    (:func:`distinct_rows`): the values, the live rows, those with a single legal action, and
+    the rows the critic valued."""
+    rows = int(observer.shape[0])
+    values = np.zeros((rows, max_players), dtype=np.float64)
+    won = np.flatnonzero((observer < 0) & (winner >= 0))
+    values[won, winner[won]] = 1.0
+    live = np.flatnonzero(observer >= 0)
+    single = valued = 0
+    if live.size:
+        model = policy.model
+        lo, hi = model.mask_offset, model.mask_offset + model.num_actions
+        with warnings.catch_warnings():  # a read-only view (valid until the next env step), only read
+            warnings.simplefilter("ignore", UserWarning)
+            observations = torch.from_numpy(observations)
+        obs = (observations if live.size == rows else observations[torch.from_numpy(live)]).to(device)
+        single = int((obs[:, lo:hi].sum(dim=1) == 1).sum())
+        first, group = distinct_rows(obs)
+        valued = int(first.numel())
+        probs, present = [], []
+        for at in range(0, valued, chunk):
+            p, here = policy.outcome_values(obs[first[at: at + chunk]])
+            probs.append(p)
+            present.append(here)
+        probs, present = torch.cat(probs)[group], torch.cat(present)[group]
+        values[live] = seat_values(probs.cpu().numpy(), present.cpu().numpy(), observer[live])
+    return values, int(live.size), single, valued
+
+
+class _Hashed:
+    """A critic whose valued rows are hashed (:func:`row_hashes`): :meth:`distinct` is how
+    many different hashes its calls saw (64 bits: two different rows with one hash are not
+    to be expected in a run)."""
+
+    def __init__(self, policy: Any) -> None:
+        self.policy, self.model, self.hashes = policy, policy.model, []
+
+    def outcome_values(self, observations: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        self.hashes.append(row_hashes(observations))
+        return self.policy.outcome_values(observations)
+
+    def distinct(self) -> int:
+        return int(torch.unique(torch.cat(self.hashes)).numel()) if self.hashes else 0
+
+
+def check_luck_kernels(model: Any, kernels: str, device: Any) -> None:
+    """Refuse what ``train.luck_kernels: fused / fused16`` cannot run, before anything touches
+    the device: a device that is not CUDA, a recurrent network, a seat-set network, and the
+    networks :class:`~catanrl.models.graph_kernels.FusedGraph` refuses."""
+    if kernels not in ("fused", "fused16"):
+        raise ValueError(f"train.luck_kernels is torch, fused or fused16, not {kernels!r}")
+    if getattr(model, "recurrent", False):
+        raise ValueError(f"train.luck_kernels: {kernels} needs a feed-forward network (the luck baseline refuses "
+                         "a recurrent one: each chance outcome would need its memory)")
+    if torch.device(device).type != "cuda":
+        raise ValueError(f"train.luck_kernels: {kernels} runs on CUDA (the fused kernels are CUDA's), not on "
+                         f"{torch.device(device).type}: set runtime.device: cuda or train.luck_kernels: torch")
+    spec = getattr(model, "spec", {})
+    if spec.get("class") == "seat":
+        raise ValueError(f"train.luck_kernels: {kernels} is not built for a seat-set network (model class seat: "
+                         "no value-only forward on catanrl.models.seat_kernels): use train.luck_kernels: torch")
+    if spec.get("class") != "graph" or not getattr(model, "shared", False) or getattr(model, "aux", False):
+        raise ValueError(f"train.luck_kernels: {kernels} runs shared-trunk graph networks without an aux head "
+                         f"(model class {spec.get('class')!r}, shared {bool(getattr(model, 'shared', False))}, "
+                         f"aux {bool(getattr(model, 'aux', False))}): use train.luck_kernels: torch")
+    hidden = int(model.backbone.hidden)
+    if hidden < 32 or hidden % 32:
+        raise ValueError(f"train.luck_kernels: {kernels} needs a trunk width that is a multiple of 32 (the graph "
+                         f"kernels'), not {hidden}: use train.luck_kernels: torch")
+    if int(model.value_head.num_players) != int(model.num_players):
+        raise ValueError(f"train.luck_kernels: {kernels} needs a value slot per seat")
+
+
+class LuckKernels:
+    """``train.luck_kernels``: the luck rows' values on the fused kernels.
+
+    ``kernels(observations)`` is :meth:`PufferPolicy.outcome_values`' pair for rows on the
+    device: per-slot win probabilities [N, P] (zero for absent seats) and the seats present
+    [N, P]. :meth:`refresh` folds the model's weights of the moment (call it before every
+    rollout: the trainer's ``begin_rollout`` does). ``value_only`` (default) stops the forward
+    at the value head.
+
+    ``fused16``: a forward that flags a half overflow sets :attr:`overflowed`; its values are
+    not to be used. :class:`LuckBaseline` then values the whole step again after
+    ``begin_step(exact=True)`` (the float32 kernels on the same weights), so one step's luck
+    never mixes the two. A topology the kernels cannot hold (a node with more than three
+    edges) raises, as does a value that is not finite in float32.
+    """
+
+    def __init__(self, model: Any, kernels: str, device: Any, *, value_only: bool = True) -> None:
+        check_luck_kernels(model, kernels, device)
+        from catanrl.models.graph_kernels import fused_forward
+
+        self.model = model
+        self.kernels = kernels
+        self.value_only = bool(value_only)
+        self.net = fused_forward(model, kernels)
+        self.exact = False
+        self.overflowed = False
+        self.refresh_s = 0.0
+        self.refreshes = 0
+
+    def refresh(self) -> None:
+        """The kernels' weights again from the model's (no build; timed with the device idle)."""
+        torch.cuda.synchronize()
+        start = time.perf_counter()
+        self.net.refresh(self.model)
+        torch.cuda.synchronize()
+        self.refresh_s += time.perf_counter() - start
+        self.refreshes += 1
+
+    def begin_step(self, exact: bool = False) -> None:
+        """Start a rollout step's luck rows: half precision (``fused16``) unless ``exact``."""
+        self.exact = bool(exact)
+        self.overflowed = False
+
+    def __call__(self, observations: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        net = self.net
+        half = self.kernels == "fused16" and not self.exact
+        if self.value_only:
+            run = net.value_only if half or self.kernels == "fused" else net.exact_value_only
+            values, overflow = run(observations)
+        else:
+            run = net.forward if half or self.kernels == "fused" else net.exact
+            _, values, overflow = run(observations)
+        flag = int(overflow)
+        if flag & 1:
+            raise RuntimeError("train.luck_kernels: a luck row's board has a node with more than three neighbours, "
+                               "edges or tiles, which the fused kernels cannot hold (use train.luck_kernels: torch)")
+        if flag & 2 or not bool(torch.isfinite(values).all()):
+            if not half:
+                raise RuntimeError("train.luck_kernels: the float32 kernels' values are not finite")
+            self.overflowed = True
+        start, width = net.spans["players"][0], net.spans["players"][1][-1]
+        rows = observations.shape[0]
+        present = observations[:, start: start + net.P * width].reshape(rows, net.P, width)[..., net.present]
+        return values, present
+
+
 def move_luck(alt_values: np.ndarray, policy_probability: np.ndarray, alt_move: np.ndarray, alt_actual: np.ndarray,
               move_seat: np.ndarray) -> np.ndarray:
     """Move luck [moves, P] for each seat from the alternatives' afterstate values [alts, P]
@@ -221,14 +464,37 @@ class LuckBaseline:
     luck of the other seats' sampled actions: :meth:`observe` then needs the step's logits
     (the mover's distribution for the next transition) and values (the afterstate of an
     action that led straight to this step's decision).
+
+    ``own_values`` (``train.luck_kernels`` fused / fused16): the luck rows' evaluator
+    (``policy.outcome_values``) is not the function behind the rollout's stored values, so no
+    luck term may read those: :meth:`observe` then takes the step's observations in place of
+    its values and the afterstate of an action that led straight to the step's decision is
+    that decision's row valued by ``policy.outcome_values``, like every other term of the
+    move's luck. ``count_duplicates``: the valued rows are hashed and the rows whose hash
+    another row of the same call had are counted (``luck/duplicate_share``); ``dedup``:
+    byte-identical luck rows are valued once (:func:`distinct_position_values`; the share is
+    then exact). A ``policy`` with a ``luck_kernels`` attribute
+    (:class:`LuckKernels`) whose half forward overflowed has the whole step valued again in
+    float32.
     """
 
-    def __init__(self, env: Any, *, horizon: int, chunk: int = 2048, moves: bool = False) -> None:
+    #: The counters a step valued twice (a half overflow) must not count twice.
+    COUNTERS = ("rows", "events", "single_action", "live_rows", "ended", "move_count", "move_alternatives",
+                "move_rows", "move_mass_error", "move_live_rows", "valued_rows", "distinct_rows",
+                "decision_rows")
+
+    def __init__(self, env: Any, *, horizon: int, chunk: int = 2048, moves: bool = False,
+                 own_values: bool = False, dedup: bool = False, count_duplicates: bool = False) -> None:
         if not getattr(env.vec, "chance_outcomes", False):
             raise ValueError("the luck baseline needs a VecEnv that records chance events (luck=True)")
         if moves and not getattr(env.vec, "move_outcomes", False):
             raise ValueError("the move luck needs a VecEnv that records moves (luck_moves=True)")
         self.moves = bool(moves)
+        self.own_values = bool(own_values)
+        self.dedup = bool(dedup)
+        self.count_duplicates = bool(count_duplicates) and not self.dedup  # dedup counts them itself
+        #: Whether the luck rows go through :meth:`_position_values` (anything but the plain path).
+        self.counted = self.own_values or self.dedup or self.count_duplicates
         self.env = env
         self.max_players = int(env.max_players)
         self.num_envs = int(env.num_games)
@@ -258,6 +524,11 @@ class LuckBaseline:
         self.move_rows = 0
         self.move_forward_s = 0.0
         self.move_mass_error = 0.0
+        self.move_live_rows = 0  # counted: the move rows that are live positions
+        self.valued_rows = 0     # ... the luck rows the critic valued (dedup: the distinct ones)
+        self.distinct_rows = 0   # ... the luck rows no earlier row of their forward call equals
+        self.decision_rows = 0   # own_values: decision rows valued for the move luck
+        self.exact_steps = 0     # steps valued again in float32 (a half overflow)
 
     def begin(self) -> None:
         """Start an epoch's rollout: the next :meth:`observe` is step 0."""
@@ -268,26 +539,96 @@ class LuckBaseline:
             self._policy = None
 
     def observe(self, policy: Any, device: torch.device, logits: torch.Tensor | None = None,
-                values: torch.Tensor | None = None) -> None:
+                values: torch.Tensor | None = None, observations: torch.Tensor | None = None) -> None:
         """Value the last env step's chance outcomes (and, with ``moves``, the afterstates of
         the legal actions of the decision it applied) with ``policy`` and store the rows'
         luck at this rollout step. ``logits`` [rows, actions] and ``values`` [rows] are this
-        step's, as ``forward_eval`` returns them (``moves`` only).
+        step's, as ``forward_eval`` returns them (``moves`` only). With ``own_values`` the
+        step's ``observations`` [rows, D] come in place of ``values``, which are refused.
 
         Step 0's transition comes from the previous epoch's last step: no advantage of this
         epoch reads it (and the weights have changed since), so it is not valued."""
         if self.step >= self.horizon:
             raise RuntimeError("more rollout steps than the horizon: LuckBaseline.begin was not called")
         step, self.step = self.step, self.step + 1
-        if self.moves and (logits is None or values is None):
+        if self.own_values:
+            if values is not None:
+                raise ValueError("own_values: the luck is not to read the rollout's stored values (pass the step's "
+                                 "observations instead)")
+            if self.moves and (logits is None or observations is None):
+                raise ValueError("the move luck with own_values needs the step's logits and observations")
+        elif self.moves and (logits is None or values is None):
             raise ValueError("the move luck needs the step's logits and values")
         if step > 0:
-            means = self._observe_chance(policy, device, step)
-            if self.moves:
-                self._observe_moves(policy, device, step, means, values)
+            kernels = getattr(policy, "luck_kernels", None)
+            if kernels is None:
+                self._observe_step(policy, device, step, values, observations)
+            else:
+                counters = {name: np.copy(getattr(self, name)) if name == "events" else getattr(self, name)
+                            for name in self.COUNTERS}
+                kernels.begin_step()
+                self._observe_step(policy, device, step, values, observations)
+                if kernels.overflowed:  # a half past its range: the whole step again, in float32
+                    for name, value in counters.items():
+                        setattr(self, name, value)
+                    self.luck[:, step] = 0.0
+                    if self.moves:
+                        self.move_luck[:, step] = 0.0
+                    kernels.begin_step(exact=True)
+                    self._observe_step(policy, device, step, values, observations)
+                    kernels.begin_step()
+                    self.exact_steps += 1
         if self.moves:
             # what the next env step's actions are sampled from (pufferlib.pytorch.sample_logits)
             self._policy = torch.softmax(logits.detach().double(), dim=1)
+
+    def _observe_step(self, policy: Any, device: torch.device, step: int, values: torch.Tensor | None,
+                      observations: torch.Tensor | None) -> None:
+        means = self._observe_chance(policy, device, step)
+        if self.moves:
+            self._observe_moves(policy, device, step, means, values, observations)
+
+    def _position_values(self, policy: Any, device: torch.device, rows: Any) -> tuple[np.ndarray, int, int]:
+        """counted: the per-seat values of engine rows (``chance_rows()`` / ``move_rows()``),
+        their live rows and those with a single legal action."""
+        if not self.dedup:
+            critic = _Hashed(policy) if self.count_duplicates else policy
+            values, live, single = position_values(critic, device, rows["observations"], rows["observer"],
+                                                   rows["winner"], self.max_players, self.chunk)
+            self.valued_rows += live
+            self.distinct_rows += critic.distinct() if self.count_duplicates else live
+            return values, live, single
+        values, live, single, valued = distinct_position_values(
+            policy, device, rows["observations"], rows["observer"], rows["winner"], self.max_players, self.chunk)
+        self.valued_rows += valued
+        self.distinct_rows += valued
+        return values, live, single
+
+    def _decision_values(self, policy: Any, observations: torch.Tensor, envs: np.ndarray) -> np.ndarray:
+        """own_values: the per-seat values [len(envs), P] of this step's decision in each of
+        ``envs``, from its acting row valued by the luck evaluator (``policy.outcome_values``)."""
+        players = self.max_players
+        if observations.shape[0] != self.num_envs * players:
+            raise ValueError("the step's observations are every row of the rollout")
+        model = policy.model
+        distinct, back = np.unique(envs, return_inverse=True)
+        index = torch.from_numpy(distinct.astype(np.int64)).to(observations.device)
+        acting = (observations[:, model.mask_offset + model.noop] == 0).reshape(self.num_envs, players)[index]
+        if not bool((acting.sum(dim=1) == 1).all()):
+            raise RuntimeError("an action recorded as leading straight to this step's decision, in an env "
+                               "without exactly one acting row")
+        seat = acting.int().argmax(dim=1)
+        rows = index * players + seat
+        probs, present = [], []
+        for at in range(0, rows.numel(), self.chunk):
+            p, here = policy.outcome_values(observations[rows[at: at + self.chunk]])
+            probs.append(p.cpu().numpy())
+            present.append(here.cpu().numpy())
+        self.decision_rows += int(rows.numel())
+        self.valued_rows += int(rows.numel())
+        self.distinct_rows += int(rows.numel())  # one row per env: no two alike
+        values = seat_values(np.concatenate(probs), np.concatenate(present), seat.cpu().numpy().astype(np.int64))
+        return values[back]
 
     def _observe_chance(self, policy: Any, device: torch.device, step: int) -> np.ndarray | None:
         """The chance luck of the transition into ``step``; with ``moves`` also every event's
@@ -303,8 +644,11 @@ class LuckBaseline:
         self.gather_s += time.perf_counter() - start
 
         start = time.perf_counter()
-        values, live, single = position_values(policy, device, chance["observations"], observer, chance["winner"],
-                                               self.max_players, self.chunk)
+        if self.counted:
+            values, live, single = self._position_values(policy, device, chance)
+        else:
+            values, live, single = position_values(policy, device, chance["observations"], observer,
+                                                   chance["winner"], self.max_players, self.chunk)
         self.forward_s += time.perf_counter() - start
 
         start = time.perf_counter()
@@ -323,7 +667,7 @@ class LuckBaseline:
         return means
 
     def _observe_moves(self, policy: Any, device: torch.device, step: int, event_means: np.ndarray | None,
-                       step_values: torch.Tensor) -> None:
+                       step_values: torch.Tensor | None, observations: torch.Tensor | None = None) -> None:
         """The move luck of the transition into ``step``, added to the rows of the seats that
         did not move."""
         start = time.perf_counter()
@@ -335,22 +679,33 @@ class LuckBaseline:
         self.gather_s += time.perf_counter() - start
 
         start = time.perf_counter()
-        values, _, _ = position_values(policy, device, moved["observations"], moved["observer"], moved["winner"],
-                                       self.max_players, self.chunk)
+        alt_move, source = moved["alt_move"], moved["alt_source"]
+        alt_env = moved["move_env"][alt_move]
+        decision = np.flatnonzero(source == -2)  # the action played led straight to this step's decision
+        decided = None
+        if self.counted:
+            values, live, _ = self._position_values(policy, device, moved)
+            self.move_live_rows += live
+            if self.own_values and decision.size:  # that decision, by the evaluator of the other afterstates
+                decided = self._decision_values(policy, observations, alt_env[decision])
+        else:
+            values, _, _ = position_values(policy, device, moved["observations"], moved["observer"],
+                                           moved["winner"], self.max_players, self.chunk)
         spent = time.perf_counter() - start
         self.forward_s += spent
         self.move_forward_s += spent
 
         start = time.perf_counter()
-        alt_move, source = moved["alt_move"], moved["alt_source"]
-        alt_env = moved["move_env"][alt_move]
         afterstate = np.zeros((alt_move.shape[0], self.max_players), dtype=np.float64)
         np.add.at(afterstate, moved["alternative"], values * moved["probability"][:, None])
         node = np.flatnonzero(source >= 0)  # the action played led to a recorded chance event: its mean
         if node.size:
             afterstate[node] = event_means[source[node]]
-        decision = np.flatnonzero(source == -2)  # ... or straight to this step's decision: its stored values
-        if decision.size:
+        if decided is not None:
+            afterstate[decision] = decided
+        elif decision.size:  # ... or straight to this step's decision: its stored values
+            if self.own_values:
+                raise RuntimeError("own_values: a decision's afterstate without the luck evaluator's value")
             now = step_values.detach().double().cpu().numpy().reshape(self.num_envs, self.max_players)
             afterstate[decision] = now[alt_env[decision]]
         mover = torch.from_numpy((alt_env * self.max_players + moved["move_seat"][alt_move]).astype(np.int64))
@@ -397,5 +752,11 @@ class LuckBaseline:
                 "move_engine_thread_s": engine_s,
                 "move_mass_error": self.move_mass_error,
             })
+        if self.counted:
+            live = self.live_rows + self.move_live_rows + self.decision_rows
+            out.update({"valued_rows_per_decision": self.valued_rows / decisions,
+                        "exact_steps": float(self.exact_steps)})
+            if self.dedup or self.count_duplicates:
+                out["duplicate_share"] = 1.0 - self.distinct_rows / live if live else 0.0
         self._reset_stats()
         return out

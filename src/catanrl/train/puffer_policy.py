@@ -66,6 +66,12 @@ the aux head's error per hidden feature (:meth:`PufferPolicy.pop_aux`).
   With ``train.luck_moves`` the baseline also reads the step's logits and
   values: the afterstates of the legal actions of every decision are valued
   the same way, and the seats that did not move lose the move's luck.
+  With ``luck_kernels`` (a :class:`~catanrl.train.luck.LuckKernels`;
+  ``train.luck_kernels`` fused / fused16) :meth:`PufferPolicy.outcome_values`
+  is the fused kernels' value forward, folded from the weights again at every
+  ``begin_rollout``, and the baseline (built with ``own_values``) gets the
+  step's observations and never its stored values: every term of a luck comes
+  from the kernels.
 """
 
 from __future__ import annotations
@@ -116,10 +122,12 @@ class PufferPolicy(nn.Module):
     clamp_targets = True
     #: train.luck_baseline: the rollout's luck per row (None: off, the plain PPO).
     luck = None
+    #: train.luck_kernels fused / fused16: the luck rows' evaluator (None: the rollout's heads).
+    luck_kernels = None
 
     def __init__(self, model: CatanModel, *, num_rows: int, compile: bool = False,
                  critic_gamma: float | None = None, aux_coef: float = 0.0,
-                 amp_dtype: torch.dtype | None = None, luck=None) -> None:
+                 amp_dtype: torch.dtype | None = None, luck=None, luck_kernels=None) -> None:
         super().__init__()
         self.model = model
         self.recurrent = bool(getattr(model, "recurrent", False))
@@ -127,6 +135,13 @@ class PufferPolicy(nn.Module):
             raise ValueError("train.luck_baseline values chance outcomes with a feed-forward network: a recurrent "
                              "one would need each outcome's memory")
         self.luck = luck
+        if luck_kernels is not None:
+            if luck is None:
+                raise ValueError("luck_kernels value the luck baseline's rows: they need luck")
+            if not getattr(luck, "own_values", False):
+                raise ValueError("luck_kernels need a LuckBaseline built with own_values: its luck would mix the "
+                                 "kernels' values with the rollout's stored ones")
+            self.luck_kernels = luck_kernels
         self.clamp_targets = luck is None
         # [trained value targets, those outside [0, 1]] since the last pop_luck.
         self._target_counts = [0.0, 0.0]
@@ -214,13 +229,19 @@ class PufferPolicy(nn.Module):
         if self._outcomes is not None and state is not None and "done" in state:
             self._outcomes.observe(state["reward"], state["done"], acting, probs, present)
         if self.luck is not None:
-            self.luck.observe(self, observations.device, logits, values)
+            if self.luck_kernels is None:
+                self.luck.observe(self, observations.device, logits, values)
+            else:  # every luck term from the kernels: the baseline gets the rows, not the stored values
+                self.luck.observe(self, observations.device, logits, None, observations)
         return logits, values
 
     def outcome_values(self, observations: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         """The luck baseline's forward: per-slot win probabilities [N, P] (zero for absent
         seats) and the seats present [N, P] of rows encoded for their seat to move, with the
-        rollout's heads, weights and autocast and no gradient."""
+        rollout's heads, weights and autocast and no gradient. With ``luck_kernels``: the
+        fused kernels' value forward on the weights of the last ``begin_rollout``."""
+        if self.luck_kernels is not None:
+            return self.luck_kernels(observations)
         with torch.no_grad():
             with self._autocast(observations.device):
                 _, value_logits, present = self._heads(observations)
@@ -254,6 +275,8 @@ class PufferPolicy(nn.Module):
         Call it before each PuffeRL evaluate (the trainer does)."""
         if self.recurrent and self._memory is not None:
             self._memory_start = (self._memory[0].clone(), self._memory[1].clone())
+        if self.luck_kernels is not None:
+            self.luck_kernels.refresh()  # the weights moved in the update
         if self.luck is not None:
             self.luck.begin()
 
@@ -262,7 +285,10 @@ class PufferPolicy(nn.Module):
         since the last pop (luck-corrected targets are not clamped)."""
         count, outside = self._target_counts
         self._target_counts = [0.0, 0.0]
-        return {"targets_outside": outside / count} if count else {}
+        out = {"targets_outside": outside / count} if count else {}
+        if self.luck_kernels is not None:  # the fold of the weights before this epoch's rollout
+            out["refresh_s"], self.luck_kernels.refresh_s = self.luck_kernels.refresh_s, 0.0
+        return out
 
     def _track(self, probs: torch.Tensor, present: torch.Tensor) -> None:
         probs, present = probs.detach(), present.detach()
