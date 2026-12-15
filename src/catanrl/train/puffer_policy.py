@@ -55,6 +55,23 @@ over seats of the predicted win probabilities, against the sum of the
 targets it is trained on and, given the critic's discount, against the
 outcomes of finished games (see :meth:`PufferPolicy.pop_calibration`), and
 the aux head's error per hidden feature (:meth:`PufferPolicy.pop_aux`).
+
+* **The luck baseline** (``luck``, a :class:`~catanrl.train.luck.LuckBaseline`;
+  ``train.luck_baseline``): after each rollout step's own forward the adapter
+  values the chance outcomes of the env step that led to it
+  (:meth:`PufferPolicy.outcome_values`, the same heads, weights and autocast,
+  no gradient) and the baseline stores every row's luck for the trainer to
+  subtract from the rewards. The critic's targets are then not clamped to
+  [0, 1] (:mod:`catanrl.train.luck` says why). Without it nothing changes.
+  With ``train.luck_moves`` the baseline also reads the step's logits and
+  values: the afterstates of the legal actions of every decision are valued
+  the same way, and the seats that did not move lose the move's luck.
+  With ``luck_kernels`` (a :class:`~catanrl.train.luck.LuckKernels`;
+  ``train.luck_kernels`` fused / fused16) :meth:`PufferPolicy.outcome_values`
+  is the fused kernels' value forward, folded from the weights again at every
+  ``begin_rollout``, and the baseline (built with ``own_values``) gets the
+  step's observations and never its stored values: every term of a luck comes
+  from the kernels.
 """
 
 from __future__ import annotations
@@ -101,12 +118,33 @@ def seat_rows(rows: torch.Tensor, present: torch.Tensor, max_players: int) -> tu
 class PufferPolicy(nn.Module):
     """The model behind PufferLib's ``forward_eval`` / ``forward`` / ``value_loss``."""
 
+    #: The critic's targets are clamped to [0, 1]; luck-corrected ones are not (catanrl.train.luck).
+    clamp_targets = True
+    #: train.luck_baseline: the rollout's luck per row (None: off, the plain PPO).
+    luck = None
+    #: train.luck_kernels fused / fused16: the luck rows' evaluator (None: the rollout's heads).
+    luck_kernels = None
+
     def __init__(self, model: CatanModel, *, num_rows: int, compile: bool = False,
                  critic_gamma: float | None = None, aux_coef: float = 0.0,
-                 amp_dtype: torch.dtype | None = None) -> None:
+                 amp_dtype: torch.dtype | None = None, luck=None, luck_kernels=None) -> None:
         super().__init__()
         self.model = model
         self.recurrent = bool(getattr(model, "recurrent", False))
+        if luck is not None and self.recurrent:
+            raise ValueError("train.luck_baseline values chance outcomes with a feed-forward network: a recurrent "
+                             "one would need each outcome's memory")
+        self.luck = luck
+        if luck_kernels is not None:
+            if luck is None:
+                raise ValueError("luck_kernels value the luck baseline's rows: they need luck")
+            if not getattr(luck, "own_values", False):
+                raise ValueError("luck_kernels need a LuckBaseline built with own_values: its luck would mix the "
+                                 "kernels' values with the rollout's stored ones")
+            self.luck_kernels = luck_kernels
+        self.clamp_targets = luck is None
+        # [trained value targets, those outside [0, 1]] since the last pop_luck.
+        self._target_counts = [0.0, 0.0]
         if amp_dtype not in (None, torch.float16):
             raise ValueError(f"amp_dtype is torch.float16 or None, not {amp_dtype}")
         #: The network's calls autocast to this dtype (None: float32, no autocast).
@@ -137,6 +175,9 @@ class PufferPolicy(nn.Module):
             self._decode = torch.compile(model.decode, dynamic=True) if compile else model.decode
         else:
             self._heads = torch.compile(model.heads, dynamic=True) if compile else model.heads
+        # model.args.message_passing gather / kernel: the first rollout rows are checked against
+        # what the neighbour tables hold (catanrl.models.graph_sparse.check_fanin), once.
+        self._check_fanin = any(getattr(m, "message_passing", "dense") != "dense" for m in model.modules())
         self.max_players = model.num_players
         self.num_rows = int(num_rows)
         if self.num_rows % self.max_players:
@@ -173,6 +214,11 @@ class PufferPolicy(nn.Module):
             if isinstance(env_id, slice) and (env_id.start, env_id.stop) != (0, rows):
                 raise ValueError("the Serial batch must be every row in order")
         acting = torch.nonzero(self.model.acting(observations)).squeeze(1)
+        if self._check_fanin and acting.numel():  # the rows the network runs on (a waiting row may be empty)
+            from catanrl.models.graph_sparse import check_fanin
+
+            check_fanin(self.model, observations.index_select(0, acting))
+            self._check_fanin = False
         logits = self.model.waiting_logits(rows, observations.device)
         values = torch.zeros(rows, device=observations.device, dtype=torch.float32)
         probs = present = None
@@ -190,7 +236,24 @@ class PufferPolicy(nn.Module):
             self._track(probs, present)
         if self._outcomes is not None and state is not None and "done" in state:
             self._outcomes.observe(state["reward"], state["done"], acting, probs, present)
+        if self.luck is not None:
+            if self.luck_kernels is None:
+                self.luck.observe(self, observations.device, logits, values)
+            else:  # every luck term from the kernels: the baseline gets the rows, not the stored values
+                self.luck.observe(self, observations.device, logits, None, observations)
         return logits, values
+
+    def outcome_values(self, observations: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """The luck baseline's forward: per-slot win probabilities [N, P] (zero for absent
+        seats) and the seats present [N, P] of rows encoded for their seat to move, with the
+        rollout's heads, weights and autocast and no gradient. With ``luck_kernels``: the
+        fused kernels' value forward on the weights of the last ``begin_rollout``."""
+        if self.luck_kernels is not None:
+            return self.luck_kernels(observations)
+        with torch.no_grad():
+            with self._autocast(observations.device):
+                _, value_logits, present = self._heads(observations)
+            return torch.sigmoid(value_logits.float()) * present, present
 
     def _rollout_heads(self, obs: torch.Tensor, acting: torch.Tensor):
         """The heads of the acting rows; a recurrent model also steps their memory."""
@@ -220,6 +283,20 @@ class PufferPolicy(nn.Module):
         Call it before each PuffeRL evaluate (the trainer does)."""
         if self.recurrent and self._memory is not None:
             self._memory_start = (self._memory[0].clone(), self._memory[1].clone())
+        if self.luck_kernels is not None:
+            self.luck_kernels.refresh()  # the weights moved in the update
+        if self.luck is not None:
+            self.luck.begin()
+
+    def pop_luck(self) -> dict[str, float]:
+        """``targets_outside``: the share of the critic's trained targets outside [0, 1]
+        since the last pop (luck-corrected targets are not clamped)."""
+        count, outside = self._target_counts
+        self._target_counts = [0.0, 0.0]
+        out = {"targets_outside": outside / count} if count else {}
+        if self.luck_kernels is not None:  # the fold of the weights before this epoch's rollout
+            out["refresh_s"], self.luck_kernels.refresh_s = self.luck_kernels.refresh_s, 0.0
+        return out
 
     def _track(self, probs: torch.Tensor, present: torch.Tensor) -> None:
         probs, present = probs.detach(), present.detach()
@@ -417,9 +494,15 @@ class PufferPolicy(nn.Module):
         target_rows, valid = seat_rows(rows, outputs.present, self.max_players)
         steps = t.unsqueeze(1).expand_as(target_rows)
         with torch.no_grad():
-            targets = (advantages + values)[target_rows, steps].clamp(0.0, 1.0)
+            targets = (advantages + values)[target_rows, steps]
+            if self.clamp_targets:
+                targets = targets.clamp(0.0, 1.0)
         # The last step of a segment has no advantage (its return is its own value).
         weight = (valid & (steps < horizon - 1)).float()
+        if not self.clamp_targets:
+            with torch.no_grad():
+                self._target_counts[0] += float(weight.sum())
+                self._target_counts[1] += float((((targets < 0.0) | (targets > 1.0)).float() * weight).sum())
         loss = F.binary_cross_entropy_with_logits(outputs.logits, targets, reduction="none")
         loss = (loss * weight).sum() / weight.sum().clamp_min(1.0)
         with torch.no_grad():

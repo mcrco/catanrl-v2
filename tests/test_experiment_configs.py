@@ -471,3 +471,38 @@ def test_az_2p_bundle_trains_as_its_parent_did():
     assert {k: cfg[k] for k in ("seed", "env", "runtime")} == {k: parent[k] for k in ("seed", "env", "runtime")}
     assert cfg["obs"] == {**parent["obs"], "dice_state": True}
     assert cfg["model"] == {**parent["model"], "args": {**parent["model"]["args"], "outcome": True}}
+
+
+def test_graph_m_2p_luck_moves_is_graph_m_2p_luck_warm_with_the_move_luck():
+    """The move-luck run's config is graph-m-2p-luck-warm's with train.luck_moves the only hashed
+    difference (its start, length and schedule are placeholders until the live run ends)."""
+    from catanrl.config import config_diff, hashed_part
+
+    warm = load_plan("graph-m-2p-luck-warm").variants[0]
+    plan = load_plan("graph-m-2p-luck-moves")
+    assert [v.name for v in plan.variants] == ["main"]
+    moves = plan.variants[0]
+    assert config_diff(hashed_part(warm.config), hashed_part(moves.config)) == ["train.luck_moves: '<unset>' -> True"]
+    assert moves.config["train"]["luck_baseline"] is True and moves.config["train"]["luck_moves"] is True
+    assert moves.config["runtime"] == warm.config["runtime"] and moves.config["meta"] == warm.config["meta"]
+
+
+def test_graph_m_2p_luck_is_graph_m_2p_lr_with_the_luck_baseline():
+    """The luck-baseline run (marco, 2026-12-12): graph-m-2p-lr's config exactly (seed, env, network,
+    schedule, evals, runtime) with train.luck_baseline the only hashed difference, so
+    graph-m-2p-lr/main is its control."""
+    from catanrl.config import config_diff, hashed_part
+    from catanrl.train.puffer import puffer_config
+
+    ref = load_plan("graph-m-2p-lr").variants[0]
+    plan = load_plan("graph-m-2p-luck")
+    assert [v.name for v in plan.variants] == ["main"] and plan.variants[0].depends_on == ()
+    luck = plan.variants[0]
+    assert config_diff(hashed_part(ref.config), hashed_part(luck.config)) == ["train.luck_baseline: '<unset>' -> True"]
+    assert luck.config["train"]["luck_baseline"] is True and "luck_fraction" not in luck.config["train"]
+    assert "luck_baseline" not in ref.config["train"] and ref.config_hash == "03f356b67c25af9c"
+    assert luck.config["runtime"] == ref.config["runtime"] and luck.config["seed"] == ref.config["seed"]
+    assert luck.config["meta"] == ref.config["meta"]
+    same = lambda cfg: puffer_config(cfg["train"], cfg["runtime"], rows=2 * cfg["env"]["num_envs"], seed=0,  # noqa: E731
+                                     data_dir=".")
+    assert same(luck.config) == same(ref.config)  # PuffeRL's own config: the option is catanrl's

@@ -142,7 +142,13 @@ OPTIONAL["runtime.eval_cache_mb"] = None
 #: (catanrl.train.alphazero). ``outcome_vp_coef`` / ``outcome_turns_coef`` (AlphaZero): the
 #: weights of the outcome head's two losses (``model.args.outcome``; 0: no such loss).
 TRAIN_OPTIONAL: dict[str, dict[str, Any]] = {
-    "ppo": {"stop_epoch": None},
+    # luck_baseline / luck_fraction: catanrl.train.luck (chance luck subtracted from PPO's returns,
+    # and the share of the chance events it covers; false / 1.0: off, every event); luck_moves: with
+    # it, the other seats' sampled moves subtracted too (false: off); luck_kernels: what values the
+    # luck rows (torch: the rollout's own module, as before the key; fused / fused16: the search's
+    # CUDA kernels, catanrl.models.graph_kernels, folded from the live weights every rollout)
+    "ppo": {"stop_epoch": None, "luck_baseline": False, "luck_fraction": 1.0, "luck_moves": False,
+            "luck_kernels": "torch"},
     "alphazero": {"reuse": False, "outcome_vp_coef": 0.0, "outcome_turns_coef": 0.0},
 }
 #: ``forced_playouts`` / ``root_policy_temperature`` (AlphaZero): KataGo's forced playouts and
@@ -157,6 +163,8 @@ TRAIN_OPTIONAL["alphazero"]["exclude_inflight"] = False
 #: ``gumbel`` with ``root: puct`` searches the full-budget moves with a Gumbel root and leaves the
 #: fast ones as they are (catanrl.train.alphazero; ``puct``: unset, every search has ``root``'s).
 TRAIN_OPTIONAL["alphazero"]["full_root"] = "puct"
+#: train.luck_kernels of a PPO run: what values the luck rows (catanrl.train.luck).
+LUCK_KERNELS = ("torch", "fused", "fused16")
 #: train.precision of a PPO run: float32; bfloat16 (PuffeRL's own autocast, with train.amp);
 #: float16 (needs train.amp: catanrl.train.puffer's autocast and GradScaler).
 PRECISIONS = ("float32", "bfloat16", "float16")
@@ -476,6 +484,7 @@ def _check_train(train: Any) -> dict:
         _check_freeze(out.get("freeze", []))
         _check_precision(out)
         _check_stop_epoch(out.get("stop_epoch"))
+        _check_luck(out)
     if algo == "alphazero":
         _check_alphazero_full_root(out)
         _check_alphazero_targets(out, base)
@@ -521,6 +530,32 @@ def _check_stop_epoch(stop: Any) -> None:
     if isinstance(stop, bool) or not isinstance(stop, int) or stop < 1:
         raise ConfigError(f"train.stop_epoch is a positive epoch (the run ends after it, finished) or null, "
                           f"not {stop!r}")
+
+
+def _check_luck(train: Mapping[str, Any]) -> None:
+    """train.luck_baseline (optional: true), train.luck_fraction (optional: the share of
+    chance events it covers, in (0, 1), with luck_baseline), train.luck_moves (optional:
+    true, with luck_baseline) and train.luck_kernels (optional: fused or fused16, with
+    luck_baseline)."""
+    luck = train.get("luck_baseline", False)
+    if not isinstance(luck, bool):
+        raise ConfigError(f"train.luck_baseline is true or false, not {luck!r}")
+    fraction = train.get("luck_fraction", 1.0)
+    if isinstance(fraction, bool) or not isinstance(fraction, (int, float)) or not 0.0 < fraction <= 1.0:
+        raise ConfigError(f"train.luck_fraction is the share of chance events the luck baseline covers, in "
+                          f"(0, 1], not {fraction!r}")
+    if "luck_fraction" in train and not luck:
+        raise ConfigError("train.luck_fraction needs train.luck_baseline: true")
+    moves = train.get("luck_moves", False)
+    if not isinstance(moves, bool):
+        raise ConfigError(f"train.luck_moves is true or false, not {moves!r}")
+    if moves and not luck:
+        raise ConfigError("train.luck_moves needs train.luck_baseline: true")
+    kernels = train.get("luck_kernels", "torch")
+    if not isinstance(kernels, str) or kernels not in LUCK_KERNELS:
+        raise ConfigError(f"train.luck_kernels is one of {', '.join(LUCK_KERNELS)}, not {kernels!r}")
+    if kernels != "torch" and not luck:
+        raise ConfigError("train.luck_kernels needs train.luck_baseline: true")
 
 
 def _check_alphazero_full_root(train: Mapping[str, Any]) -> None:

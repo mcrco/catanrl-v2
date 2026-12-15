@@ -1,0 +1,23 @@
+{
+ "luck": [
+  "4ca60f81199fe3db",
+  "44428b183ddc621a",
+  "db2ba43fc78409e9"
+ ],
+ "moves": [
+  "c5ef34eb0a0e925a",
+  "1004ed566c161702",
+  "d528c0342876a7f8"
+ ],
+ "rewards": [
+  "8eb56daa0a88821b",
+  "db1f83b5c2db8ef7",
+  "7636f483d2891e92"
+ ],
+ "weights": [
+  "c6e4bf2d72e8247307bbefabd379d79d96c481da06e6936d343ff3d493c29ba5",
+  "527e42e55c173b92c0ea471e1cfb62f1098fc15ef69ff9be7fe6e9ab467eaa36",
+  "14b97c69c85dd6c3518e40aae16fd4d91bdefb55985366c60bcba934e013682e",
+  "0de4c175e8d77f614137c2bb585fa7eb12ca46ce6ba630a3ec3d7e7d78335390"
+ ]
+}

@@ -165,6 +165,9 @@ class CatanPufferEnv(pufferlib.PufferEnv):
         buf=None,
         seed: int | None = 0,
         dice_state: bool = False,
+        luck: bool = False,
+        luck_fraction: float = 1.0,
+        luck_moves: bool = False,
     ) -> None:
         dims = check_dims(dims)
         kwargs: dict[str, Any] = {}
@@ -172,6 +175,14 @@ class CatanPufferEnv(pufferlib.PufferEnv):
             kwargs["critic_level"] = info_level(critic_level)  # E5
         if dice_state:
             kwargs["dice_state"] = True  # the dice input: the balanced dice state, globally and per tile
+        if luck:
+            # train.luck_baseline: every step records its chance events with all outcomes encoded
+            kwargs["chance_outcomes"] = True
+            if float(luck_fraction) != 1.0:
+                kwargs["chance_fraction"] = float(luck_fraction)
+        if luck_moves:
+            # train.luck_moves: every step records where each legal action of its decision leads
+            kwargs["move_outcomes"] = True
         self.vec = cpp.VecEnv(
             list(scenarios), num_envs=num_envs, dims=encoder_dims(dims), level=info_level(level),
             seed=0 if seed is None else int(seed), num_threads=threads, vp_reward=vp_reward, **kwargs,
@@ -315,9 +326,12 @@ def plan_env(env_cfg: Mapping[str, Any], *, pool_seed: int) -> EnvPlan:
 
 
 def make_vecenv(plan: EnvPlan, *, num_envs: int, level: str, critic_level: str | None, threads: int,
-                seed: int, vp_reward: float = 0.0, log_interval: int = 32, dice_state: bool = False):
+                seed: int, vp_reward: float = 0.0, log_interval: int = 32, dice_state: bool = False,
+                luck: bool = False, luck_fraction: float = 1.0, luck_moves: bool = False):
     """A ``pufferlib.vector.Serial`` over one :class:`CatanPufferEnv` (``dice_state``: rows with
-    the dice input, ``obs.dice_state``)."""
+    the dice input, ``obs.dice_state``; ``luck``: the VecEnv records its chance events for
+    ``train.luck_baseline``, ``luck_fraction`` of them; ``luck_moves``: and where every legal
+    action of a decision leads, for ``train.luck_moves``)."""
     kwargs = {
         "scenarios": plan.scenarios, "names": [s.name for s in plan.specs], "num_envs": num_envs, "dims": plan.dims,
         "level": level, "critic_level": critic_level, "threads": threads, "vp_reward": vp_reward,
@@ -325,6 +339,10 @@ def make_vecenv(plan: EnvPlan, *, num_envs: int, level: str, critic_level: str |
     }
     if dice_state:
         kwargs["dice_state"] = True
+    if luck:
+        kwargs.update(luck=True, luck_fraction=luck_fraction)
+    if luck_moves:
+        kwargs["luck_moves"] = True
     return pufferlib.vector.make(
         CatanPufferEnv, env_kwargs=kwargs, num_envs=1, backend=pufferlib.vector.Serial, seed=seed
     )

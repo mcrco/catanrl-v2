@@ -1,0 +1,69 @@
+# graph-m-2p-lr with the luck baseline: chance luck subtracted from PPO's returns (marco, 2026-12-12).
+#
+# everything is graph-m-2p-lr's (its header and graph-m-2p's hold the design, memory and cost) but
+# train.luck_baseline: at every dice roll, development card drawn and robber steal the rollout's own
+# critic values every outcome, and (the value of the outcome that happened) minus (the odds-weighted
+# mean) is subtracted from the temporal-difference residuals of both seats, so the advantages and the
+# critic's lambda targets carry no dice noise the critic can see (catanrl.train.luck; DESIGN 1.4). the control is graph-m-2p-lr/main itself (same seed, same map pool, same schedule): compare
+# at equal epochs and at equal hours, since the extra forwards cost rollout time (luck/forward_share,
+# throughput/collect_s; on the cpu smoke with graph-m-2p-lr's last weights the rollout took about six
+# times as long and the epoch about 1.6 times; not measured on the gpu). watch luck/advantage_var_ratio
+# (the share of the advantage variance left; 0.25-0.35 with graph-m-2p-lr's last weights, about 1 or
+# above while the critic is still untrained) and luck/targets_outside (the critic's targets are not
+# clamped to [0, 1] here, so losses/value_loss is not comparable with graph-m-2p-lr's; the
+# critic/brier_* and critic/truth_sum_* metrics against finished games are).
+#
+# not launched. launch (main, no other run live):
+#   PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True catanrl run configs/experiments/graph-m-2p-luck.yaml
+name: graph-m-2p-luck
+seed: 42
+env:
+  scenarios: [{game: base-2p-fr, turn_limit: 1000, maps: 4096}]
+  num_envs: 1032
+model: {preset: graph-m, args: {shared: true}}
+obs: {level: full}
+train:
+  algo: ppo
+  total_timesteps: 3_000_000_000  # ~22,700 epochs x 132,096 agent steps (both seats' rows)
+  optimizer: muon               # heavyball ForeachMuon(heavyball_momentum=True), as puffer-graph2
+  learning_rate: 0.0025         # half of puffer-graph2's peak (header), cosine to 0.00025
+  lr_schedule: constant         # catanrl's KL schedule off; the cosine is PuffeRL's anneal_lr
+  anneal_lr: true
+  min_lr_ratio: 0.1
+  adam_beta1: 0.95              # Muon's momentum
+  adam_beta2: 0.999             # not read by Muon
+  adam_eps: 1.0e-12             # not read by Muon
+  gamma: 1.0                    # no discount (discount-2p: same strength, longer games)
+  gae_lambda: 0.95
+  update_epochs: 2
+  clip_coef: 0.2
+  vf_coef: 2.0
+  vf_clip_coef: 0.2             # not read (per-seat value loss)
+  ent_coef: 0.005
+  max_grad_norm: 2.0
+  bptt_horizon: 64
+  minibatch_size: 16384
+  max_minibatch_size: 2048      # header: memory
+  prio_alpha: 0.8
+  prio_beta0: 0.2
+  vtrace_rho_clip: 1.0
+  vtrace_c_clip: 1.0
+  critic_targets: lambda
+  critic_gamma: 1.0
+  luck_baseline: true           # the only difference from graph-m-2p-lr (header)
+  precision: float32
+  amp: false
+  checkpoint_interval: 100
+eval:
+  champion: "ppo-2p-fr3/full@e4350#43eca7ffdd41"   # the fixed reference (header)
+  select: {from: champion}
+  monitor:
+    - {name: champion, suite: select-2p-fr, lineup: ["POLICY:ckpt=${self}", "POLICY:ckpt=${champion}"], every: 100,
+       metric: score_rate}
+    - {name: f, suite: select-2p-fr, lineup: ["POLICY:ckpt=${self}", F], every: 100, metric: score_rate}
+  final:
+    - {suite: heldout-2p-fr, lineup: ["POLICY:ckpt=${run}@latest", F]}
+    - {suite: heldout-2p-fr, lineup: ["POLICY:ckpt=${run}@latest", "POLICY:ckpt=${champion}"]}
+meta:
+  wandb: {project: catanrl-v2, entity: myang2-california-institute-of-technology-caltech}
+runtime: {device: cuda, threads: 12, num_envs: 512, compile: true}

@@ -44,6 +44,12 @@ and ``bmm``, row-normalized by degree): deterministic on CUDA, free of host
 syncs and so capturable in CUDA graphs. Padding slots have no incidence, are
 excluded from pooling and are zeroed after every layer, so padding a row to
 larger dims leaves the outputs unchanged.
+
+``model.args.message_passing`` (optional; unset: ``dense``, the above) passes the same
+messages over neighbour tables instead: ``gather`` in pure PyTorch, ``kernel`` on custom
+CUDA kernels with a hand-written backward (:mod:`catanrl.models.graph_sparse`). The
+parameters are the dense network's and the function is its own up to float rounding; made
+for the PPO update, where the ``bmm`` and their backward are a large part of the time.
 """
 
 from __future__ import annotations
@@ -57,6 +63,7 @@ import torch
 from torch import nn
 
 from catanrl.envs.encoding import DICE_PREFIX, MAX_PLAYERS
+from catanrl.models import graph_sparse
 from catanrl.models.rows import RowReader, Rows, mask_logits, orthogonal_, value_prior
 
 GRAPH_DEFAULTS: dict[str, Any] = {
@@ -80,6 +87,9 @@ GRAPH_OPTIONAL: dict[str, Any] = {
     "outcome": False,
     "soft_policy": False,
 }
+#: An optional arg of the graph class alone (not of the classes built on it: seat, lstm), unset
+#: at ``dense``: how the trunk passes its messages (:data:`catanrl.models.graph_sparse.MESSAGE_PASSING`).
+GRAPH_ONLY_OPTIONAL: dict[str, Any] = {"message_passing": graph_sparse.MESSAGE_PASSING[0]}
 POLICY_OUTPUT_GAIN = 0.01
 VALUE_OUTPUT_GAIN = 0.01
 AUX_OUTPUT_GAIN = 0.01
@@ -149,6 +159,10 @@ class HeteroLayer(nn.Module):
         self.edge_from_node = nn.Linear(hidden, hidden, bias=False)
 
     def forward(self, nodes, tiles, edges, topo: Topology):
+        if isinstance(topo, graph_sparse.KernelTopology):
+            return graph_sparse.kernel_layer(self, nodes, tiles, edges, topo)
+        if isinstance(topo, graph_sparse.SparseTopology):
+            return graph_sparse.gather_layer(self, nodes, tiles, edges, topo)
         n = self.node_norm(nodes)
         t = self.tile_norm(tiles)
         e = self.edge_norm(edges)
@@ -183,10 +197,15 @@ def _masked_mean(x: torch.Tensor, valid: torch.Tensor) -> torch.Tensor:
 class GraphTrunk(nn.Module):
     """Embeds a row's entities and runs the message-passing layers."""
 
-    def __init__(self, reader: RowReader, *, hidden: int, global_hidden: int, layers: int) -> None:
+    def __init__(self, reader: RowReader, *, hidden: int, global_hidden: int, layers: int,
+                 message_passing: str = "dense") -> None:
         super().__init__()
         if layers < 1:
             raise ValueError("graph networks need at least one layer")
+        if message_passing not in graph_sparse.MESSAGE_PASSING:
+            raise ValueError(f"message_passing is one of {list(graph_sparse.MESSAGE_PASSING)}, not {message_passing!r}")
+        #: How the layers aggregate: dense incidence matrices, or neighbour tables (graph_sparse).
+        self.message_passing = message_passing
         self.reader = reader
         w = reader.widths
         self.valid = {
@@ -238,7 +257,10 @@ class GraphTrunk(nn.Module):
 
     def forward(self, obs: torch.Tensor, rows: Rows | None = None) -> Embeddings:
         rows = self.reader(obs) if rows is None else rows
-        topo = topology(rows, self.valid)
+        if self.message_passing == "dense":
+            topo = topology(rows, self.valid)
+        else:
+            topo = graph_sparse.sparse_topology(rows, self.valid, kernel=self.message_passing == "kernel")
         batch = obs.shape[0]
         if self.dice_projection is None:
             glob = torch.relu(self.global_projection(torch.cat((rows.glob, rows.players.flatten(1)), dim=1)))
@@ -250,7 +272,14 @@ class GraphTrunk(nn.Module):
         present = rows.players[..., self.present].unsqueeze(-1)
         players = torch.relu(self.player_projection(torch.cat((rows.players, slot_ids), dim=-1))) * present
 
+        split = self.message_passing == "kernel"
+
         def inject(module: nn.Module, x: torch.Tensor, valid: torch.Tensor) -> torch.Tensor:
+            if split:  # the global state's part once per row, not once per entity (as FusedGraph)
+                linear, width = module[0], x.shape[-1]
+                y = (nn.functional.linear(x, linear.weight[:, :width])
+                     + nn.functional.linear(glob, linear.weight[:, width:], linear.bias).unsqueeze(1))
+                return module[2](module[1](y)) * valid
             g = glob.unsqueeze(1).expand(-1, x.shape[1], -1)
             return module(torch.cat((x, g), dim=-1)) * valid
 
@@ -264,6 +293,8 @@ class GraphTrunk(nn.Module):
         edges = inject(self.edge_injection, torch.relu(self.edge_projection(rows.edges)), topo.edge_valid)
         for layer in self.layers:
             nodes, tiles, edges = layer(nodes, tiles, edges, topo)
+        if self.message_passing != "dense":  # NaN for a row the neighbour tables cannot hold
+            nodes, tiles, edges = nodes * topo.poison, tiles * topo.poison, edges * topo.poison
         pooled = torch.cat(
             (
                 _masked_mean(nodes, topo.node_valid),
@@ -341,7 +372,12 @@ class GraphPolicyHead(nn.Module):
         other = self.other(emb.pooled)
         settlement = self.settlement(emb.nodes).squeeze(-1)
         city = self.city(emb.nodes).squeeze(-1)
-        ends = torch.bmm(emb.topo.edge_ends, emb.nodes)  # sum of both ends: symmetric
+        if isinstance(emb.topo, graph_sparse.KernelTopology):
+            ends = graph_sparse.kernel_sum(emb.nodes, emb.topo.edge_ends)
+        elif isinstance(emb.topo, graph_sparse.SparseTopology):
+            ends = graph_sparse.aggregate(emb.nodes, emb.topo.edge_ends)
+        else:
+            ends = torch.bmm(emb.topo.edge_ends, emb.nodes)  # sum of both ends: symmetric
         road = self.road(torch.cat((emb.edges, ends), dim=-1)).squeeze(-1)
         victims = torch.cat(
             (self.nobody.expand(batch, 1, -1), emb.players[:, 1 : self.robber_slots]), dim=1
@@ -421,7 +457,8 @@ class GraphNetwork(nn.Module):
                  aux_features: int = 0, outcome: bool = False, soft_policy: bool = False) -> None:
         super().__init__()
         self.trunk = GraphTrunk(
-            reader, hidden=args["hidden"], global_hidden=args["global_hidden"], layers=args["layers"]
+            reader, hidden=args["hidden"], global_hidden=args["global_hidden"], layers=args["layers"],
+            **({"message_passing": args["message_passing"]} if "message_passing" in args else {})
         )
         self.policy = (
             GraphPolicyHead(self.trunk, action_layout, head_hidden=args["head_hidden"]) if policy else None
