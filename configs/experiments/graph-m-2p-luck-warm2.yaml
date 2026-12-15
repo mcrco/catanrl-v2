@@ -1,0 +1,59 @@
+# graph-m-2p-luck-warm continued from its end (epoch 4,000; marco, 2026-12-15: "lets continue training
+# with our new speedy setup then"). as that run, plus: the luck rows on the search's half-precision
+# kernels (train.luck_kernels: fused16) and the update's message passing in the training kernels
+# (model.args.message_passing: kernel). a fresh optimizer state; the learning rate follows a cosine
+# from graph-m-2p-lr's value at its epoch 12,000 (0.00127) to its value at 16,000 (0.00070).
+# monitor and finals against best-2p (2p-graph-m-3) and 2p-graph-m-1, raw policies.
+name: graph-m-2p-luck-warm2
+seed: 42
+env:
+  scenarios: [{game: base-2p-fr, turn_limit: 1000, maps: 4096}]
+  num_envs: 1032
+model: {preset: graph-m, args: {shared: true, message_passing: kernel}}
+obs: {level: full}
+train:
+  algo: ppo
+  total_timesteps: 528_384_000    # 4,000 epochs: graph-m-2p-lr's epochs 12,000 to 16,000
+  optimizer: muon               # heavyball ForeachMuon(heavyball_momentum=True), as puffer-graph2
+  learning_rate: 0.00127        # graph-m-2p-lr's cosine at its epoch 12,000; down to 0.00070, its value at 16,000
+  lr_schedule: constant         # catanrl's KL schedule off; the cosine is PuffeRL's anneal_lr
+  anneal_lr: true
+  min_lr_ratio: 0.553
+  adam_beta1: 0.95              # Muon's momentum
+  adam_beta2: 0.999             # not read by Muon
+  adam_eps: 1.0e-12             # not read by Muon
+  gamma: 1.0                    # no discount (discount-2p: same strength, longer games)
+  gae_lambda: 0.95
+  update_epochs: 2
+  clip_coef: 0.2
+  vf_coef: 2.0
+  vf_clip_coef: 0.2             # not read (per-seat value loss)
+  ent_coef: 0.005
+  max_grad_norm: 2.0
+  bptt_horizon: 64
+  minibatch_size: 16384
+  max_minibatch_size: 2048      # header: memory
+  prio_alpha: 0.8
+  prio_beta0: 0.2
+  vtrace_rho_clip: 1.0
+  vtrace_c_clip: 1.0
+  critic_targets: lambda
+  critic_gamma: 1.0
+  luck_baseline: true
+  luck_kernels: fused16
+  precision: float32
+  amp: false
+  checkpoint_interval: 100
+init_from: {ckpt: "graph-m-2p-luck-warm/main@e4000#2d245b729c7b", parts: [actor, critic]}
+eval:
+  champion: "az-2p-graph-m-uniform/main+900@e1800#313282dc2c53"   # 2p-graph-m-3, best-2p
+  select: {from: champion}
+  monitor:
+    - {name: champion, suite: select-2p-fr, lineup: ["POLICY:ckpt=${self}", "POLICY:ckpt=${champion}"], every: 200,
+       metric: score_rate}
+  final:
+    - {suite: heldout-2p-fr, lineup: ["POLICY:ckpt=${run}@latest", "POLICY:ckpt=${champion}"]}
+    - {suite: heldout-2p-fr, lineup: ["POLICY:ckpt=${run}@latest", "POLICY:ckpt=graph-m-2p-lr/main@e22711#673425d606b5"]}
+meta:
+  wandb: {project: catanrl-v2, entity: myang2-california-institute-of-technology-caltech}
+runtime: {device: cuda, threads: 12, num_envs: 512, compile: true}
