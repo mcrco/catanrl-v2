@@ -25,6 +25,11 @@ launched itself (``self_device_time_total``); each is filed under a phase and a 
                                operands are not hidden wide, and generated kernels named after
                                comparisons or ``arange`` (the rest of it is in ``fused``)
                bmm             the dense message-passing ``bmm`` (an operand ``hidden`` wide)
+               gather          ``--message-passing gather`` / ``kernel``: the gathers over the neighbour
+                               tables and their backward (``index_select``, ``index``, ``gather``,
+                               ``index_add`` / ``scatter_add`` / ``index_put``, the custom operators
+                               ``catanrl::gather_sum`` / ``assemble`` / ``assemble_backward``, and
+                               generated kernels named after an indexing operator)
                gemm            ``addmm`` / ``mm`` / ``linear`` (the Linear layers)
                norm_act        layer norm and activations (and the compiled kernels fused from them)
                fused           other compiled (triton) kernels: fused pointwise and reductions
@@ -46,6 +51,11 @@ Also: the wall time of the profiled ``train()`` and of the warm one before it (n
 and, for reference, the forward alone (no gradient) of one real micro-batch's acting rows
 through the module as the trainer compiles it and through
 :class:`~catanrl.models.graph_kernels.FusedGraph` (float32), the median of 30.
+
+``--message-passing`` sets ``model.args.message_passing`` (dense, gather, kernel:
+:mod:`catanrl.models.graph_sparse`) on the same weights, and ``--formulation`` how ``gather`` is
+written. ``update_s_per_epoch`` scales the last unprofiled update's wall time to 132,096 row steps
+x 2 passes (the run's epoch; at the run's settings it is that update's time).
 
     P=PATH=<a directory with ninja>:/opt/cuda/bin:$PATH
     env $P PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True WANDB_MODE=disabled .venv/bin/python \\
@@ -70,7 +80,13 @@ DEFAULT_CKPT = "/home/marco/dev/catanrl-v2/runs/graph-m-2p-luck-warm/main/checkp
 DEFAULT_CONFIG = ROOT / "configs" / "experiments" / "graph-m-2p-luck-warm.yaml"
 CACHE = Path.home() / ".cache" / "catanrl-luck-kernels" / "profile"
 
-TOPOLOGY_WORDS = ("eq", "arange", "one_hot", "scatter")
+TOPOLOGY_WORDS = ("eq", "arange", "one_hot", "scatter", "sort", "searchsorted")
+GATHER_OPS = ("index_select", "index", "gather", "take_along_dim", "index_add", "index_add_", "scatter_add",
+              "scatter_add_", "index_put", "index_put_", "_index_put_impl_", "gather_sum", "assemble",
+              "assemble_backward")
+GATHER_WORDS = ("index_select", "index", "gather", "index_put", "scatter_add")
+#: The run's epoch: 1,032 games x 2 rows x 64 steps, each trained on twice.
+RUN_ROW_STEPS, RUN_PASSES = 132_096, 2
 NORM_ACT_WORDS = ("layer_norm", "var_mean", "relu", "threshold", "sigmoid", "tanh", "gelu", "silu", "softplus")
 SYNC_OPS = ("aten::nonzero", "aten::item", "aten::_local_scalar_dense", "aten::is_nonzero")
 
@@ -96,6 +112,10 @@ def parse(argv=None) -> argparse.Namespace:
                              "update without the unclamped targets' two host syncs per micro-batch")
     parser.add_argument("--update-epochs", type=int, default=None,
                         help="train.update_epochs (default: the config's; 1 halves the profile's events)")
+    parser.add_argument("--message-passing", default=None, choices=["dense", "gather", "kernel"],
+                        help="model.args.message_passing (default: the config's)")
+    parser.add_argument("--formulation", default=None,
+                        help="catanrl.models.graph_sparse.FORMULATION: how gather is written (default: the module's)")
     parser.add_argument("--top", type=int, default=40, help="rows of by_op and by_kernel")
     parser.add_argument("--forward-repeats", type=int, default=30)
     return parser.parse_args(argv)
@@ -124,6 +144,9 @@ def load_config(args: argparse.Namespace) -> dict:
         if not args.luck:
             for key in ("luck_fraction", "luck_moves", "luck_kernels"):
                 raw["train"].pop(key, None)
+    if args.message_passing is not None:
+        model = raw["model"] = dict(raw["model"])
+        model["args"] = {**(model.get("args") or {}), "message_passing": args.message_passing}
     rows = int(raw["env"]["num_envs"]) * 2 * int(raw["train"]["bptt_horizon"])
     raw["train"]["total_timesteps"] = rows * (args.warm_epochs + 1)
     raw["train"]["checkpoint_interval"] = 10**9
@@ -202,7 +225,11 @@ def group_of(event, hidden: int) -> str:
     while node is not None:  # eager only: the region around catanrl.models.graph.topology
         if node.name == "catanrl::topology":
             return "topology"
+        if node.name.split("::")[-1] in ("gather_sum", "assemble", "assemble_backward"):
+            return "gather"  # what a custom operator's reference launches
         node = node.cpu_parent
+    if short in GATHER_OPS:
+        return "gather"
     if short in ("bmm", "baddbmm"):
         shapes = [shape for shape in (getattr(event, "input_shapes", None) or []) if shape]
         wide = any(len(shape) == 3 and shape[-1] == hidden for shape in shapes)
@@ -215,6 +242,8 @@ def group_of(event, hidden: int) -> str:
             return "norm_act"
         if any(f"_{word}_" in words or words.endswith(f"_{word}") for word in TOPOLOGY_WORDS):
             return "topology"
+        if any(f"_{word}_" in words or words.endswith(f"_{word}") for word in GATHER_WORDS):
+            return "gather"
         return "fused"
     if any(word in short for word in NORM_ACT_WORDS) or short in ("clamp_min", "clamp_min_"):
         return "norm_act"
@@ -394,17 +423,27 @@ def main(argv=None) -> int:
             f"every {state['accumulate']}")
         return result
 
-    from catanrl.models import graph
+    from catanrl.models import graph, graph_sparse
 
-    original_topology = graph.topology
+    original_topology, original_sparse = graph.topology, graph_sparse.sparse_topology
+    original_formulation = graph_sparse.FORMULATION
+    if args.formulation is not None:
+        if args.formulation not in graph_sparse.FORMULATIONS:
+            raise SystemExit(f"--formulation is one of {sorted(graph_sparse.FORMULATIONS)}")
+        graph_sparse.FORMULATION = args.formulation
     compiled = bool(cfg["runtime"].get("compile", False))
 
     def topology(rows, valid):
         with record_function("catanrl::topology"):
             return original_topology(rows, valid)
 
+    def sparse_topology(rows, valid, kernel=False):
+        with record_function("catanrl::topology"):
+            return original_sparse(rows, valid, kernel)
+
     if not compiled:  # a compiled forward is left exactly as the trainer compiles it
         graph.topology = topology
+        graph_sparse.sparse_topology = sparse_topology
     writer = NullWriter()
     variant = Variant(cfg.get("name") or "profile", "main", None, {}, cfg, config_hash(cfg))
     puffer.build_policy_model = build_from_checkpoint
@@ -417,6 +456,7 @@ def main(argv=None) -> int:
         puffer.train_ppo(variant, writer)
     finally:
         graph.topology = original_topology
+        graph_sparse.sparse_topology, graph_sparse.FORMULATION = original_sparse, original_formulation
         puffer.build_policy_model = build
         puffer.CatanPuffeRL.train = original_train
         puffer.CatanPuffeRL.optimizer_step = original_step
@@ -438,11 +478,22 @@ def main(argv=None) -> int:
            "micro_batches": state["minibatches"], "accumulate": state["accumulate"],
            "update_wall_s_profiled": state["walls"][-1],
            "update_wall_s_warm": state["walls"][-2] if len(state["walls"]) > 1 else None}
+    passes = int(cfg["env"]["num_envs"]) * 2 * int(train["bptt_horizon"]) * int(train["update_epochs"])
+    message_passing = (cfg["model"].get("args") or {}).get("message_passing", "dense")
+    out["message_passing"] = message_passing
+    out["formulation"] = graph_sparse.FORMULATIONS and (args.formulation or original_formulation) \
+        if message_passing == "gather" else None
+    out["update_walls_s"] = list(state["walls"])
+    out["update_s_per_epoch"] = (out["update_wall_s_warm"] * RUN_ROW_STEPS * RUN_PASSES / passes
+                                 if out["update_wall_s_warm"] else None)
     out.update(analyse(state["prof"], hidden, args.top, cuda))
     say("timing the forward alone ...")
     out["forward_reference"] = forward_reference(policy, state["observations"], args.forward_repeats)
 
     say("")
+    say(f"message passing {message_passing}" + (f" ({out['formulation']})" if out["formulation"] else "")
+        + (f": {out['update_s_per_epoch']:.2f}s per epoch of {RUN_ROW_STEPS:,} row steps x {RUN_PASSES} passes "
+           "(the last unprofiled update, scaled)" if out["update_s_per_epoch"] else ""))
     say(f"update: {out['update_wall_s_profiled']:.2f}s under the profiler"
         + (f", {out['update_wall_s_warm']:.2f}s without (the warm epoch)" if out["update_wall_s_warm"] else "")
         + f"; GPU time attributed {out['gpu_ms_attributed']:.0f} ms (device events {out['gpu_ms_device_events']:.0f} ms)")

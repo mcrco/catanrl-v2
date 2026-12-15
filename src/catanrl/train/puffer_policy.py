@@ -175,6 +175,9 @@ class PufferPolicy(nn.Module):
             self._decode = torch.compile(model.decode, dynamic=True) if compile else model.decode
         else:
             self._heads = torch.compile(model.heads, dynamic=True) if compile else model.heads
+        # model.args.message_passing gather / kernel: the first rollout rows are checked against
+        # what the neighbour tables hold (catanrl.models.graph_sparse.check_fanin), once.
+        self._check_fanin = any(getattr(m, "message_passing", "dense") != "dense" for m in model.modules())
         self.max_players = model.num_players
         self.num_rows = int(num_rows)
         if self.num_rows % self.max_players:
@@ -211,6 +214,11 @@ class PufferPolicy(nn.Module):
             if isinstance(env_id, slice) and (env_id.start, env_id.stop) != (0, rows):
                 raise ValueError("the Serial batch must be every row in order")
         acting = torch.nonzero(self.model.acting(observations)).squeeze(1)
+        if self._check_fanin and acting.numel():  # the rows the network runs on (a waiting row may be empty)
+            from catanrl.models.graph_sparse import check_fanin
+
+            check_fanin(self.model, observations.index_select(0, acting))
+            self._check_fanin = False
         logits = self.model.waiting_logits(rows, observations.device)
         values = torch.zeros(rows, device=observations.device, dtype=torch.float32)
         probs = present = None

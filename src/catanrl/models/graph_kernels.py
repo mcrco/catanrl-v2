@@ -111,6 +111,29 @@ def fused_forward(model, kernels: str = "fused"):
     return (FusedGraph16 if half else FusedGraph)(model)
 
 
+_TRAIN_KERNELS: dict[int, object] = {}
+
+
+def train_kernels_for(hidden: int):
+    """The compiled training kernels (``graph_train_kernels.cu``: the gathers of
+    ``model.args.message_passing: kernel`` and their backward, :mod:`catanrl.models.graph_sparse`)
+    for a trunk of ``hidden`` units, a multiple of 32: an extension of its own per width, built
+    on first use and cached by torch like :func:`kernels_for`'s, which it leaves untouched."""
+    if hidden < 32 or hidden % 32:
+        raise ValueError(f"the graph kernels are built for a hidden that is a multiple of 32, not {hidden}")
+    if hidden not in _TRAIN_KERNELS:
+        from torch.utils.cpp_extension import load
+
+        source = Path(__file__).with_name("graph_train_kernels.cu")
+        try:
+            _TRAIN_KERNELS[hidden] = load(name=f"catanrl_graph_train_kernels_h{hidden}", sources=[str(source)],
+                                          extra_cuda_cflags=["-O3", f"-DCATANRL_HPL={hidden // 32}"], verbose=False)
+        except (OSError, RuntimeError) as error:
+            raise RuntimeError(f"could not build the graph training kernels ({error}); they need nvcc on PATH "
+                               "(or train with model.args.message_passing: gather)") from error
+    return _TRAIN_KERNELS[hidden]
+
+
 class FusedGraph:
     """The forward of a shared-trunk :class:`~catanrl.models.GraphModel` (no aux head,
     hidden a multiple of 32, :func:`kernels_for`; an outcome head, ``model.args.outcome``, and a soft policy head,

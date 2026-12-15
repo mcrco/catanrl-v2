@@ -64,7 +64,7 @@ from catanrl.envs.encoding import (
 )
 from catanrl.models.base import CatanModel
 from catanrl.models.cnn import CNN_DEFAULTS, CnnModel
-from catanrl.models.graph import GRAPH_DEFAULTS, GRAPH_OPTIONAL, GraphNetwork
+from catanrl.models.graph import GRAPH_DEFAULTS, GRAPH_ONLY_OPTIONAL, GRAPH_OPTIONAL, GraphNetwork
 from catanrl.models.lstm import LSTM_DEFAULTS, LstmNetwork
 from catanrl.models.mlp import MLP_DEFAULTS, FlatNetwork
 from catanrl.models.rows import (
@@ -83,7 +83,7 @@ CLASSES: dict[str, dict[str, Any]] = {
 }
 #: Per class, the args a spec may leave out, with the value that means "unset": an unset one is
 #: not in the resolved spec, so the specs (and config hashes) from before it existed stand.
-OPTIONAL_ARGS: dict[str, dict[str, Any]] = {"graph": GRAPH_OPTIONAL, "seat": SEAT_OPTIONAL}
+OPTIONAL_ARGS: dict[str, dict[str, Any]] = {"graph": {**GRAPH_OPTIONAL, **GRAPH_ONLY_OPTIONAL}, "seat": SEAT_OPTIONAL}
 
 __all__ = ["MODEL_CLASSES", "CatanModel", "build_model", "load_preset", "normalize_levels", "resolve_spec"]
 
@@ -118,6 +118,15 @@ def resolve_spec(spec: Mapping[str, Any]) -> dict[str, Any]:
         raise ValueError(f"unknown model class {cls!r}; expected one of {sorted(CLASSES)}")
     args = dict(spec.get("args") or {})
     optional = OPTIONAL_ARGS.get(cls, {})
+    if "message_passing" in args:
+        from catanrl.models.graph_sparse import MESSAGE_PASSING
+
+        if cls != "graph":
+            raise ValueError(f"model.args.message_passing is the graph class's (the neighbour tables run its "
+                             f"layers alone), not the {cls} class's")
+        if args["message_passing"] not in MESSAGE_PASSING:
+            raise ValueError(f"graph arg message_passing is one of {list(MESSAGE_PASSING)}, not "
+                             f"{args['message_passing']!r}")
     unknown = set(args) - set(CLASSES[cls]) - set(optional)
     if unknown:
         raise ValueError(f"unknown {cls} args {sorted(unknown)}; expected {sorted([*CLASSES[cls], *optional])}")
