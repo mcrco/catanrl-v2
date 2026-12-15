@@ -741,6 +741,57 @@ A learner decision has 0.6 chance events and 4.4 outcome rows on average; the ex
 PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True catanrl run configs/experiments/graph-m-2p-luck-warm.yaml
 ```)
 
+=== Faster luck rows and a sparse PPO update #chip("done") <exp:recipe-luck-speed>
+#meta(
+  dates: "2026-12-14 – 2026-12-15",
+  owner: "Marco (\"are there any megakernel optimizations we could do to speed up training? think big, be bold\"); design advice from Gemini Neon, consulted on Marco's word",
+  config: "branch wt/luck-actions (worktree ../catanrl-v2-luck2), not merged; all settings off by default",
+  wandb: (),
+  records: (),
+)
+#tldr[*The luck rows get 2.4 times faster on the search's half-precision kernels; the update gets only 1.06 to 1.09 times faster from sparse message passing, because float32 matrix products are most of it.* Together an epoch of the luck-corrected run would take about 27 s instead of 37.5 s (1.4 times; an estimate from the parts, not a timed run). A correction for the opponent's sampled moves was built too and removes no further variance; it stays off.]
+
+#lead[Where an epoch goes] (`graph-m-2p-luck-warm`, RTX 2070 Super): 37.5 s = update 18.3 s + luck forwards 14.7 s (about 620,000 rows) + rollout forwards 3.5 s + engine 1 s.
+
+#lead[Luck rows] (`train.luck_kernels: fused16`). The rows are valued by the search's fused kernels with the trunk in half precision and the policy head skipped; the weights are folded again before every rollout; a step whose half-precision values overflow is valued again in float32. Measured on 64 steps of real rollouts with the final net's weights:
+#figure(
+  btable(
+    columns: (1fr, auto, auto, auto),
+    align: (left, right, right, right),
+    header: ([Evaluator], [Rows a second], [Largest value difference], [Advantage variance left]),
+    [PyTorch module (as in the run)], [21,442], [—], [0.311],
+    [Fused float32], [24,390], [1.6e-6], [0.311],
+    [Fused float32, value only], [29,977], [1.6e-6], [0.311],
+    [Fused float16, value only], [51,834], [4.3e-4], [0.311],
+  ),
+  caption: [Luck-row evaluators on the GPU. The benchmark's absolute rate is below the run's (42,000 rows a second) because its batches are smaller; the ratio is what carries over: 2.42 times, or 14.7 s to about 6 s an epoch.],
+) <tab:recipe-luck-rows>
+No duplicate rows occur within a step (0.0%), so nothing is deduplicated.
+
+#lead[Update] (`model.args.message_passing: gather` or `kernel`). `gather` replaces the dense incidence matrices and their `bmm` by neighbour tables; the backward of each gather is a gather over the transposed table, so there is no scatter-add. `kernel` does the gathers, layer norms, residual step and their backward in hand-written CUDA kernels. One real update (129 micro-batches of 2,048 rows, two passes, Muon, compiled), under the profiler:
+#figure(
+  btable(
+    columns: (1fr, auto, auto, auto),
+    align: (left, right, right, right),
+    header: ([Message passing], [Update], [Forward (GPU)], [Backward (GPU)]),
+    [dense (as in the run)], [22.4 s], [6.7 s], [10.2 s],
+    [gather], [21.2 s (1.06 times)], [6.0 s], [9.7 s],
+    [kernel], [20.5 s (1.09 times)], [5.9 s], [9.3 s],
+  ),
+  caption: [One PPO update per message-passing setting. The profiler adds time to all three (18.3 s unprofiled for dense).],
+) <tab:recipe-update-profile>
+- *Why so little.* The Linear layers' float32 products (`aten::mm`) are 9.6 s of the 17.2 s of GPU time in the dense update; the dense `bmm` being replaced is 1.9 s; the optimizer is 0.15 s and the host syncs 0.04 s. This card has no fast float32 products, so the rest is only reachable in half precision (@exp:fp16, rejected on strength) or on another card.
+- *Cost.* The first compile of `gather` and `kernel` takes about 5 minutes, once per run.
+- *Checks.* Outputs and gradients against the dense network on CPU and CUDA (the dense network's own gradients differ by 0.6% between the two in the last layer's tile weights; `gather` is within 0.3% of the CPU reference). With the settings unset, training is bit for bit unchanged (golden tests). First run on CUDA found the backward kernels' transposed weights in the wrong order; fixed.
+
+#lead[The opponent's moves] (`train.luck_moves`, Marco: "yes lets do that"). Subtracts, for the seats not acting, the value of the move played minus the policy-weighted mean over all legal moves. Exact, 27 more rows a decision. On the CPU with the epoch-3,500 weights it left 28.7% of the advantages' variance against 28.9% without it: the opponent's top move has 96% of the probability on average, so there is little to remove. Left off (Marco, 2026-12-15).
+
+#repro(```sh
+# on branch wt/luck-actions
+python tools/ppo_update_profile.py --ckpt runs/graph-m-2p-luck-warm/main/checkpoints/e004000.pt --message-passing kernel --out profile.json
+python tools/luck_rows_bench.py --ckpt runs/graph-m-2p-luck-warm/main/checkpoints/e004000.pt --out rows.json
+```)
+
 == Mixed precision
 
 === float16 training at `graph-m-2p-lr`'s start: `fp16-2p` #chip("done") <exp:fp16>
