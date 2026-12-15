@@ -379,7 +379,7 @@ def assemble_backward(gn: Tensor, gt: Tensor, ge: Tensor, nn: Tensor, nt: Tensor
                 ge[:, :h] + _sum(gn[:, 3 * h:], en, t_ne))
     c = lambda x: x.contiguous()
     return tuple(K.assemble_backward(c(gn), c(gt), c(ge), c(nn), c(nt), c(ne), c(tn), c(en),
-                                     c(t_nn), c(t_nt), c(t_ne), c(t_tn), c(t_en)))
+                                     c(t_nn), c(t_tn), c(t_en), c(t_nt), c(t_ne)))
 
 
 @assemble_backward.register_fake
@@ -461,7 +461,7 @@ def norm_assemble_backward(GN: Tensor, GT: Tensor, GE: Tensor, yn: Tensor, yt: T
         return (*(o[0] for o in out), *(o[1] for o in out), *(o[2] for o in out))
     c = lambda x: x.contiguous()
     out = K.norm_assemble_backward([c(GN), c(GT), c(GE)], [c(yn), c(yt), c(ye)], [c(gn), c(gt), c(ge)], eps,
-                                   c(nn), c(nt), c(ne), c(tn), c(en), c(t_nn), c(t_nt), c(t_ne), c(t_tn), c(t_en))
+                                   c(nn), c(nt), c(ne), c(tn), c(en), c(t_nn), c(t_tn), c(t_en), c(t_nt), c(t_ne))
     return (*out[:3], *(partial.sum(dim=0) for partial in out[3:]))
 
 
