@@ -181,6 +181,61 @@ PufferLib's advantage kernel is untouched. The choices:
   with and without it on the same rollout, the events and rows per decision
   and the extra forwards' share of the rollout time.
 
+**The other seats' sampled moves (`train.luck_moves`, optional, with
+`luck_baseline`; off: the luck baseline alone, bit for bit).** To a seat, the
+action another seat samples from its policy is one more random draw with
+known odds. Every learner decision is then a chance event for every *other*
+seat: with `VecEnv(move_outcomes=True)` a step records where each legal
+action of the decision it applies leads (`move_rows()`), the rollout values
+those positions as it values chance outcomes, and the seats that did not move
+lose
+
+    move luck = W(s, a) - sum over legal a' of pi(a' | s) x W(s, a')
+
+from their reward of that transition, where `pi` is the distribution the
+action was sampled from (the softmax of the masked logits). The mover's own
+return is untouched: its own sampling is what its advantage measures. The
+choices:
+
+* *The afterstate value `W(s, a')`* is found without playing anything random.
+  A chance action (a card bought, a steal, a roll when a card could be played
+  first) is worth the odds-weighted mean of the critic's values right after
+  each outcome. Any other action is played together with the forced moves
+  that follow it (seats with one legal action), up to a seat with a choice
+  (the critic's value there), the game's end (the result; 0 to everybody at
+  the turn limit) or a forced chance action, typically the next seat's roll
+  after "end turn" (the odds-weighted mean over its outcomes). Valuing the
+  roll's outcomes rather than the position before the roll costs rows but is
+  what makes the two corrections fit: the chance node's mean is the move's
+  afterstate value and the chance event's baseline at once.
+* *No double counting*: for the action played, the step's own chance event at
+  that node supplies the mean (no extra rows), or the next decision's stored
+  value does when the action leads straight to it. Move luck plus chance luck
+  of a transition is then the next decision's value minus its expectation
+  over the mover's policy and chance, minus the chance luck's older gap
+  (outcome positions with a single legal action are valued by the critic
+  directly, not by what follows; zero when the outcome's position is itself
+  a decision). `catanrl.train.luck` writes the identity out and
+  `tests/test_luck_moves.py` checks it on real rollouts.
+* *Who moves*: self-play seats share the rollout's network, so the odds are
+  the learner's own. Engine bots (`R`, `V`) are not corrected: a learner's
+  afterstate stops at the position before a bot's choice, and a game with one
+  learner seat records nothing. There is no frozen-network opponent pool in
+  this trainer.
+* *Single-action positions* are never decisions (the engine plays them): no
+  luck, no rows.
+* *Exact, and what it costs*: every legal action is valued; `luck_fraction`
+  thins chance events only. With graph-m-2p-luck-warm's weights at epoch
+  3,500 a decision has 10 legal actions and 27 afterstate rows, against 4.7
+  rows for the chance luck, so the luck forwards grow about sevenfold. At
+  that stage it buys nothing measurable: the policy's most likely action
+  has odds 0.96 on average, the move luck is under 1% of the variance the
+  chance luck leaves, and the share of advantage variance left is 0.29 with
+  or without it (docs/experiments-implementation.md has the table). A cap on
+  the alternatives (the most likely actions up to 0.99 of the odds, the
+  rest at their mean, still mean zero) would keep 99.7% of the move luck for
+  about one row a move; it is not built.
+
 Feed-forward networks only (a recurrent one would need each outcome's
 memory).
 

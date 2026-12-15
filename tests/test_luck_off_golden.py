@@ -8,7 +8,9 @@ lambda targets computed from them are hashed before the update, and the saved
 weights after it. The pinned hashes in tests/data/golden_luck_off.json were
 taken at the commit before the option existed (09e330a, engine 4ab3bfe), so
 with the option absent, null or false the rollouts, the targets and the
-updates are bit for bit that commit's.
+updates are bit for bit that commit's. The same holds for ``train.luck_moves``
+(absent, null or false; tests/test_luck_moves.py pins it against the luck
+baseline's own run too).
 
 ``CATANRL_UPDATE_GOLDEN=1`` rewrites the file; any change means training
 without the option changed.
@@ -87,8 +89,9 @@ def fingerprint(monkeypatch, name: str, **train_keys) -> dict:
     }
 
 
-@pytest.mark.parametrize("keys", [{}, {"luck_baseline": False}, {"luck_baseline": None}],
-                         ids=["absent", "false", "null"])
+@pytest.mark.parametrize("keys", [{}, {"luck_baseline": False}, {"luck_baseline": None}, {"luck_moves": False},
+                                  {"luck_baseline": False, "luck_moves": None}],
+                         ids=["absent", "false", "null", "moves-false", "moves-null"])
 def test_training_without_the_option_is_the_base_commits(monkeypatch, keys):
     if keys and "luck_baseline" not in __import__("catanrl.config", fromlist=["x"]).TRAIN_OPTIONAL["ppo"]:
         pytest.skip("the option does not exist yet (taking the golden at the base commit)")

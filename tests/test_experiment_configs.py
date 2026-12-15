@@ -473,6 +473,20 @@ def test_az_2p_bundle_trains_as_its_parent_did():
     assert cfg["model"] == {**parent["model"], "args": {**parent["model"]["args"], "outcome": True}}
 
 
+def test_graph_m_2p_luck_moves_is_graph_m_2p_luck_warm_with_the_move_luck():
+    """The move-luck run's config is graph-m-2p-luck-warm's with train.luck_moves the only hashed
+    difference (its start, length and schedule are placeholders until the live run ends)."""
+    from catanrl.config import config_diff, hashed_part
+
+    warm = load_plan("graph-m-2p-luck-warm").variants[0]
+    plan = load_plan("graph-m-2p-luck-moves")
+    assert [v.name for v in plan.variants] == ["main"]
+    moves = plan.variants[0]
+    assert config_diff(hashed_part(warm.config), hashed_part(moves.config)) == ["train.luck_moves: '<unset>' -> True"]
+    assert moves.config["train"]["luck_baseline"] is True and moves.config["train"]["luck_moves"] is True
+    assert moves.config["runtime"] == warm.config["runtime"] and moves.config["meta"] == warm.config["meta"]
+
+
 def test_graph_m_2p_luck_is_graph_m_2p_lr_with_the_luck_baseline():
     """The luck-baseline run (marco, 2026-12-12): graph-m-2p-lr's config exactly (seed, env, network,
     schedule, evals, runtime) with train.luck_baseline the only hashed difference, so

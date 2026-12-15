@@ -64,3 +64,6 @@ log_interval: 32               # VecEnv steps between episode-stat pops
 #                              # advantages and the critic's targets (which are then not clamped to [0, 1])
 # luck_fraction: 0.5           # with luck_baseline: the share of chance events covered, in (0, 1); the rest keep
 #                              # their noise and cost nothing
+# luck_moves: true             # with luck_baseline: the other seats' sampled moves are luck too. every seat that did
+#                              # not move loses the value after the action played minus the policy-weighted mean
+#                              # over the mover's legal actions (each valued by the rollout's critic; exact)

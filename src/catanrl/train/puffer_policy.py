@@ -63,6 +63,9 @@ the aux head's error per hidden feature (:meth:`PufferPolicy.pop_aux`).
   no gradient) and the baseline stores every row's luck for the trainer to
   subtract from the rewards. The critic's targets are then not clamped to
   [0, 1] (:mod:`catanrl.train.luck` says why). Without it nothing changes.
+  With ``train.luck_moves`` the baseline also reads the step's logits and
+  values: the afterstates of the legal actions of every decision are valued
+  the same way, and the seats that did not move lose the move's luck.
 """
 
 from __future__ import annotations
@@ -211,7 +214,7 @@ class PufferPolicy(nn.Module):
         if self._outcomes is not None and state is not None and "done" in state:
             self._outcomes.observe(state["reward"], state["done"], acting, probs, present)
         if self.luck is not None:
-            self.luck.observe(self, observations.device)
+            self.luck.observe(self, observations.device, logits, values)
         return logits, values
 
     def outcome_values(self, observations: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
