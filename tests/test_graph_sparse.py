@@ -35,14 +35,17 @@ CASES = [
     (["base-4p", "extension-6p"], "extension-6p"),
 ]
 IDS = ["2p", "2p-padded", "random-4p", "6p"]
-MODES = [("gather", name) for name in FORMULATIONS] + [("kernel", None)]
-MODE_IDS = [f"gather-{name}" for name in FORMULATIONS] + ["kernel"]
+# kernel: the fused layer (the default), and PyTorch's LayerNorm and arithmetic around the gathers.
+MODES = [("gather", name) for name in FORMULATIONS] + [("kernel", None), ("kernel", "unfused")]
+MODE_IDS = [f"gather-{name}" for name in FORMULATIONS] + ["kernel", "kernel-unfused"]
 
 
 @pytest.fixture
 def formulation(monkeypatch):
     def use(name):
-        if name is not None:
+        if name == "unfused":
+            monkeypatch.setattr(graph_sparse, "FUSED_LAYER", False)
+        elif name is not None:
             monkeypatch.setattr(graph_sparse, "FORMULATION", name)
     return use
 
@@ -296,6 +299,28 @@ def test_the_operators_pass_gradcheck():
                                      nn.t_w, nt.t_w, ne.t_w, tn.t_w, en.t_w)
 
     assert torch.autograd.gradcheck(assemble, (n, t, e))
+    tables = (nn.idx, nt.idx, ne.idx, tn.idx, en.idx, nn.w, nt.w, ne.w, tn.w, en.w,
+              nn.t_w, nt.t_w, ne.t_w, tn.t_w, en.t_w)
+    hidden = 4  # LayerNorm of two units is a sign: four for a gradient worth checking
+    leaf = lambda *shape: torch.randn(*shape, generator=generator, dtype=torch.float64, requires_grad=True)
+    y = [leaf(size, hidden) for size in sizes]
+    norms = [leaf(hidden) for _ in range(6)]
+    assert torch.autograd.gradcheck(
+        lambda *inputs: graph_sparse.norm_assemble(*inputs, *tables, eps=1e-5), (*y, *norms))
+    u, bias = [leaf(size, hidden) for size in sizes], [leaf(hidden) for _ in range(3)]
+    valid = [(torch.rand(size, generator=generator) > 0.2).double() for size in sizes]
+    assert torch.autograd.gradcheck(lambda *inputs: graph_sparse.residual(*inputs, *valid), (*y, *u, *bias))
+
+
+def test_the_fused_layer_is_the_unfused_one(monkeypatch):
+    """The two operators of the fused layer against PyTorch's own LayerNorm, relu and
+    arithmetic, outputs and gradients (float64)."""
+    model = double(shared_model(["base-2p"], message_passing="kernel"))
+    obs = torch.from_numpy(rows(model, "base-2p", count=8)).double()
+    fused = outputs_and_gradients(model, obs)
+    monkeypatch.setattr(graph_sparse, "FUSED_LAYER", False)
+    logit, value, grad = differences(fused, outputs_and_gradients(model, obs))
+    assert logit <= 1e-11 and value <= 1e-10 and grad <= 1e-9, (logit, value, grad)
 
 
 # ---------------------------------------------------------------- training
@@ -359,6 +384,35 @@ def test_the_kernels_are_their_reference():
     want = graph_sparse.assemble_backward(*grads, *tables, *transposed)
     got = graph_sparse.assemble_backward(*map(cuda, (*grads, *tables, *transposed)))
     assert all(close(a, b) for a, b in zip(got, want))
+    # The fused layer's operators: more rows than the backward's warps (2,048) on the nodes.
+    assert sizes[0] < 2048
+    many, _ = small_tables(count=48)
+    sizes = [3 * size for size in sizes]
+    assert sizes[0] > 2048
+    nn, nt, ne, tn, en = (many.node_from_node, many.node_from_tile, many.node_from_edge, many.tile_from_node,
+                          many.edge_from_node)
+    tables = (nn.idx, nt.idx, ne.idx, tn.idx, en.idx)
+    weights, transposed = (nn.w, nt.w, ne.w, tn.w, en.w), (nn.t_w, nt.t_w, ne.t_w, tn.t_w, en.t_w)
+    rand = lambda *shape: torch.randn(*shape, generator=generator, dtype=torch.float64)
+    y, norms = [rand(size, hidden) for size in sizes], [rand(hidden) for _ in range(6)]
+    want = graph_sparse.norm_assemble(*y, *norms, *tables, *weights, *transposed, eps=1e-5)
+    got = graph_sparse.norm_assemble(*map(cuda, (*y, *norms, *tables, *weights, *transposed)), eps=1e-5)
+    assert all(close(a, b) for a, b in zip(got, want))
+    grads = [rand(*x.shape) for x in want]
+    want = graph_sparse.norm_assemble_backward(*grads, *y, *norms[:3], *tables, *transposed, eps=1e-5)
+    got = graph_sparse.norm_assemble_backward(*map(cuda, (*grads, *y, *norms[:3], *tables, *transposed)), eps=1e-5)
+    assert all(torch.allclose(a.double().cpu(), b, rtol=1e-4, atol=1e-3) for a, b in zip(got, want))  # sums of rows
+    assert all(close(a, b) for a, b in zip(got[:3], want[:3]))
+    u, bias = [rand(size, hidden) for size in sizes], [rand(hidden) for _ in range(3)]
+    valid = [(torch.rand(size, generator=generator) > 0.2).double() for size in sizes]
+    want = graph_sparse.residual(*y, *u, *bias, *valid)
+    got = graph_sparse.residual(*map(cuda, (*y, *u, *bias, *valid)))
+    assert all(close(a, b) for a, b in zip(got, want))
+    grads = [rand(*x.shape) for x in want]
+    want = graph_sparse.residual_backward(*grads, *u, *bias, *valid)
+    got = graph_sparse.residual_backward(*map(cuda, (*grads, *u, *bias, *valid)))
+    assert all(torch.allclose(a.double().cpu(), b, rtol=1e-4, atol=1e-3) for a, b in zip(got, want))
+    assert all(close(a, b) for a, b in zip(got[:6], want[:6]))
 
 
 @pytest.mark.gpu
@@ -381,11 +435,13 @@ def test_outputs_and_gradients_are_the_dense_networks_on_cuda(scenarios, scenari
 
 @pytest.mark.gpu
 @needs_kernels
-@pytest.mark.parametrize("mode", ["gather", "kernel"])
+@pytest.mark.parametrize("mode,name", [("gather", None), ("kernel", None), ("kernel", "unfused")],
+                         ids=["gather", "kernel", "kernel-unfused"])
 @pytest.mark.parametrize("compiled", [False, True], ids=["eager", "compiled"])
-def test_graph_m_matches_on_cuda(mode, compiled):
+def test_graph_m_matches_on_cuda(mode, name, compiled, formulation):
     """graph-m's shape (hidden 192: a kernel build of its own) on base-2p-fr rows, eager and as
     the trainer compiles it (``torch.compile(model.heads, dynamic=True)``)."""
+    formulation(name)
     model = wide_model()
     obs = torch.from_numpy(wide_rows(model, count=64)).cuda()
     other = twin(model, mode, wide=True).cuda()
