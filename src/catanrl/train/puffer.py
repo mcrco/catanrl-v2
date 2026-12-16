@@ -85,6 +85,10 @@ docs/experiments-implementation.md are handled here:
   the kernels (byte-identical rows are counted, not skipped: they are about 1%). More
   ``luck/*``: ``duplicate_share``, ``valued_rows_per_decision``, ``exact_steps``,
   ``refresh_s``. CUDA only.
+* ``train.rollout_kernels`` (optional; ``torch`` or unset: the module) ``fused`` / ``fused16`` runs
+  the rollout's policy forwards on the same kernels
+  (:class:`catanrl.train.puffer_policy.RolloutKernels`); the update stays the module's. Logs
+  ``rollout/exact_steps`` (steps run again in float32). CUDA only, same networks.
 """
 
 from __future__ import annotations
@@ -130,7 +134,8 @@ RUNNER_KEYS = frozenset({
 #: Keys of the ``train`` section that catanrl reads and PuffeRL does not.
 CATANRL_TRAIN_KEYS = frozenset({"algo", "lr_schedule", "kl_target", "lr_min", "lr_max", "log_interval",
                                 "muon_exclude", "muon_exclude_lr", "aux_coef", "freeze", "stop_epoch",
-                                "luck_baseline", "luck_fraction", "luck_moves", "luck_kernels"})
+                                "luck_baseline", "luck_fraction", "luck_moves", "luck_kernels",
+                                "rollout_kernels"})
 
 
 def resolve_device(device: str) -> str:
@@ -469,6 +474,7 @@ class CatanPuffeRL(pufferl.PuffeRL):
         if luck is not None:
             luck.update(self.uncompiled_policy.pop_luck())
             logs.update({f"luck/{k}": v for k, v in luck.items()})
+        logs.update({f"rollout/{k}": v for k, v in self.uncompiled_policy.pop_rollout_kernels().items()})
         if self.scaler is not None:
             logs.update(probe)
             logs.update({"amp/scale": self.scaler.get_scale(), "amp/optimizer_steps": self.amp_steps,
@@ -779,6 +785,11 @@ def _train_ppo(variant, writer, cfg, seed, launch, env_cfg, train, runtime, stri
         if not train.get("luck_baseline", False):
             raise ValueError("train.luck_kernels needs train.luck_baseline: true")
         check_luck_kernels(model, luck_kernels, device)
+    rollout_kernels = train.get("rollout_kernels") or "torch"
+    if rollout_kernels != "torch":
+        from catanrl.train.luck import check_luck_kernels
+
+        check_luck_kernels(model, rollout_kernels, device, "train.rollout_kernels")
     model.to(device)
 
     obs = cfg.get("obs") or {}
@@ -813,10 +824,20 @@ def _train_ppo(variant, writer, cfg, seed, launch, env_cfg, train, runtime, stri
         except BaseException:
             vecenv.close()
             raise
+    policy_kernels = None
+    if rollout_kernels != "torch":
+        from catanrl.train.puffer_policy import RolloutKernels
+
+        try:
+            policy_kernels = RolloutKernels(model, rollout_kernels, device, share=kernels)
+        except BaseException:
+            vecenv.close()
+            raise
     policy = PufferPolicy(model, num_rows=vecenv.num_agents, compile=bool(runtime.get("compile", False)),
                           critic_gamma=critic_gamma, aux_coef=_aux_coef(train, model), amp_dtype=half,
                           **({"luck": luck} if luck is not None else {}),
-                          **({"luck_kernels": kernels} if kernels is not None else {}))
+                          **({"luck_kernels": kernels} if kernels is not None else {}),
+                          **({"rollout_kernels": policy_kernels} if policy_kernels is not None else {}))
     config = puffer_config(train, runtime, rows=vecenv.num_agents, seed=rollout_seed,
                            data_dir=str(getattr(writer, "path", ".")), strict=strict, recurrent=policy.recurrent)
     stop_epoch = train.get("stop_epoch")

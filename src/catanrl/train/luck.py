@@ -338,32 +338,33 @@ class _Hashed:
         return int(torch.unique(torch.cat(self.hashes)).numel()) if self.hashes else 0
 
 
-def check_luck_kernels(model: Any, kernels: str, device: Any) -> None:
+def check_luck_kernels(model: Any, kernels: str, device: Any, key: str = "train.luck_kernels") -> None:
     """Refuse what ``train.luck_kernels: fused / fused16`` cannot run, before anything touches
     the device: a device that is not CUDA, a recurrent network, a seat-set network, and the
-    networks :class:`~catanrl.models.graph_kernels.FusedGraph` refuses."""
+    networks :class:`~catanrl.models.graph_kernels.FusedGraph` refuses. ``key`` is the config
+    key the errors name (``train.rollout_kernels`` has the same limits)."""
     if kernels not in ("fused", "fused16"):
-        raise ValueError(f"train.luck_kernels is torch, fused or fused16, not {kernels!r}")
+        raise ValueError(f"{key} is torch, fused or fused16, not {kernels!r}")
     if getattr(model, "recurrent", False):
-        raise ValueError(f"train.luck_kernels: {kernels} needs a feed-forward network (the luck baseline refuses "
+        raise ValueError(f"{key}: {kernels} needs a feed-forward network (the luck baseline refuses "
                          "a recurrent one: each chance outcome would need its memory)")
     if torch.device(device).type != "cuda":
-        raise ValueError(f"train.luck_kernels: {kernels} runs on CUDA (the fused kernels are CUDA's), not on "
-                         f"{torch.device(device).type}: set runtime.device: cuda or train.luck_kernels: torch")
+        raise ValueError(f"{key}: {kernels} runs on CUDA (the fused kernels are CUDA's), not on "
+                         f"{torch.device(device).type}: set runtime.device: cuda or {key}: torch")
     spec = getattr(model, "spec", {})
     if spec.get("class") == "seat":
-        raise ValueError(f"train.luck_kernels: {kernels} is not built for a seat-set network (model class seat: "
-                         "no value-only forward on catanrl.models.seat_kernels): use train.luck_kernels: torch")
+        raise ValueError(f"{key}: {kernels} is not built for a seat-set network (model class seat: "
+                         f"no value-only forward on catanrl.models.seat_kernels): use {key}: torch")
     if spec.get("class") != "graph" or not getattr(model, "shared", False) or getattr(model, "aux", False):
-        raise ValueError(f"train.luck_kernels: {kernels} runs shared-trunk graph networks without an aux head "
+        raise ValueError(f"{key}: {kernels} runs shared-trunk graph networks without an aux head "
                          f"(model class {spec.get('class')!r}, shared {bool(getattr(model, 'shared', False))}, "
-                         f"aux {bool(getattr(model, 'aux', False))}): use train.luck_kernels: torch")
+                         f"aux {bool(getattr(model, 'aux', False))}): use {key}: torch")
     hidden = int(model.backbone.hidden)
     if hidden < 32 or hidden % 32:
-        raise ValueError(f"train.luck_kernels: {kernels} needs a trunk width that is a multiple of 32 (the graph "
-                         f"kernels'), not {hidden}: use train.luck_kernels: torch")
+        raise ValueError(f"{key}: {kernels} needs a trunk width that is a multiple of 32 (the graph "
+                         f"kernels'), not {hidden}: use {key}: torch")
     if int(model.value_head.num_players) != int(model.num_players):
-        raise ValueError(f"train.luck_kernels: {kernels} needs a value slot per seat")
+        raise ValueError(f"{key}: {kernels} needs a value slot per seat")
 
 
 class LuckKernels:

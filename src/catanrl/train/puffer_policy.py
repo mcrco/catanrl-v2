@@ -72,6 +72,12 @@ the aux head's error per hidden feature (:meth:`PufferPolicy.pop_aux`).
   ``begin_rollout``, and the baseline (built with ``own_values``) gets the
   step's observations and never its stored values: every term of a luck comes
   from the kernels.
+* **The rollout's policy on the search's kernels** (``rollout_kernels``, a
+  :class:`RolloutKernels`; ``train.rollout_kernels`` fused / fused16): the acting
+  rows' logits and values of :meth:`PufferPolicy.forward_eval` come from the fused
+  kernels on the weights of the last ``begin_rollout``. The actions are sampled from
+  those logits and their log-probabilities stored, so PPO's ratio is still against
+  the policy that played; the update's own forward stays the float32 module.
 """
 
 from __future__ import annotations
@@ -115,6 +121,56 @@ def seat_rows(rows: torch.Tensor, present: torch.Tensor, max_players: int) -> tu
     return target, valid
 
 
+class RolloutKernels:
+    """``train.rollout_kernels``: the rollout's policy forward on the fused kernels.
+
+    ``kernels(observations)``: the legal-masked logits [N, A], the per-slot win probabilities
+    [N, P] (zero for absent seats) and the seats present [N, P], float32. :meth:`refresh`
+    folds the model's weights of the moment (before every rollout). A ``fused16`` forward in
+    which a half is not finite is run again on the float32 kernels (:attr:`exact_steps`).
+    ``share`` is a :class:`~catanrl.train.luck.LuckKernels` of the same kind and model: its net
+    is used, and its ``refresh`` (called first) is the only fold.
+    """
+
+    def __init__(self, model, kernels: str, device, *, share=None) -> None:
+        from catanrl.train.luck import check_luck_kernels
+
+        check_luck_kernels(model, kernels, device, "train.rollout_kernels")
+        self.model = model
+        self.kernels = kernels
+        self.shared = share is not None and share.kernels == kernels and share.model is model
+        if self.shared:
+            self.net = share.net
+        else:
+            from catanrl.models.graph_kernels import fused_forward
+
+            self.net = fused_forward(model, kernels)
+        self.exact_steps = 0
+
+    def refresh(self) -> None:
+        if not self.shared:
+            self.net.refresh(self.model)
+
+    def __call__(self, observations: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        net = self.net
+        logits, values, overflow = net.forward(observations)
+        flag = int(overflow)
+        if flag & 2 and self.kernels == "fused16":
+            self.exact_steps += 1
+            logits, values, overflow = net.exact(observations)
+            flag = int(overflow)
+        if flag & 1:
+            raise RuntimeError("train.rollout_kernels: a board has a node with more than three neighbours, edges or "
+                               "tiles, which the fused kernels cannot hold (use train.rollout_kernels: torch)")
+        if flag & 2 or not bool(torch.isfinite(values).all()):
+            raise RuntimeError("train.rollout_kernels: the float32 kernels' outputs are not finite")
+        start, width = net.spans["players"][0], net.spans["players"][1][-1]
+        rows = observations.shape[0]
+        present = observations[:, start: start + net.P * width].reshape(rows, net.P, width)[..., net.present]
+        # copies: the kernels' outputs are inference tensors, which the caller's in-place sums refuse
+        return logits.clone(), values.clone(), present
+
+
 class PufferPolicy(nn.Module):
     """The model behind PufferLib's ``forward_eval`` / ``forward`` / ``value_loss``."""
 
@@ -122,12 +178,15 @@ class PufferPolicy(nn.Module):
     clamp_targets = True
     #: train.luck_baseline: the rollout's luck per row (None: off, the plain PPO).
     luck = None
+    #: train.rollout_kernels fused / fused16: the acting rows' forward (None: the module's heads).
+    rollout_kernels = None
     #: train.luck_kernels fused / fused16: the luck rows' evaluator (None: the rollout's heads).
     luck_kernels = None
 
     def __init__(self, model: CatanModel, *, num_rows: int, compile: bool = False,
                  critic_gamma: float | None = None, aux_coef: float = 0.0,
-                 amp_dtype: torch.dtype | None = None, luck=None, luck_kernels=None) -> None:
+                 amp_dtype: torch.dtype | None = None, luck=None, luck_kernels=None,
+                 rollout_kernels=None) -> None:
         super().__init__()
         self.model = model
         self.recurrent = bool(getattr(model, "recurrent", False))
@@ -142,6 +201,10 @@ class PufferPolicy(nn.Module):
                 raise ValueError("luck_kernels need a LuckBaseline built with own_values: its luck would mix the "
                                  "kernels' values with the rollout's stored ones")
             self.luck_kernels = luck_kernels
+        if rollout_kernels is not None:
+            if self.recurrent:
+                raise ValueError("rollout_kernels need a feed-forward network")
+            self.rollout_kernels = rollout_kernels
         self.clamp_targets = luck is None
         # [trained value targets, those outside [0, 1]] since the last pop_luck.
         self._target_counts = [0.0, 0.0]
@@ -226,11 +289,15 @@ class PufferPolicy(nn.Module):
             done = state.get("done") if state is not None else None
             self._reset_memory(rows, observations.device, done)
         if acting.numel():
-            with self._autocast(observations.device):
-                act_logits, value_logits, present = self._rollout_heads(observations.index_select(0, acting),
-                                                                        acting)
-            logits.index_copy_(0, acting, act_logits.float())
-            probs = torch.sigmoid(value_logits.float()) * present
+            if self.rollout_kernels is not None:
+                act_logits, probs, present = self.rollout_kernels(observations.index_select(0, acting))
+                logits.index_copy_(0, acting, act_logits)
+            else:
+                with self._autocast(observations.device):
+                    act_logits, value_logits, present = self._rollout_heads(observations.index_select(0, acting),
+                                                                            acting)
+                logits.index_copy_(0, acting, act_logits.float())
+                probs = torch.sigmoid(value_logits.float()) * present
             target, valid = seat_rows(acting, present, self.max_players)
             values[target[valid]] = probs[valid]
             self._track(probs, present)
@@ -285,8 +352,18 @@ class PufferPolicy(nn.Module):
             self._memory_start = (self._memory[0].clone(), self._memory[1].clone())
         if self.luck_kernels is not None:
             self.luck_kernels.refresh()  # the weights moved in the update
+        if self.rollout_kernels is not None:
+            self.rollout_kernels.refresh()
         if self.luck is not None:
             self.luck.begin()
+
+    def pop_rollout_kernels(self) -> dict[str, float]:
+        """``exact_steps``: the rollout steps since the last pop whose half forward overflowed and
+        ran in float32. Empty without ``rollout_kernels``."""
+        if self.rollout_kernels is None:
+            return {}
+        steps, self.rollout_kernels.exact_steps = self.rollout_kernels.exact_steps, 0
+        return {"exact_steps": float(steps)}
 
     def pop_luck(self) -> dict[str, float]:
         """``targets_outside``: the share of the critic's trained targets outside [0, 1]

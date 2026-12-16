@@ -147,8 +147,10 @@ TRAIN_OPTIONAL: dict[str, dict[str, Any]] = {
     # it, the other seats' sampled moves subtracted too (false: off); luck_kernels: what values the
     # luck rows (torch: the rollout's own module, as before the key; fused / fused16: the search's
     # CUDA kernels, catanrl.models.graph_kernels, folded from the live weights every rollout)
+    # rollout_kernels: what runs the rollout's policy forwards (the same three choices; torch: the
+    # module, as before the key)
     "ppo": {"stop_epoch": None, "luck_baseline": False, "luck_fraction": 1.0, "luck_moves": False,
-            "luck_kernels": "torch"},
+            "luck_kernels": "torch", "rollout_kernels": "torch"},
     "alphazero": {"reuse": False, "outcome_vp_coef": 0.0, "outcome_turns_coef": 0.0},
 }
 #: ``forced_playouts`` / ``root_policy_temperature`` (AlphaZero): KataGo's forced playouts and
@@ -163,7 +165,8 @@ TRAIN_OPTIONAL["alphazero"]["exclude_inflight"] = False
 #: ``gumbel`` with ``root: puct`` searches the full-budget moves with a Gumbel root and leaves the
 #: fast ones as they are (catanrl.train.alphazero; ``puct``: unset, every search has ``root``'s).
 TRAIN_OPTIONAL["alphazero"]["full_root"] = "puct"
-#: train.luck_kernels of a PPO run: what values the luck rows (catanrl.train.luck).
+#: train.luck_kernels of a PPO run: what values the luck rows (catanrl.train.luck); and
+#: train.rollout_kernels: what runs the rollout's policy forwards (catanrl.train.puffer_policy).
 LUCK_KERNELS = ("torch", "fused", "fused16")
 #: train.precision of a PPO run: float32; bfloat16 (PuffeRL's own autocast, with train.amp);
 #: float16 (needs train.amp: catanrl.train.puffer's autocast and GradScaler).
@@ -536,7 +539,7 @@ def _check_luck(train: Mapping[str, Any]) -> None:
     """train.luck_baseline (optional: true), train.luck_fraction (optional: the share of
     chance events it covers, in (0, 1), with luck_baseline), train.luck_moves (optional:
     true, with luck_baseline) and train.luck_kernels (optional: fused or fused16, with
-    luck_baseline)."""
+    luck_baseline); and train.rollout_kernels (optional: fused or fused16, with or without)."""
     luck = train.get("luck_baseline", False)
     if not isinstance(luck, bool):
         raise ConfigError(f"train.luck_baseline is true or false, not {luck!r}")
@@ -556,6 +559,9 @@ def _check_luck(train: Mapping[str, Any]) -> None:
         raise ConfigError(f"train.luck_kernels is one of {', '.join(LUCK_KERNELS)}, not {kernels!r}")
     if kernels != "torch" and not luck:
         raise ConfigError("train.luck_kernels needs train.luck_baseline: true")
+    rollout = train.get("rollout_kernels", "torch")
+    if not isinstance(rollout, str) or rollout not in LUCK_KERNELS:
+        raise ConfigError(f"train.rollout_kernels is one of {', '.join(LUCK_KERNELS)}, not {rollout!r}")
 
 
 def _check_alphazero_full_root(train: Mapping[str, Any]) -> None:
