@@ -135,7 +135,7 @@ RUNNER_KEYS = frozenset({
 CATANRL_TRAIN_KEYS = frozenset({"algo", "lr_schedule", "kl_target", "lr_min", "lr_max", "log_interval",
                                 "muon_exclude", "muon_exclude_lr", "aux_coef", "freeze", "stop_epoch",
                                 "luck_baseline", "luck_fraction", "luck_moves", "luck_kernels",
-                                "rollout_kernels"})
+                                "rollout_kernels", "layer_products"})
 
 
 def resolve_device(device: str) -> str:
@@ -789,6 +789,10 @@ def _train_ppo(variant, writer, cfg, seed, launch, env_cfg, train, runtime, stri
         check_luck_kernels(model, luck_kernels, device)
     if runtime.get("luck_async") and (luck_kernels == "torch" or train.get("luck_moves", False)):
         raise ValueError("runtime.luck_async needs train.luck_kernels fused / fused16, without train.luck_moves")
+    if (train.get("layer_products") or "float32") == "bf16":
+        from catanrl.models.graph_sparse import set_half_products
+
+        set_half_products(model)  # before anything compiles it
     rollout_kernels = train.get("rollout_kernels") or "torch"
     if rollout_kernels != "torch":
         from catanrl.train.luck import check_luck_kernels

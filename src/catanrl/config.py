@@ -153,8 +153,10 @@ TRAIN_OPTIONAL: dict[str, dict[str, Any]] = {
     # CUDA kernels, catanrl.models.graph_kernels, folded from the live weights every rollout)
     # rollout_kernels: what runs the rollout's policy forwards (the same three choices; torch: the
     # module, as before the key)
+    # layer_products: the update's stacked matrix products in the graph layers (float32, or bf16:
+    # catanrl.models.graph_sparse.set_half_products; the weights and the optimizer stay float32)
     "ppo": {"stop_epoch": None, "luck_baseline": False, "luck_fraction": 1.0, "luck_moves": False,
-            "luck_kernels": "torch", "rollout_kernels": "torch"},
+            "luck_kernels": "torch", "rollout_kernels": "torch", "layer_products": "float32"},
     "alphazero": {"reuse": False, "outcome_vp_coef": 0.0, "outcome_turns_coef": 0.0},
 }
 #: ``forced_playouts`` / ``root_policy_temperature`` (AlphaZero): KataGo's forced playouts and
@@ -566,6 +568,11 @@ def _check_luck(train: Mapping[str, Any]) -> None:
     rollout = train.get("rollout_kernels", "torch")
     if not isinstance(rollout, str) or rollout not in LUCK_KERNELS:
         raise ConfigError(f"train.rollout_kernels is one of {', '.join(LUCK_KERNELS)}, not {rollout!r}")
+    products = train.get("layer_products", "float32")
+    if products not in ("float32", "bf16"):
+        raise ConfigError(f"train.layer_products is float32 or bf16, not {products!r}")
+    if products == "bf16" and train.get("precision", "float32") != "float32":
+        raise ConfigError("train.layer_products: bf16 needs train.precision: float32 (no autocast around it)")
 
 
 def _check_alphazero_full_root(train: Mapping[str, Any]) -> None:
