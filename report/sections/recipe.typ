@@ -814,7 +814,24 @@ It saves 1.55 s of a 25.8 s epoch (6%). Not used in a run yet; off by default.
   caption: [Epoch time by precision and power cap. TF32: float32 storage, matrix products on the tensor cores with 10-bit mantissas; PyTorch's default here, and a no-op on the 2070 Super.],
 ) <tab:recipe-5070ti>
 - *The card* makes an epoch 2.6 times faster. The 250 W cap costs TF32 nothing; float32 reached 261 W before the cap, so it may lose a little (not measured).
-- *bfloat16 and float16* save 1% over TF32. The run stays on TF32. The half-precision rows needed a patch in the benchmark: `message_passing: kernel` fails under autocast.
+- *bfloat16 and float16* save 1% here only because the benchmark converted to float32 around every product (`message_passing: kernel` fails under autocast). The products themselves run 2.4 times faster in bfloat16 (80 against 33 TFLOP/s), and a version built for it is below.
+
+#lead[Closer to the hardware's limit] (2026-12-17, Marco: "i wanna try to get as close to roofline as possible"). The matrix products already ran at TF32's limit and the layer kernels at the memory's, so what was left was waiting and the number format. Medians after the first three epochs of `graph-m-2p-luck-warm3`'s training in a scratch folder, 250 W:
+#figure(
+  btable(
+    columns: (1fr, auto, auto, auto, auto),
+    align: (left, right, right, right, right),
+    header: ([Training], [Epochs], [Epoch], [Rollout], [Update]),
+    [No waits for logged numbers in the update], [7], [8.98 s], [4.20 s], [4.68 s],
+    [+ luck rows in the background], [11], [7.49 s], [2.80 s], [4.69 s],
+    [+ layer products in bfloat16], [9], [6.42 s], [2.84 s], [3.59 s],
+    [+ micro-batches of 8,192 rows instead of 2,048], [9], [6.68 s], [3.25 s], [3.43 s],
+  ),
+  caption: [Epoch time as each change is added.],
+) <tab:recipe-roofline>
+- *Luck rows in the background* (`runtime.luck_async`): the GPU values them on a stream of its own while the engine plays on. The luck matches the one valued in place to 2e-6. In `graph-m-2p-luck-warm3` from epoch 367. The update's changes are bit for bit neutral.
+- *bfloat16 products* (`train.layer_products: bf16`, off by default): only each layer's stacked inputs, updates and their gradients are bfloat16; the weights, the embeddings between layers, the LayerNorms and the optimizer stay float32. On random loss weights a parameter's gradient is a median 3.3% away from float32's; the same code in float16 is 0.4% away, so this is rounding. *Strength not tested*: not used in a run yet.
+- *Larger micro-batches* gain nothing overall and change the advantage normalization: dropped.
 
 #lead[The opponent's moves] (`train.luck_moves`, Marco: "yes lets do that"). Subtracts, for the seats not acting, the value of the move played minus the policy-weighted mean over all legal moves. Exact, 27 more rows a decision. On the CPU with the epoch-3,500 weights it left 28.7% of the advantages' variance against 28.9% without it: the opponent's top move has 96% of the probability on average, so there is little to remove. Left off (Marco, 2026-12-15).
 
