@@ -20,7 +20,7 @@ def test_only_the_rollouts_keys_take_it():
     from catanrl.search.evaluator import BatchEvaluator
 
     with pytest.raises(ValueError, match="kernels must be"):
-        BatchEvaluator(torch.nn.Linear(1, 1), device="cpu", kernels="fast16")
+        BatchEvaluator(wide_model(), device="cpu", kernels="fast16")
     with pytest.raises(ConfigError):
         resolved(rollout_kernels="fast")
 
