@@ -798,6 +798,24 @@ No duplicate rows occur within a step (0.0%), so nothing is deduplicated.
 ) <tab:recipe-rollout-kernels>
 It saves 1.55 s of a 25.8 s epoch (6%). Not used in a run yet; off by default.
 
+#lead[On an RTX 5070 Ti] (installed 2026-12-17; Marco asked for the cost of a 250 W cap and whether bf16 is the better format). `graph-m-2p-luck-warm3`'s training in a scratch folder, medians of 21 to 23 epochs after the first, no evals. The precision is that of the update's matrix products; the luck rows and the rollout run on the float16 kernels throughout:
+#figure(
+  btable(
+    columns: (1fr, auto, auto, auto, auto, auto),
+    align: (left, right, right, right, right, right),
+    header: ([Update precision], [Cap], [Epoch], [Update], [Mean power], [Peak power]),
+    [float32, RTX 2070 Super], [–], [24.0 s], [15.8 s], [–], [–],
+    [TF32], [300 W], [9.26 s], [5.07 s], [179 W], [216 W],
+    [TF32], [250 W], [9.24 s], [5.04 s], [179 W], [217 W],
+    [float32], [250 W], [10.39 s], [6.07 s], [201 W], [246 W],
+    [bfloat16], [250 W], [9.17 s], [4.92 s], [165 W], [200 W],
+    [float16], [250 W], [9.14 s], [4.90 s], [166 W], [202 W],
+  ),
+  caption: [Epoch time by precision and power cap. TF32: float32 storage, matrix products on the tensor cores with 10-bit mantissas; PyTorch's default here, and a no-op on the 2070 Super.],
+) <tab:recipe-5070ti>
+- *The card* makes an epoch 2.6 times faster. The 250 W cap costs TF32 nothing; float32 reached 261 W before the cap, so it may lose a little (not measured).
+- *bfloat16 and float16* save 1% over TF32. The run stays on TF32. The half-precision rows needed a patch in the benchmark: `message_passing: kernel` fails under autocast.
+
 #lead[The opponent's moves] (`train.luck_moves`, Marco: "yes lets do that"). Subtracts, for the seats not acting, the value of the move played minus the policy-weighted mean over all legal moves. Exact, 27 more rows a decision. On the CPU with the epoch-3,500 weights it left 28.7% of the advantages' variance against 28.9% without it: the opponent's top move has 96% of the probability on average, so there is little to remove. Left off (Marco, 2026-12-15).
 
 #repro(```sh
