@@ -155,7 +155,7 @@ class RolloutKernels:
         net = self.net
         logits, values, overflow = net.forward(observations)
         flag = int(overflow)
-        if flag & 2 and self.kernels == "fused16":
+        if flag & 2 and self.kernels != "fused":
             self.exact_steps += 1
             logits, values, overflow = net.exact(observations)
             flag = int(overflow)

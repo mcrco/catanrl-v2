@@ -127,7 +127,7 @@ def test_what_the_kernels_cannot_run_is_refused_before_the_device_is_touched(mon
                 check_luck_kernels(graph_stub(), kernels, device)
             with pytest.raises(ValueError, match="runs on CUDA"):
                 LuckKernels(graph_stub(), kernels, device)
-    with pytest.raises(ValueError, match="torch, fused or fused16"):
+    with pytest.raises(ValueError, match="torch, fused, fused16 or fast16"):
         check_luck_kernels(graph_stub(), "torch", "cuda")
     with pytest.raises(ValueError, match="feed-forward"):
         check_luck_kernels(graph_stub(recurrent=True), "fused", "cuda")

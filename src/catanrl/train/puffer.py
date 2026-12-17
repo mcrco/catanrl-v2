@@ -793,6 +793,10 @@ def _train_ppo(variant, writer, cfg, seed, launch, env_cfg, train, runtime, stri
         from catanrl.models.graph_sparse import set_half_products
 
         set_half_products(model)  # before anything compiles it
+    if runtime.get("fused_turns"):
+        from catanrl.models.graph_sparse import set_fused_turns
+
+        set_fused_turns(model)
     rollout_kernels = train.get("rollout_kernels") or "torch"
     if rollout_kernels != "torch":
         from catanrl.train.luck import check_luck_kernels

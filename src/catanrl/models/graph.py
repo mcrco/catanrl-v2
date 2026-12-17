@@ -291,8 +291,11 @@ class GraphTrunk(nn.Module):
                            + self.tile_dice_projection(rows.tiles[..., self.plain_tiles:]))
         tiles = inject(self.tile_injection, torch.relu(tile_inputs), topo.tile_valid)
         edges = inject(self.edge_injection, torch.relu(self.edge_projection(rows.edges)), topo.edge_valid)
-        for layer in self.layers:
-            nodes, tiles, edges = layer(nodes, tiles, edges, topo)
+        if split and graph_sparse.turned(self.layers):
+            nodes, tiles, edges = graph_sparse.kernel_stack(self.layers, nodes, tiles, edges, topo)
+        else:
+            for layer in self.layers:
+                nodes, tiles, edges = layer(nodes, tiles, edges, topo)
         if self.message_passing != "dense":  # NaN for a row the neighbour tables cannot hold
             nodes, tiles, edges = nodes * topo.poison, tiles * topo.poison, edges * topo.poison
         pooled = torch.cat(

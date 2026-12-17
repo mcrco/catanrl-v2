@@ -138,6 +138,10 @@ OPTIONAL["runtime.eval_cache_mb"] = None
 #: background, on a device stream of their own, while the engine plays on (train.luck_kernels
 #: fused / fused16 without train.luck_moves; catanrl.train.luck.LuckBaseline, ``background``).
 OPTIONAL["runtime.luck_async"] = None
+#: ``runtime.fused_turns`` (unhashed; unset: off): the PPO update runs each graph layer's end and the
+#: next one's LayerNorm as one kernel (model.args.message_passing: kernel; the same arithmetic up to
+#: float rounding: catanrl.models.graph_sparse.kernel_stack).
+OPTIONAL["runtime.fused_turns"] = None
 #: Train keys of an algo that its ``configs/train/<algo>.yaml`` leaves out, with the value that
 #: means "unset": like :data:`OPTIONAL`, a config without them (or with them unset, dropped at
 #: resolution) hashes as it did before they existed. ``stop_epoch``: end the run after that
@@ -173,7 +177,8 @@ TRAIN_OPTIONAL["alphazero"]["exclude_inflight"] = False
 TRAIN_OPTIONAL["alphazero"]["full_root"] = "puct"
 #: train.luck_kernels of a PPO run: what values the luck rows (catanrl.train.luck); and
 #: train.rollout_kernels: what runs the rollout's policy forwards (catanrl.train.puffer_policy).
-LUCK_KERNELS = ("torch", "fused", "fused16")
+#: ``fast16`` (catanrl.models.graph_fast) is for these two alone: no search or match runs it.
+LUCK_KERNELS = ("torch", "fused", "fused16", "fast16")
 #: train.precision of a PPO run: float32; bfloat16 (PuffeRL's own autocast, with train.amp);
 #: float16 (needs train.amp: catanrl.train.puffer's autocast and GradScaler).
 PRECISIONS = ("float32", "bfloat16", "float16")

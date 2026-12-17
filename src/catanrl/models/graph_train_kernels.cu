@@ -178,7 +178,8 @@ __global__ void norm_kernel(Norm<S> a0, Norm<S> a1, Norm<S> a2, float eps) {
   float v[HPL];
   load(v, a.y + d * H, lane);
   normalize(v, eps);
-  for (int k = 0; k < HPL; ++k) { const int h = lane + 32 * k; a.X[d * a.stride + h] = narrow<S>(v[k] * a.g[h] + a.b[h]); }
+  for (int k = 0; k < HPL; ++k) { const int h = lane + 32 * k; v[k] = v[k] * a.g[h] + a.b[h]; }
+  store(a.X + d * a.stride, v, lane);
 }
 
 // The gathered columns of the GEMM inputs, from their first H columns (in place: a row's other
@@ -280,10 +281,12 @@ __global__ void residual_kernel(Residual<S> a0, Residual<S> a1, Residual<S> a2) 
   const int lane = threadIdx.x & 31;
   if (d >= a.count) return;
   const float m = a.valid[d];
+  float v[HPL];  // every read before the first write: a read after a write waits for it
   for (int k = 0; k < HPL; ++k) {
     const int h = lane + 32 * k;
-    a.y[d * H + h] = (a.x[d * H + h] + fmaxf(wide(a.u[d * H + h]) + a.b[h], 0.f)) * m;
+    v[k] = (a.x[d * H + h] + fmaxf(wide(a.u[d * H + h]) + a.b[h], 0.f)) * m;
   }
+  store(a.y + d * H, v, lane);
 }
 
 template <typename S>
@@ -304,16 +307,107 @@ __global__ void residual_backward_kernel(ResidualBack<S> a0, ResidualBack<S> a1,
   float sb[HPL] = {};
   for (long d = warp; d < a.count; d += a.warps) {
     const float m = a.valid[d];
+    float gx[HPL], gu[HPL];
     for (int k = 0; k < HPL; ++k) {
       const int h = lane + 32 * k;
-      const float gx = a.gy[d * H + h] * m;
-      const float gu = wide(a.u[d * H + h]) + a.b[h] > 0.f ? gx : 0.f;
-      a.gx[d * H + h] = gx;
-      a.gu[d * H + h] = narrow<S>(gu);
-      sb[k] += gu;
+      gx[k] = a.gy[d * H + h] * m;
+      gu[k] = wide(a.u[d * H + h]) + a.b[h] > 0.f ? gx[k] : 0.f;
+      sb[k] += gu[k];
     }
+    store(a.gx + d * H, gx, lane);
+    store(a.gu + d * H, gu, lane);
   }
   store(a.pb + warp * H, sb, lane);
+}
+
+// One layer's end and the next one's LayerNorm in one pass (then fill_kernel):
+// y = (x + relu(u + c)) * valid, X[:, 0:H] = LayerNorm(y).
+template <typename S>
+struct Turn {
+  const float* x; const S* u; const float* c; const float* valid;
+  float* y;
+  const float* g; const float* b;  // the next LayerNorm's weight and bias
+  S* X; int stride;
+  long count;
+};
+
+template <typename S>
+__global__ void turn_kernel(Turn<S> a0, Turn<S> a1, Turn<S> a2, float eps) {
+  const Turn<S> a = blockIdx.y == 0 ? a0 : blockIdx.y == 1 ? a1 : a2;
+  const long d = ((long)blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+  const int lane = threadIdx.x & 31;
+  if (d >= a.count) return;
+  const float m = a.valid[d];
+  float v[HPL];
+  for (int k = 0; k < HPL; ++k) {
+    const int h = lane + 32 * k;
+    v[k] = (a.x[d * H + h] + fmaxf(wide(a.u[d * H + h]) + a.c[h], 0.f)) * m;
+  }
+  store(a.y + d * H, v, lane);
+  normalize(v, eps);
+  for (int k = 0; k < HPL; ++k) { const int h = lane + 32 * k; v[k] = v[k] * a.g[h] + a.b[h]; }
+  store(a.X + d * a.stride, v, lane);
+}
+
+template <typename S>
+struct TurnBack {
+  const float* gy; const float* y; const S* u; const float* c; const float* valid; const float* g;
+  float* gx; S* gu;
+  float* pg; float* pb; float* pc;  // [warps, H] partial sums: the LayerNorm's weight and bias, the update's bias
+  long count; int warps;
+};
+
+// turn + fill's gradient: the LayerNorm's (norm_backward_kernel), the gradient gy that y has from
+// the next layer's end added to it, then the residual step's (residual_backward_kernel).
+template <typename S>
+__global__ void turn_backward_kernel(const S* __restrict__ GN, const S* __restrict__ GT, const S* __restrict__ GE,
+                                     Tables a, TurnBack<S> n0, TurnBack<S> n1, TurnBack<S> n2, float eps) {
+  const int type = blockIdx.y;
+  const TurnBack<S> n = type == 0 ? n0 : type == 1 ? n1 : n2;
+  const long warp = ((long)blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+  const int lane = threadIdx.x & 31;
+  if (warp >= n.warps) return;
+  float sg[HPL] = {}, sb[HPL] = {}, sc[HPL] = {};
+  for (long d = warp; d < n.count; d += n.warps) {
+    float gz[HPL];
+    if (type == 0) {
+      load(gz, GN + d * 4 * H, lane);
+      gather_row<3>(gz, GN, 4 * H, H, a.nn, a.wnn, d, lane);
+      gather_row<3>(gz, GT, 2 * H, H, a.nt, a.wnt, d, lane);
+      gather_row<3>(gz, GE, 2 * H, H, a.ne, a.wne, d, lane);
+    } else if (type == 1) {
+      load(gz, GT + d * 2 * H, lane);
+      gather_row<6>(gz, GN, 4 * H, 2 * H, a.tn, a.wtn, d, lane);
+    } else {
+      load(gz, GE + d * 2 * H, lane);
+      gather_row<2>(gz, GN, 4 * H, 3 * H, a.en, a.wen, d, lane);
+    }
+    float z[HPL];
+    load(z, n.y + d * H, lane);
+    const float rstd = normalize(z, eps);
+    float s1 = 0.f, s2 = 0.f;
+    for (int k = 0; k < HPL; ++k) {
+      const float t = gz[k] * n.g[lane + 32 * k];
+      sb[k] += gz[k];
+      sg[k] += gz[k] * z[k];
+      gz[k] = t;
+      s1 += t;
+      s2 += t * z[k];
+    }
+    const float m1 = warp_sum(s1) / H, m2 = warp_sum(s2) / H, m = n.valid[d];
+    float gu[HPL];
+    for (int k = 0; k < HPL; ++k) {
+      const int h = lane + 32 * k;
+      gz[k] = (n.gy[d * H + h] + rstd * (gz[k] - m1 - z[k] * m2)) * m;
+      gu[k] = wide(n.u[d * H + h]) + n.c[h] > 0.f ? gz[k] : 0.f;
+      sc[k] += gu[k];
+    }
+    store(n.gx + d * H, gz, lane);
+    store(n.gu + d * H, gu, lane);
+  }
+  store(n.pg + warp * H, sg, lane);
+  store(n.pb + warp * H, sb, lane);
+  store(n.pc + warp * H, sc, lane);
 }
 
 void check(const torch::Tensor& x, int64_t width, const char* what) {
@@ -596,11 +690,114 @@ std::vector<torch::Tensor> residual_backward(std::vector<torch::Tensor> gy, std:
   return u[0].scalar_type() == torch::kBFloat16 ? residual_backward_as<bf16>(gy, u, b, valid) : residual_backward_as<float>(gy, u, b, valid);
 }
 
+template <typename S>
+std::vector<torch::Tensor> turn_as(std::vector<torch::Tensor> x, std::vector<torch::Tensor> u,
+                                   std::vector<torch::Tensor> c, std::vector<torch::Tensor> valid,
+                                   std::vector<torch::Tensor> g, std::vector<torch::Tensor> b, double eps,
+                                   std::vector<torch::Tensor> idx, std::vector<torch::Tensor> w) {
+  const int widths[3] = {4 * H, 2 * H, 2 * H};
+  std::vector<torch::Tensor> y(3), X(3);
+  Turn<S> a[3];
+  long most = 0;
+  for (int t = 0; t < 3; ++t) {
+    const long count = x[t].size(0);
+    check(x[t], H, "turn");
+    check_stacked<S>(u[t], H, "turn (update)");
+    TORCH_CHECK(u[t].size(0) == count, "turn: the update's rows");
+    for (const auto* v : {&c[t], &g[t], &b[t]}) check_vector(*v, H, "turn (parameter)");
+    check_vector(valid[t], count, "turn (valid)");
+    y[t] = torch::empty_like(x[t]);
+    X[t] = torch::empty({count, widths[t]}, u[t].options());
+    a[t] = Turn<S>{x[t].data_ptr<float>(), ptr<S>(u[t]), c[t].data_ptr<float>(), valid[t].data_ptr<float>(),
+                   y[t].data_ptr<float>(), g[t].data_ptr<float>(), b[t].data_ptr<float>(), ptr<S>(X[t]), widths[t],
+                   count};
+    most = std::max(most, count);
+  }
+  Tables k = tables(idx[0], idx[1], idx[2], idx[3], idx[4], w[0], w[1], w[2], w[3], w[4], x[0].size(0), x[1].size(0),
+                    x[2].size(0));
+  if (most > 0) {
+    const int threads = 256;
+    auto stream = at::cuda::getCurrentCUDAStream();
+    turn_kernel<S><<<grid(most, 3, threads), threads, 0, stream>>>(a[0], a[1], a[2], (float)eps);
+    fill_kernel<S><<<grid(most, 3, threads), threads, 0, stream>>>(k, ptr<S>(X[0]), ptr<S>(X[1]), ptr<S>(X[2]));
+  }
+  return {y[0], y[1], y[2], X[0], X[1], X[2]};
+}
+
+// residual, then norm_assemble of its result with the next layer's LayerNorms (g, b): returns y x 3
+// and the next GEMM inputs x 3, of u's type. idx, w: the five tables in norm_assemble's order.
+std::vector<torch::Tensor> turn(std::vector<torch::Tensor> x, std::vector<torch::Tensor> u,
+                                std::vector<torch::Tensor> c, std::vector<torch::Tensor> valid,
+                                std::vector<torch::Tensor> g, std::vector<torch::Tensor> b, double eps,
+                                std::vector<torch::Tensor> idx, std::vector<torch::Tensor> w) {
+  TORCH_CHECK(x.size() == 3 && u.size() == 3 && c.size() == 3 && valid.size() == 3 && g.size() == 3 &&
+              b.size() == 3 && idx.size() == 5 && w.size() == 5, "turn: three entity types, five tables");
+  return u[0].scalar_type() == torch::kBFloat16 ? turn_as<bf16>(x, u, c, valid, g, b, eps, idx, w)
+                                                : turn_as<float>(x, u, c, valid, g, b, eps, idx, w);
+}
+
+template <typename S>
+std::vector<torch::Tensor> turn_backward_as(std::vector<torch::Tensor> gy, std::vector<torch::Tensor> G,
+                                            std::vector<torch::Tensor> y, std::vector<torch::Tensor> u,
+                                            std::vector<torch::Tensor> c, std::vector<torch::Tensor> valid,
+                                            std::vector<torch::Tensor> g, double eps, std::vector<torch::Tensor> idx,
+                                            std::vector<torch::Tensor> w) {
+  const int widths[3] = {4 * H, 2 * H, 2 * H};
+  std::vector<torch::Tensor> out(15);  // gx, gu, then the partial sums pg, pb, pc, three each
+  TurnBack<S> n[3];
+  int most = 0;
+  for (int t = 0; t < 3; ++t) {
+    const long count = y[t].size(0);
+    check(gy[t], H, "turn_backward (gradient)");
+    check(y[t], H, "turn_backward");
+    check_stacked<S>(G[t], widths[t], "turn_backward (stacked gradient)");
+    check_stacked<S>(u[t], H, "turn_backward (update)");
+    TORCH_CHECK(gy[t].size(0) == count && G[t].size(0) == count && u[t].size(0) == count, "turn_backward: rows");
+    check_vector(c[t], H, "turn_backward (bias)");
+    check_vector(g[t], H, "turn_backward (weight)");
+    check_vector(valid[t], count, "turn_backward (valid)");
+    const int warps = (int)std::min<long>(count, WARPS);
+    out[t] = torch::empty_like(y[t]);
+    out[3 + t] = torch::empty_like(u[t]);
+    for (int k = 2; k < 5; ++k) out[3 * k + t] = torch::empty({warps, H}, y[t].options());
+    n[t] = TurnBack<S>{gy[t].data_ptr<float>(), y[t].data_ptr<float>(), ptr<S>(u[t]), c[t].data_ptr<float>(),
+                       valid[t].data_ptr<float>(), g[t].data_ptr<float>(), out[t].data_ptr<float>(),
+                       ptr<S>(out[3 + t]), out[6 + t].data_ptr<float>(), out[9 + t].data_ptr<float>(),
+                       out[12 + t].data_ptr<float>(), count, warps};
+    most = std::max(most, warps);
+  }
+  Tables a = tables(idx[0], idx[1], idx[2], idx[3], idx[4], w[0], w[1], w[2], w[3], w[4], y[0].size(0), y[1].size(0),
+                    y[2].size(0));
+  if (most > 0) {
+    const int threads = 256;
+    turn_backward_kernel<S><<<grid(most, 3, threads), threads, 0, at::cuda::getCurrentCUDAStream()>>>(
+        ptr<S>(G[0]), ptr<S>(G[1]), ptr<S>(G[2]), a, n[0], n[1], n[2], (float)eps);
+  }
+  return out;
+}
+
+// turn's gradient: gy, G: those of its outputs; the tables with the transposed weights as
+// norm_assemble_backward. Returns gx x 3, gu x 3, then partial sums (sum over the first dimension)
+// of the gradients of the LayerNorm weights x 3, of their biases x 3, of the update biases x 3.
+std::vector<torch::Tensor> turn_backward(std::vector<torch::Tensor> gy, std::vector<torch::Tensor> G,
+                                         std::vector<torch::Tensor> y, std::vector<torch::Tensor> u,
+                                         std::vector<torch::Tensor> c, std::vector<torch::Tensor> valid,
+                                         std::vector<torch::Tensor> g, double eps, std::vector<torch::Tensor> idx,
+                                         std::vector<torch::Tensor> w) {
+  TORCH_CHECK(gy.size() == 3 && G.size() == 3 && y.size() == 3 && u.size() == 3 && c.size() == 3 &&
+              valid.size() == 3 && g.size() == 3 && idx.size() == 5 && w.size() == 5,
+              "turn_backward: three entity types, five tables");
+  return u[0].scalar_type() == torch::kBFloat16 ? turn_backward_as<bf16>(gy, G, y, u, c, valid, g, eps, idx, w)
+                                                : turn_backward_as<float>(gy, G, y, u, c, valid, g, eps, idx, w);
+}
+
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("norm_assemble", &norm_assemble);
   m.def("norm_assemble_backward", &norm_assemble_backward);
   m.def("residual", &residual);
   m.def("residual_backward", &residual_backward);
+  m.def("turn", &turn);
+  m.def("turn_backward", &turn_backward);
   m.def("gather_sum", &gather_sum);
   m.def("assemble", &assemble);
   m.def("assemble_backward", &assemble_backward);

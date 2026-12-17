@@ -104,6 +104,10 @@ def fused_forward(model, kernels: str = "fused"):
     ``seat``) :class:`~catanrl.models.seat_kernels.FusedSeat` / ``FusedSeat16``. Each refuses
     what it does not run."""
     half = kernels == "fused16"
+    if kernels == "fast16":  # a PPO rollout's own (train.luck_kernels, train.rollout_kernels)
+        from catanrl.models.graph_fast import FastGraph16
+
+        return FastGraph16(model)
     if getattr(model, "spec", {}).get("class") == "seat":
         from catanrl.models.seat_kernels import FusedSeat, FusedSeat16
 
