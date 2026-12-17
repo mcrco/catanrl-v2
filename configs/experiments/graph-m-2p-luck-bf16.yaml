@@ -49,7 +49,7 @@ train:
 init_from: {ckpt: "graph-m-2p-luck-warm2/main@e4000#f58b1795dd5d", parts: [actor, critic]}
 eval:
   champion: "az-2p-graph-m-uniform/main+900@e1800#313282dc2c53"   # 2p-graph-m-3, best-2p
-  select: {from: champion}
+  select: null
   monitor: []
   final:
     - {suite: heldout-2p-fr, lineup: ["POLICY:ckpt=${run}@latest", "POLICY:ckpt=graph-m-2p-luck-warm3/main@e700#45391600a6d4"]}
