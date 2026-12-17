@@ -134,6 +134,10 @@ OPTIONAL["runtime.search_groups"] = None
 #: ``runtime.eval_cache_mb`` (unhashed too; unset: none): the megabytes of the evaluation cache
 #: AlphaZero self-play's search pools share (catanrl.search.pool.NetworkCache).
 OPTIONAL["runtime.eval_cache_mb"] = None
+#: ``runtime.luck_async`` (unhashed; unset: off): the PPO trainer values the luck rows in the
+#: background, on a device stream of their own, while the engine plays on (train.luck_kernels
+#: fused / fused16 without train.luck_moves; catanrl.train.luck.LuckBaseline, ``background``).
+OPTIONAL["runtime.luck_async"] = None
 #: Train keys of an algo that its ``configs/train/<algo>.yaml`` leaves out, with the value that
 #: means "unset": like :data:`OPTIONAL`, a config without them (or with them unset, dropped at
 #: resolution) hashes as it did before they existed. ``stop_epoch``: end the run after that
