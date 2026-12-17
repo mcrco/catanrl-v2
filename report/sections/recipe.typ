@@ -784,11 +784,26 @@ No duplicate rows occur within a step (0.0%), so nothing is deduplicated.
 - *Cost.* The first compile of `gather` and `kernel` takes about 5 minutes, once per run.
 - *Checks.* Outputs and gradients against the dense network on CPU and CUDA (the dense network's own gradients differ by 0.6% between the two in the last layer's tile weights; `gather` is within 0.3% of the CPU reference). With the settings unset, training is bit for bit unchanged (golden tests). First run on CUDA found the backward kernels' transposed weights in the wrong order; fixed.
 
+#lead[Rollout forwards] (`train.rollout_kernels: fused16`, 2026-12-16; Marco: "do the rollout policy forwards in half precision too"). The acting policy runs on the same half-precision kernels; the stored log-probabilities are those of the logits that were sampled, the update stays in float32, and a step that overflows is rerun in float32. 128 steps of 1,032 envs with the weights of `graph-m-2p-luck-warm2` at epoch 1,800:
+#figure(
+  btable(
+    columns: (1fr, auto, auto, auto, auto),
+    align: (left, right, right, right, right),
+    header: ([Evaluator], [Step], [Forwards an epoch], [Mean KL to PyTorch], [Same best move]),
+    [PyTorch module], [45.4 ms], [2.90 s], [—], [—],
+    [Fused float32], [40.8 ms], [2.61 s], [2.7e-12], [100%],
+    [Fused float16], [21.2 ms (2.15 times)], [1.35 s], [2.2e-6], [99.98%],
+  ),
+  caption: [Rollout policy forwards per evaluator. The largest KL of a single row in half precision is 0.008, the largest value difference 0.0012; no step overflowed.],
+) <tab:recipe-rollout-kernels>
+It saves 1.55 s of a 25.8 s epoch (6%). Not used in a run yet; off by default.
+
 #lead[The opponent's moves] (`train.luck_moves`, Marco: "yes lets do that"). Subtracts, for the seats not acting, the value of the move played minus the policy-weighted mean over all legal moves. Exact, 27 more rows a decision. On the CPU with the epoch-3,500 weights it left 28.7% of the advantages' variance against 28.9% without it: the opponent's top move has 96% of the probability on average, so there is little to remove. Left off (Marco, 2026-12-15).
 
 #repro(```sh
 python tools/ppo_update_profile.py --ckpt runs/graph-m-2p-luck-warm/main/checkpoints/e004000.pt --message-passing kernel --out profile.json
 python tools/luck_rows_bench.py --ckpt runs/graph-m-2p-luck-warm/main/checkpoints/e004000.pt --out rows.json
+python tools/rollout_kernels_bench.py --ckpt runs/graph-m-2p-luck-warm2/main/checkpoints/e001800.pt --out bench.json
 ```)
 
 === The luck-corrected run continued for another 4,000 epochs: `graph-m-2p-luck-warm2` #chip("done") <exp:recipe-luck-2>
