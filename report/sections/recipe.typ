@@ -734,7 +734,7 @@ A learner decision has 0.6 chance events and 4.4 outcome rows on average; the ex
 - *Health at the end.* No truncated game, value loss 0.50, entropy 0.08 to 0.10, 34 to 37% of the advantages' variance left, 3,700 decisions a second.
 - *One seed, one start.* The control is the earlier run's own course, not a second run with the fresh optimizer and no correction.
 
-*Next.* Faster luck rows and a faster update (branch `wt/luck-actions`), then Marco's call on continuing this run.
+*Next.* Faster luck rows and a faster update (branch `wt/luck-actions`), then the same run continued (@exp:recipe-luck-2).
 
 #repro(```sh
 # on branch wt/luck-baseline (worktree ../catanrl-v2-luck)
@@ -745,11 +745,11 @@ PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True catanrl run configs/experiments
 #meta(
   dates: "2026-12-14 – 2026-12-15",
   owner: "Marco (\"are there any megakernel optimizations we could do to speed up training? think big, be bold\"); design advice from Gemini Neon, consulted on Marco's word",
-  config: "branch wt/luck-actions (worktree ../catanrl-v2-luck2), not merged; all settings off by default",
+  config: "merged into main 2026-12-15 (a27ea5a); all settings off by default",
   wandb: (),
   records: (),
 )
-#tldr[*The luck rows get 2.4 times faster on the search's half-precision kernels; the update gets only 1.06 to 1.09 times faster from sparse message passing, because float32 matrix products are most of it.* Together an epoch of the luck-corrected run would take about 27 s instead of 37.5 s (1.4 times; an estimate from the parts, not a timed run). A correction for the opponent's sampled moves was built too and removes no further variance; it stays off.]
+#tldr[*The luck rows get 2.4 times faster on the search's half-precision kernels; the update gets only 1.06 to 1.09 times faster from sparse message passing, because float32 matrix products are most of it.* Together they bring an epoch of the luck-corrected run from 37.5 s to 25.8 s (1.45 times, the average over the 4,000 epochs of @exp:recipe-luck-2). A correction for the opponent's sampled moves was built too and removes no further variance; it stays off.]
 
 #lead[Where an epoch goes] (`graph-m-2p-luck-warm`, RTX 2070 Super): 37.5 s = update 18.3 s + luck forwards 14.7 s (about 620,000 rows) + rollout forwards 3.5 s + engine 1 s.
 
@@ -787,9 +787,56 @@ No duplicate rows occur within a step (0.0%), so nothing is deduplicated.
 #lead[The opponent's moves] (`train.luck_moves`, Marco: "yes lets do that"). Subtracts, for the seats not acting, the value of the move played minus the policy-weighted mean over all legal moves. Exact, 27 more rows a decision. On the CPU with the epoch-3,500 weights it left 28.7% of the advantages' variance against 28.9% without it: the opponent's top move has 96% of the probability on average, so there is little to remove. Left off (Marco, 2026-12-15).
 
 #repro(```sh
-# on branch wt/luck-actions
 python tools/ppo_update_profile.py --ckpt runs/graph-m-2p-luck-warm/main/checkpoints/e004000.pt --message-passing kernel --out profile.json
 python tools/luck_rows_bench.py --ckpt runs/graph-m-2p-luck-warm/main/checkpoints/e004000.pt --out rows.json
+```)
+
+=== The luck-corrected run continued for another 4,000 epochs: `graph-m-2p-luck-warm2` #chip("done") <exp:recipe-luck-2>
+#meta(
+  dates: "2026-12-15 – 2026-12-16",
+  owner: "Marco (\"lets continue training with our new speedy setup then\")",
+  config: "configs/experiments/graph-m-2p-luck-warm2.yaml, main at 40b31ae (engine a8c236e); config hash 712811b3",
+  wandb: (("graph-m-2p-luck-warm2-main-712811b3", "graph-m-2p-luck-warm2/main"),),
+  records: (),
+)
+#tldr[*Done 2026-12-16 19:03 PST: the raw policy is now level with `2p-graph-m-3`'s raw policy (49.9%) and ahead of `2p-graph-m-1` (52.1%).* Plain PPO with the luck correction reached that in 28.6 h more. This compares policies without search; the net has not been played inside the search, where `2p-graph-m-3` is the best bot.]
+
+#lead[The run.] From `graph-m-2p-luck-warm/main` at epoch 4,000, with a fresh optimizer state and a cosine learning rate from 0.00127 to 0.00070 (`graph-m-2p-lr`'s values at its epochs 12,000 and 16,000). Two settings are new: `luck_kernels: fused16` and `message_passing: kernel` (@exp:recipe-luck-speed). 4,000 epochs, 528 million decisions, 5,127 decisions a second (25.8 s an epoch).
+
+#lead[Select rows] against `2p-graph-m-3`'s raw policy, 1,000 games every 200 epochs, averaged in blocks of five (5,000 games, #sym.plus.minus 1.4 pp):
+#figure(
+  btable(
+    columns: (1fr, auto),
+    align: (left, right),
+    header: ([Epochs], [Score]),
+    [0 (one row)], [45.0%],
+    [200–1,000], [47.1%],
+    [1,200–2,000], [47.9%],
+    [2,200–3,000], [49.2%],
+    [3,200–4,000], [50.1%],
+  ),
+  caption: [Select rows of the continued run. The best single row is 52.4% at epoch 3,600.],
+) <tab:recipe-luck2-select>
+
+#lead[Held-out rows], raw policies on `heldout-2p-fr`, 5,000 games each:
+#figure(
+  btable(
+    columns: (1fr, auto, auto, auto),
+    align: (left, right, right, right),
+    header: ([Opponent (raw policy)], [At the start], [After 4,000 epochs], [Record]),
+    [`2p-graph-m-3` (best-2p)], [47.72% #ci[46.34][49.11]], [49.88% #ci[48.49][51.27]], [`8e5e1296`],
+    [`2p-graph-m-1`], [49.35% #ci[47.97][50.74]], [52.10% #ci[50.71][53.48]], [`becb3408`],
+  ),
+  caption: [The net before and after the continuation.],
+) <tab:recipe-luck2-final>
+- *Reading.* The gain is +2.2 pp against `2p-graph-m-3` (95% interval 0.2 to 4.1, rows taken as independent) and +2.8 pp against `2p-graph-m-1` (0.8 to 4.7). The select blocks rise throughout, so there is no sign of a plateau.
+- *Health.* Truncated games in 2 of the 4,000 epochs (at most 0.3% of the epoch's games); in 200-epoch means, value loss 0.495 to 0.500, entropy from 0.085 to 0.077, 30 to 34% of the advantages' variance left, no step rerun for a half-precision overflow.
+- *One seed*, no control without the correction over this stretch.
+
+*Next.* Marco's call: the net inside the search against `2p-graph-m-3`, more epochs, or search training from it.
+
+#repro(```sh
+PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True PATH=/opt/cuda/bin:$PATH catanrl run configs/experiments/graph-m-2p-luck-warm2.yaml
 ```)
 
 == Mixed precision
