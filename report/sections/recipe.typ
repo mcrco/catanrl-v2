@@ -825,12 +825,16 @@ It saves 1.55 s of a 25.8 s epoch (6%). Not used in a run yet; off by default.
     [No waits for logged numbers in the update], [7], [8.98 s], [4.20 s], [4.68 s],
     [+ luck rows in the background], [11], [7.49 s], [2.80 s], [4.69 s],
     [+ layer products in bfloat16], [9], [6.42 s], [2.84 s], [3.59 s],
-    [+ micro-batches of 8,192 rows instead of 2,048], [9], [6.68 s], [3.25 s], [3.43 s],
+    [+ micro-batches of 8,192 rows instead of 2,048 (dropped)], [9], [6.68 s], [3.25 s], [3.43 s],
+    [Background luck rows, `fast16` rollout kernels, fused layer kernels], [9], [6.89 s], [2.51 s], [4.40 s],
+    [+ layer products in bfloat16], [9], [5.79 s], [2.51 s], [3.30 s],
   ),
   caption: [Epoch time as each change is added.],
 ) <tab:recipe-roofline>
 - *Luck rows in the background* (`runtime.luck_async`): the GPU values them on a stream of its own while the engine plays on. The luck matches the one valued in place to 2e-6. In `graph-m-2p-luck-warm3` from epoch 367. The update's changes are bit for bit neutral.
 - *bfloat16 products* (`train.layer_products: bf16`, off by default): only each layer's stacked inputs, updates and their gradients are bfloat16; the weights, the embeddings between layers, the LayerNorms and the optimizer stay float32. On random loss weights a parameter's gradient is a median 3.3% away from float32's; the same code in float16 is 0.4% away, so this is rounding. *Strength not tested*: not used in a run yet.
+- *Fused layer kernels* (`runtime.fused_turns`): one kernel ends a layer and starts the next one's LayerNorm, in both directions, so the embeddings between layers are read once instead of three times. The same arithmetic up to float32 rounding. Off by default; not used in a run yet.
+- *`fast16` rollout kernels* (`train.luck_kernels` and `train.rollout_kernels`): the layer's product first and the neighbours' messages gathered from its output, with half-precision embeddings between layers. 4.19 against `fused16`'s 5.96 #sym.mu;s a row for the value alone, 5.21 against 6.90 with the policy. On 2,048 positions: mean KL from the float32 policy 4e-6 (`fused16`: 3e-6), the same best move on all of them, mean value error 6e-5. For training rollouts only: the search keeps `fused16`. Not used in a run yet.
 - *Larger micro-batches* gain nothing overall and change the advantage normalization: dropped.
 
 #lead[The opponent's moves] (`train.luck_moves`, Marco: "yes lets do that"). Subtracts, for the seats not acting, the value of the move played minus the policy-weighted mean over all legal moves. Exact, 27 more rows a decision. On the CPU with the epoch-3,500 weights it left 28.7% of the advantages' variance against 28.9% without it: the opponent's top move has 96% of the probability on average, so there is little to remove. Left off (Marco, 2026-12-15).
