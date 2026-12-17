@@ -176,8 +176,10 @@ what ``FusedGraph`` refuses (a split or aux-headed network, a width that is not 
 
 from __future__ import annotations
 
+import contextlib
 import time
 import warnings
+from collections import deque
 from typing import Any
 
 import numpy as np
@@ -410,7 +412,10 @@ class LuckKernels:
         self.exact = bool(exact)
         self.overflowed = False
 
-    def __call__(self, observations: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    def launch(self, observations: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """The pair of :meth:`__call__` and the forward's flag (int32 scalar on the device; bit 1:
+        a board the kernels cannot hold, bit 2: a half or a value that is not finite), without
+        waiting for the device: the caller reads the flag."""
         net = self.net
         half = self.kernels == "fused16" and not self.exact
         if self.value_only:
@@ -419,17 +424,26 @@ class LuckKernels:
         else:
             run = net.forward if half or self.kernels == "fused" else net.exact
             _, values, overflow = run(observations)
-        flag = int(overflow)
+        flag = overflow.reshape(()).int() | (~torch.isfinite(values).all()).int() * 2
+        return values, self._present(observations), flag
+
+    def _present(self, observations: torch.Tensor) -> torch.Tensor:
+        net = self.net
+        start, width = net.spans["players"][0], net.spans["players"][1][-1]
+        return observations[:, start: start + net.P * width].reshape(observations.shape[0], net.P,
+                                                                     width)[..., net.present]
+
+    def __call__(self, observations: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        half = self.kernels == "fused16" and not self.exact
+        values, present, flag = self.launch(observations)
+        flag = int(flag)
         if flag & 1:
             raise RuntimeError("train.luck_kernels: a luck row's board has a node with more than three neighbours, "
                                "edges or tiles, which the fused kernels cannot hold (use train.luck_kernels: torch)")
-        if flag & 2 or not bool(torch.isfinite(values).all()):
+        if flag & 2:
             if not half:
                 raise RuntimeError("train.luck_kernels: the float32 kernels' values are not finite")
             self.overflowed = True
-        start, width = net.spans["players"][0], net.spans["players"][1][-1]
-        rows = observations.shape[0]
-        present = observations[:, start: start + net.P * width].reshape(rows, net.P, width)[..., net.present]
         return values, present
 
 
@@ -466,6 +480,13 @@ class LuckBaseline:
     (the mover's distribution for the next transition) and values (the afterstate of an
     action that led straight to this step's decision).
 
+    ``background`` (``runtime.luck_async``, with ``own_values`` and without moves): a step's rows
+    are copied to the device and their forward launched on a stream of its own
+    (:meth:`_submit`), so the engine and the policy's forward do not wait for them; at most
+    ``max_pending`` steps are out at a time, and :meth:`finish` (the trainer calls it after the
+    rollout) stores what is left. The same rows go through the same kernels with the same
+    weights: the luck is the one without it. Duplicates are not counted.
+
     ``own_values`` (``train.luck_kernels`` fused / fused16): the luck rows' evaluator
     (``policy.outcome_values``) is not the function behind the rollout's stored values, so no
     luck term may read those: :meth:`observe` then takes the step's observations in place of
@@ -485,7 +506,8 @@ class LuckBaseline:
                 "decision_rows")
 
     def __init__(self, env: Any, *, horizon: int, chunk: int = 2048, moves: bool = False,
-                 own_values: bool = False, dedup: bool = False, count_duplicates: bool = False) -> None:
+                 own_values: bool = False, dedup: bool = False, count_duplicates: bool = False,
+                 background: bool = False, max_pending: int = 24) -> None:
         if not getattr(env.vec, "chance_outcomes", False):
             raise ValueError("the luck baseline needs a VecEnv that records chance events (luck=True)")
         if moves and not getattr(env.vec, "move_outcomes", False):
@@ -496,6 +518,16 @@ class LuckBaseline:
         self.count_duplicates = bool(count_duplicates) and not self.dedup  # dedup counts them itself
         #: Whether the luck rows go through :meth:`_position_values` (anything but the plain path).
         self.counted = self.own_values or self.dedup or self.count_duplicates
+        if background and (not own_values or moves or dedup):
+            raise ValueError("background luck rows need own_values (train.luck_kernels fused / fused16) and neither "
+                             "the move luck nor dedup")
+        #: ``runtime.luck_async``: the steps handed to the device whose luck is not stored yet.
+        self.background = bool(background)
+        if self.background:
+            self.count_duplicates = False
+        self.max_pending = int(max_pending)
+        self._pending: deque[dict[str, Any]] = deque()
+        self._streams: tuple[Any, Any] | None = None
         self.env = env
         self.max_players = int(env.max_players)
         self.num_envs = int(env.num_games)
@@ -533,6 +565,8 @@ class LuckBaseline:
 
     def begin(self) -> None:
         """Start an epoch's rollout: the next :meth:`observe` is step 0."""
+        if self._pending:
+            raise RuntimeError("the last rollout's luck rows were not collected: LuckBaseline.finish was not called")
         self.step = 0
         self.luck.fill(0.0)
         if self.moves:
@@ -562,7 +596,9 @@ class LuckBaseline:
             raise ValueError("the move luck needs the step's logits and values")
         if step > 0:
             kernels = getattr(policy, "luck_kernels", None)
-            if kernels is None:
+            if self.background:
+                self._submit(kernels, device, step)
+            elif kernels is None:
                 self._observe_step(policy, device, step, values, observations)
             else:
                 counters = {name: np.copy(getattr(self, name)) if name == "events" else getattr(self, name)
@@ -582,6 +618,124 @@ class LuckBaseline:
         if self.moves:
             # what the next env step's actions are sampled from (pufferlib.pytorch.sample_logits)
             self._policy = torch.softmax(logits.detach().double(), dim=1)
+
+    # ------------------------------------------------------------ runtime.luck_async
+
+    def _on(self, which: int) -> Any:
+        """The context of the copy stream (0) or of the luck rows' compute stream (1)."""
+        return contextlib.nullcontext() if self._streams is None else torch.cuda.stream(self._streams[which])
+
+    def _submit(self, kernels: Any, device: torch.device, step: int) -> None:
+        """Copy the last env step's outcome rows to the device and launch their forward on a
+        stream of its own, without waiting for it: the engine plays on meanwhile. The rows
+        stay on the device until :meth:`_settle` has read the forward's flag."""
+        start = time.perf_counter()
+        if device.type == "cuda" and self._streams is None:
+            self._streams = (torch.cuda.Stream(device), torch.cuda.Stream(device))
+        while self._pending and (len(self._pending) >= self.max_pending or self._done(self._pending[0])):
+            self._settle(kernels)
+        chance = self.env.vec.chance_rows()
+        if not int(chance["event_env"].shape[0]):
+            self.gather_s += time.perf_counter() - start
+            return
+        # views, valid until the next env step: the small ones are copied here
+        item = {name: np.array(chance[name]) for name in ("event_env", "event_kind", "event", "actual", "probability",
+                                                          "observer", "winner")}
+        item.update(step=step, rows=None, event=None, chance_event=item["event"])
+        live = np.flatnonzero(item["observer"] >= 0)
+        if live.size:
+            with warnings.catch_warnings():  # a read-only view, only read
+                warnings.simplefilter("ignore", UserWarning)
+                host = torch.from_numpy(chance["observations"])
+            with self._on(0):
+                # a copy of its own even on the CPU: the engine writes over its rows at the next step
+                rows = host.to(device, copy=True)
+                index = None if live.size == item["observer"].size else torch.from_numpy(live).to(device)
+            with self._on(1):
+                if self._streams is not None:
+                    self._streams[1].wait_stream(self._streams[0])
+                    rows.record_stream(self._streams[1])
+                    if index is not None:
+                        index.record_stream(self._streams[1])
+                if index is not None:
+                    rows = rows.index_select(0, index)
+                kernels.begin_step()
+                item["rows"] = rows
+                item["out"] = self._launch(kernels, rows)
+                if self._streams is not None:
+                    item["event"] = self._streams[1].record_event()
+        self._pending.append(item)
+        self.forward_s += time.perf_counter() - start
+
+    def _launch(self, kernels: Any, rows: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """[N, 2 P] values and seats present of the rows, and [flag, rows with a single legal action]."""
+        model = kernels.model
+        lo, hi = model.mask_offset, model.mask_offset + model.num_actions
+        parts, flags = [], []
+        for at in range(0, rows.shape[0], self.chunk):
+            obs = rows[at: at + self.chunk]
+            values, present, flag = kernels.launch(obs)
+            parts.append(torch.cat((values.float(), present.float()), dim=1))
+            flags.append(flag.reshape(()).long())
+        flag = flags[0]
+        for other in flags[1:]:
+            flag = flag | other
+        single = (rows[:, lo:hi].sum(dim=1) == 1).sum()
+        return torch.cat(parts), torch.stack((flag, single))
+
+    @staticmethod
+    def _done(item: dict[str, Any]) -> bool:
+        return item["event"] is None or item["event"].query()
+
+    def _settle(self, kernels: Any) -> None:
+        """Store the luck of the oldest step handed over: wait for its forward, value the step
+        again in float32 if a half overflowed."""
+        item = self._pending.popleft()
+        observer, winner = item["observer"], item["winner"]
+        rows = int(observer.shape[0])
+        values = np.zeros((rows, self.max_players), dtype=np.float64)
+        won = np.flatnonzero((observer < 0) & (winner >= 0))
+        values[won, winner[won]] = 1.0
+        live = np.flatnonzero(observer >= 0)
+        single = 0
+        if live.size:
+            if item["event"] is not None:
+                item["event"].synchronize()
+            with self._on(1):
+                flag, single = item["out"][1].tolist()
+                if flag & 2 and kernels.kernels == "fused16":
+                    self.exact_steps += 1
+                    kernels.begin_step(exact=True)
+                    item["out"] = self._launch(kernels, item["rows"])
+                    kernels.begin_step()
+                    flag, single = item["out"][1].tolist()
+                if flag & 1:
+                    raise RuntimeError("train.luck_kernels: a luck row's board has a node with more than three "
+                                       "neighbours, edges or tiles, which the fused kernels cannot hold (use "
+                                       "train.luck_kernels: torch)")
+                if flag & 2:
+                    raise RuntimeError("train.luck_kernels: the float32 kernels' values are not finite")
+                out = item["out"][0].cpu().numpy()
+            values[live] = seat_values(out[:, : self.max_players], out[:, self.max_players:], observer[live])
+        events = int(item["event_env"].shape[0])
+        luck = event_luck(values, item["probability"], item["chance_event"], item["actual"], events)
+        self.luck[:, item["step"]] = row_luck(luck, item["event_env"], self.num_envs)
+        self.rows += rows
+        self.events += np.bincount(item["event_kind"], minlength=len(KINDS))
+        self.single_action += int(single)
+        self.live_rows += int(live.size)
+        self.valued_rows += int(live.size)
+        self.distinct_rows += int(live.size)
+        self.ended += rows - int(live.size)
+
+    def finish(self, policy: Any) -> None:
+        """The end of a rollout: wait for the luck rows still on the device and store their luck.
+        Nothing to do without ``background``."""
+        start = time.perf_counter()
+        while self._pending:
+            self._settle(policy.luck_kernels)
+        if self.background:
+            self.forward_s += time.perf_counter() - start
 
     def _observe_step(self, policy: Any, device: torch.device, step: int, values: torch.Tensor | None,
                       observations: torch.Tensor | None) -> None:

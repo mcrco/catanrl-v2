@@ -207,7 +207,7 @@ class PufferPolicy(nn.Module):
             self.rollout_kernels = rollout_kernels
         self.clamp_targets = luck is None
         # [trained value targets, those outside [0, 1]] since the last pop_luck.
-        self._target_counts = [0.0, 0.0]
+        self._target_counts: torch.Tensor | float = 0.0
         if amp_dtype not in (None, torch.float16):
             raise ValueError(f"amp_dtype is torch.float16 or None, not {amp_dtype}")
         #: The network's calls autocast to this dtype (None: float32, no autocast).
@@ -368,8 +368,8 @@ class PufferPolicy(nn.Module):
     def pop_luck(self) -> dict[str, float]:
         """``targets_outside``: the share of the critic's trained targets outside [0, 1]
         since the last pop (luck-corrected targets are not clamped)."""
-        count, outside = self._target_counts
-        self._target_counts = [0.0, 0.0]
+        count, outside = self._target_counts.tolist() if torch.is_tensor(self._target_counts) else (0.0, 0.0)
+        self._target_counts = 0.0
         out = {"targets_outside": outside / count} if count else {}
         if self.luck_kernels is not None:  # the fold of the weights before this epoch's rollout
             out["refresh_s"], self.luck_kernels.refresh_s = self.luck_kernels.refresh_s, 0.0
@@ -578,23 +578,27 @@ class PufferPolicy(nn.Module):
         weight = (valid & (steps < horizon - 1)).float()
         if not self.clamp_targets:
             with torch.no_grad():
-                self._target_counts[0] += float(weight.sum())
-                self._target_counts[1] += float((((targets < 0.0) | (targets > 1.0)).float() * weight).sum())
+                # summed on the device (read in pop_luck): a float() here would drain its queue
+                counts = torch.stack((weight.sum(), (((targets < 0.0) | (targets > 1.0)).float() * weight).sum()))
+                self._target_counts = self._target_counts + counts.double()
         loss = F.binary_cross_entropy_with_logits(outputs.logits, targets, reduction="none")
         loss = (loss * weight).sum() / weight.sum().clamp_min(1.0)
         with torch.no_grad():
             probs = torch.sigmoid(outputs.logits)
-            values[target_rows[valid], steps[valid]] = probs[valid]
+            # an absent seat's slot writes slot 0's value where slot 0 does (the same number twice):
+            # no boolean index, which would wait for the device
+            values[torch.where(valid, target_rows, target_rows[:, :1]), steps] = torch.where(valid, probs,
+                                                                                            probs[:, :1])
             newvalue = values[idx].reshape(-1)
-            trained = t < horizon - 1
-            if trained.any():
-                mask = valid[trained].float()
-                stats = torch.stack((torch.ones_like(mask[:, 0]), (probs[trained] * mask).sum(1),
-                                     (targets[trained] * mask).sum(1)), dim=1)
-                self._trained_sums = self._add(self._trained_sums, mask.sum(1), stats)
-                if self._rollout_values is not None:
-                    rollout = self._rollout_values[target_rows, steps][trained]
-                    stats = torch.stack((torch.ones_like(mask[:, 0]), (rollout * mask).sum(1),
-                                         (probs[trained] * mask).sum(1)), dim=1)
-                    self._gap_sums = self._add(self._gap_sums, mask.sum(1), stats)
+            # the rows of a segment's last step count as zeros (again no boolean index)
+            trained = (t < horizon - 1).float().unsqueeze(1)
+            mask = valid.float()
+            stats = torch.stack((torch.ones_like(mask[:, 0]), (probs * mask).sum(1),
+                                 (targets * mask).sum(1)), dim=1) * trained
+            self._trained_sums = self._add(self._trained_sums, mask.sum(1), stats)
+            if self._rollout_values is not None:
+                rollout = self._rollout_values[target_rows, steps]
+                stats = torch.stack((torch.ones_like(mask[:, 0]), (rollout * mask).sum(1),
+                                     (probs * mask).sum(1)), dim=1) * trained
+                self._gap_sums = self._add(self._gap_sums, mask.sum(1), stats)
         return newvalue, loss

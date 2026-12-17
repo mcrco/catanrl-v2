@@ -435,6 +435,8 @@ class CatanPuffeRL(pufferl.PuffeRL):
         decisions = env.decisions
         self.uncompiled_policy.begin_rollout()
         self.evaluate()
+        if self.uncompiled_policy.luck is not None:
+            self.uncompiled_policy.luck.finish(self.uncompiled_policy)  # runtime.luck_async: the rows still out
         collected = time.time()
         luck = self.apply_luck(env.decisions - decisions, collected - start)
         self.decisions += env.decisions - decisions
@@ -785,6 +787,8 @@ def _train_ppo(variant, writer, cfg, seed, launch, env_cfg, train, runtime, stri
         if not train.get("luck_baseline", False):
             raise ValueError("train.luck_kernels needs train.luck_baseline: true")
         check_luck_kernels(model, luck_kernels, device)
+    if runtime.get("luck_async") and (luck_kernels == "torch" or train.get("luck_moves", False)):
+        raise ValueError("runtime.luck_async needs train.luck_kernels fused / fused16, without train.luck_moves")
     rollout_kernels = train.get("rollout_kernels") or "torch"
     if rollout_kernels != "torch":
         from catanrl.train.luck import check_luck_kernels
@@ -814,7 +818,8 @@ def _train_ppo(variant, writer, cfg, seed, launch, env_cfg, train, runtime, stri
 
         luck = LuckBaseline(vecenv.envs[0], horizon=int(train["bptt_horizon"]),
                             chunk=int(train["max_minibatch_size"]), **({"moves": True} if luck_moves else {}),
-                            **({"own_values": True, "count_duplicates": True} if luck_kernels != "torch" else {}))
+                            **({"own_values": True, "count_duplicates": True} if luck_kernels != "torch" else {}),
+                            **({"background": True} if runtime.get("luck_async") else {}))
     kernels = None
     if luck_kernels != "torch":
         from catanrl.train.luck import LuckKernels

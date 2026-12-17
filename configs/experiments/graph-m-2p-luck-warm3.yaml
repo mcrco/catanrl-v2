@@ -57,4 +57,4 @@ eval:
     - {suite: heldout-2p-fr, lineup: ["POLICY:ckpt=${run}@latest", "POLICY:ckpt=graph-m-2p-lr/main@e22711#673425d606b5"]}
 meta:
   wandb: {project: catanrl-v2, entity: myang2-california-institute-of-technology-caltech}
-runtime: {device: cuda, threads: 12, num_envs: 512, compile: true}
+runtime: {luck_async: true, device: cuda, threads: 12, num_envs: 512, compile: true}
