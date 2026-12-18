@@ -420,28 +420,28 @@ def _norm_backward(gz: Tensor, y: Tensor, gamma: Tensor, eps: float) -> tuple[Te
 def norm_assemble(yn: Tensor, yt: Tensor, ye: Tensor, gn: Tensor, gt: Tensor, ge: Tensor, bn: Tensor, bt: Tensor,
                   be: Tensor, nn: Tensor, nt: Tensor, ne: Tensor, tn: Tensor, en: Tensor,
                   w_nn: Tensor, w_nt: Tensor, w_ne: Tensor, w_tn: Tensor, w_en: Tensor,
-                  t_nn: Tensor, t_nt: Tensor, t_ne: Tensor, t_tn: Tensor, t_en: Tensor, *, eps: float
-                  ) -> tuple[Tensor, Tensor, Tensor]:
+                  t_nn: Tensor, t_nt: Tensor, t_ne: Tensor, t_tn: Tensor, t_en: Tensor, *, eps: float,
+                  half: bool = False) -> tuple[Tensor, Tensor, Tensor]:
     """:func:`assemble` of the LayerNorms of ``yn``, ``yt``, ``ye`` (weights ``g*``, biases
     ``b*``): a layer's GEMM inputs from the embeddings, the normalized embeddings never
-    stored on their own."""
+    stored on their own. ``half``: the outputs in bfloat16."""
     K = _kernels(yn)
     if K is None:
         norm = torch.nn.functional.layer_norm
         n, t, e = (norm(y, y.shape[1:], g, b, eps) for y, g, b in ((yn, gn, bn), (yt, gt, bt), (ye, ge, be)))
-        return (torch.cat((n, _sum(n, nn, w_nn), _sum(t, nt, w_nt), _sum(e, ne, w_ne)), dim=1),
-                torch.cat((t, _sum(n, tn, w_tn)), dim=1), torch.cat((e, _sum(n, en, w_en)), dim=1))
+        out = (torch.cat((n, _sum(n, nn, w_nn), _sum(t, nt, w_nt), _sum(e, ne, w_ne)), dim=1),
+               torch.cat((t, _sum(n, tn, w_tn)), dim=1), torch.cat((e, _sum(n, en, w_en)), dim=1))
+        return tuple(x.to(torch.bfloat16) for x in out) if half else out
     c = lambda x: x.contiguous()
     return tuple(K.norm_assemble([c(yn), c(yt), c(ye)], [c(gn), c(gt), c(ge)], [c(bn), c(bt), c(be)], eps,
-                                 c(nn), c(nt), c(ne), c(tn), c(en), c(w_nn), c(w_nt), c(w_ne), c(w_tn), c(w_en)))
+                                 c(nn), c(nt), c(ne), c(tn), c(en), c(w_nn), c(w_nt), c(w_ne), c(w_tn), c(w_en), half))
 
 
 @norm_assemble.register_fake
 def _(yn, yt, ye, gn, gt, ge, bn, bt, be, nn, nt, ne, tn, en, w_nn, w_nt, w_ne, w_tn, w_en, t_nn, t_nt, t_ne, t_tn,
-      t_en, *, eps):
-    hidden = yn.shape[1]
-    return (yn.new_empty(yn.shape[0], 4 * hidden), yn.new_empty(yt.shape[0], 2 * hidden),
-            yn.new_empty(ye.shape[0], 2 * hidden))
+      t_en, *, eps, half=False):
+    hidden, dtype = yn.shape[1], torch.bfloat16 if half else yn.dtype
+    return tuple(yn.new_empty((y.shape[0], k * hidden), dtype=dtype) for y, k in ((yn, 4), (yt, 2), (ye, 2)))
 
 
 @torch.library.custom_op("catanrl::norm_assemble_backward", mutates_args=())
@@ -454,6 +454,7 @@ def norm_assemble_backward(GN: Tensor, GT: Tensor, GE: Tensor, yn: Tensor, yt: T
     K = _kernels(yn)
     if K is None:
         h = yn.shape[1]
+        GN, GT, GE = (G.to(yn.dtype) for G in (GN, GT, GE))
         zn = GN[:, :h] + _sum(GN[:, h:2 * h], nn, t_nn) + _sum(GT[:, h:], nt, t_tn) + _sum(GE[:, h:], ne, t_en)
         zt = GT[:, :h] + _sum(GN[:, 2 * h:3 * h], tn, t_nt)
         ze = GE[:, :h] + _sum(GN[:, 3 * h:], en, t_ne)
@@ -515,7 +516,7 @@ def residual_backward(gn: Tensor, gt: Tensor, ge: Tensor, un: Tensor, ut: Tensor
     if K is None:
         gx = [g * v.unsqueeze(1) for g, v in ((gn, vn), (gt, vt), (ge, ve))]
         gu = [torch.where(u + b > 0, g, 0.0) for g, u, b in zip(gx, (un, ut, ue), (bn, bt, be))]
-        return (*gx, *gu, *(g.sum(dim=0) for g in gu))
+        return (*gx, *(g.to(un.dtype) for g in gu), *(g.sum(dim=0) for g in gu))
     c = lambda x: x.contiguous()
     out = K.residual_backward([c(gn), c(gt), c(ge)], [c(un), c(ut), c(ue)], [c(bn), c(bt), c(be)],
                               [c(vn), c(vt), c(ve)])
@@ -524,7 +525,7 @@ def residual_backward(gn: Tensor, gt: Tensor, ge: Tensor, un: Tensor, ut: Tensor
 
 @residual_backward.register_fake
 def _(gn, gt, ge, un, ut, ue, bn, bt, be, vn, vt, ve):
-    return (*(g.new_empty(g.shape) for g in (gn, gt, ge)), *(g.new_empty(g.shape) for g in (gn, gt, ge)),
+    return (*(g.new_empty(g.shape) for g in (gn, gt, ge)), *(u.new_empty(u.shape) for u in (un, ut, ue)),
             *(b.new_empty(b.shape) for b in (bn, bt, be)))
 
 
@@ -540,10 +541,150 @@ def _residual_backward(ctx, gn, gt, ge):
 residual.register_autograd(_residual_backward, setup_context=_residual_setup)
 
 
+@torch.library.custom_op("catanrl::turn", mutates_args=())
+def turn(xn: Tensor, xt: Tensor, xe: Tensor, un: Tensor, ut: Tensor, ue: Tensor, cn: Tensor, ct: Tensor, ce: Tensor,
+         gn: Tensor, gt: Tensor, ge: Tensor, bn: Tensor, bt: Tensor, be: Tensor, vn: Tensor, vt: Tensor, ve: Tensor,
+         nn: Tensor, nt: Tensor, ne: Tensor, tn: Tensor, en: Tensor, w_nn: Tensor, w_nt: Tensor, w_ne: Tensor, w_tn: Tensor, w_en: Tensor,
+         t_nn: Tensor, t_nt: Tensor, t_ne: Tensor, t_tn: Tensor, t_en: Tensor, *, eps: float
+         ) -> tuple[Tensor, Tensor, Tensor, Tensor, Tensor, Tensor]:
+    """:func:`residual` (``x``, ``u``, its biases ``c``, ``valid`` ``v``) and :func:`norm_assemble` of its
+    result (the next layer's LayerNorm weights ``g`` and biases ``b``) in one pass over the
+    embeddings: the three embeddings, then the next layer's three GEMM inputs, of ``u``'s dtype.
+    Its gradient is one pass too: the sum of the embeddings' two gradients is never written."""
+    K = _kernels(xn)
+    if K is None:
+        y = residual(xn, xt, xe, un, ut, ue, cn, ct, ce, vn, vt, ve)
+        return (*y, *norm_assemble(*y, gn, gt, ge, bn, bt, be, nn, nt, ne, tn, en, w_nn, w_nt, w_ne, w_tn, w_en,
+                                   t_nn, t_nt, t_ne, t_tn, t_en, eps=eps, half=un.dtype != xn.dtype))
+    k = lambda *xs: [x.contiguous() for x in xs]
+    return tuple(K.turn(k(xn, xt, xe), k(un, ut, ue), k(cn, ct, ce), k(vn, vt, ve), k(gn, gt, ge), k(bn, bt, be), eps,
+                        k(nn, nt, ne, tn, en), k(w_nn, w_nt, w_ne, w_tn, w_en)))
+
+
+@turn.register_fake
+def _(xn, xt, xe, un, ut, ue, *rest, eps):
+    return (*(x.new_empty(x.shape) for x in (xn, xt, xe)),
+            *(u.new_empty((u.shape[0], k * u.shape[1])) for u, k in ((un, 4), (ut, 2), (ue, 2))))
+
+
+@torch.library.custom_op("catanrl::turn_backward", mutates_args=())
+def turn_backward(dn: Tensor, dt: Tensor, de: Tensor, GN: Tensor, GT: Tensor, GE: Tensor, yn: Tensor, yt: Tensor, ye: Tensor,
+                  un: Tensor, ut: Tensor, ue: Tensor, cn: Tensor, ct: Tensor, ce: Tensor, gn: Tensor, gt: Tensor, ge: Tensor,
+                  vn: Tensor, vt: Tensor, ve: Tensor, nn: Tensor, nt: Tensor, ne: Tensor, tn: Tensor, en: Tensor,
+                  t_nn: Tensor, t_nt: Tensor, t_ne: Tensor, t_tn: Tensor, t_en: Tensor, *, eps: float
+                  ) -> tuple[Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor,
+                             Tensor, Tensor, Tensor, Tensor]:
+    """:func:`turn`'s gradient from those of its embeddings (``d``) and of its GEMM inputs (``G``):
+    of the three ``x``, the three ``u``, the update biases ``c``, the LayerNorm weights ``g`` and biases."""
+    K = _kernels(yn)
+    if K is None:
+        out = norm_assemble_backward(GN, GT, GE, yn, yt, ye, gn, gt, ge, nn, nt, ne, tn, en, t_nn, t_nt, t_ne, t_tn,
+                                     t_en, eps=eps)
+        back = residual_backward(dn + out[0], dt + out[1], de + out[2], un, ut, ue, cn, ct, ce, vn, vt, ve)
+        return (*back, *out[3:])
+    k = lambda *xs: [x.contiguous() for x in xs]
+    out = K.turn_backward(k(dn, dt, de), k(GN, GT, GE), k(yn, yt, ye), k(un, ut, ue), k(cn, ct, ce), k(vn, vt, ve),
+                          k(gn, gt, ge), eps, k(nn, nt, ne, tn, en), k(t_nn, t_tn, t_en, t_nt, t_ne))
+    sums = [partial.sum(dim=0) for partial in out[6:]]
+    return (*out[:6], *sums[6:], *sums[:6])
+
+
+@turn_backward.register_fake
+def _(dn, dt, de, GN, GT, GE, yn, yt, ye, un, ut, ue, cn, ct, ce, gn, gt, ge, *rest, eps):
+    like = lambda *xs: tuple(x.new_empty(x.shape) for x in xs)
+    return like(yn, yt, ye, un, ut, ue, cn, ct, ce, gn, gt, ge, gn, gt, ge)
+
+
+def _turn_setup(ctx, inputs, keyword_only_inputs, output):
+    ctx.y = output[:3]
+    ctx.u, ctx.c, ctx.g, ctx.v = inputs[3:6], inputs[6:9], inputs[9:12], inputs[15:18]
+    ctx.tables, ctx.transposed = inputs[18:23], inputs[28:33]
+    ctx.eps = keyword_only_inputs["eps"]
+
+
+def _turn_backward(ctx, *grads):
+    out = turn_backward(*grads, *ctx.y, *ctx.u, *ctx.c, *ctx.g, *ctx.v, *ctx.tables, *ctx.transposed, eps=ctx.eps)
+    return (*out, *([None] * 18))
+
+
+turn.register_autograd(_turn_backward, setup_context=_turn_setup)
+
+
 def kernel_sum(x: Tensor, g: Gather) -> Tensor:
     """[B, src, H] -> [B, dst, H] through :func:`gather_sum` (the road head's sum of both ends)."""
     batch, _, hidden = x.shape
     return gather_sum(x.reshape(-1, hidden), g.idx, g.w, g.t_idx, g.t_w).view(batch, -1, hidden)
+
+
+def _kernel_layers(model) -> list:
+    return [m for trunk in model.modules() if getattr(trunk, "message_passing", "dense") == "kernel"
+            for m in trunk.modules() if hasattr(m, "node_from_node") and hasattr(m, "edge_from_node")]
+
+
+def set_fused_turns(model) -> int:
+    """Run every message-passing trunk's layers through :func:`kernel_stack` (``runtime.fused_turns``):
+    the same arithmetic as layer by layer, in fewer passes. In this process only, as
+    :func:`set_half_products`. Returns how many layers it set."""
+    layers = _kernel_layers(model)
+    if not layers or not FUSED_LAYER or any(
+            not layer.node_norm.eps == layer.tile_norm.eps == layer.edge_norm.eps for layer in layers):
+        raise ValueError("runtime.fused_turns needs a graph network with model.args.message_passing: kernel")
+    for layer in layers:
+        layer.fused_turns = True
+    return len(layers)
+
+
+def set_half_products(model) -> int:
+    """Run every message-passing layer's stacked products in bfloat16 (``train.layer_products:
+    bf16``), forward and backward. An attribute of the module in this process, not of its spec:
+    a checkpoint is the float32 network's. Returns how many layers it set."""
+    layers = _kernel_layers(model)
+    if not layers or not FUSED_LAYER:
+        raise ValueError("train.layer_products: bf16 needs a graph network with model.args.message_passing: kernel")
+    for layer in layers:
+        if not layer.node_norm.eps == layer.tile_norm.eps == layer.edge_norm.eps:
+            raise ValueError("train.layer_products: bf16 needs one LayerNorm eps in a layer")
+        layer.half_products = True
+    return len(layers)
+
+
+def _stacked_weights(layer, half: bool) -> tuple[Tensor, Tensor, Tensor]:
+    weights = (torch.cat((layer.node_self.weight, layer.node_from_node.weight, layer.node_from_tile.weight,
+                          layer.node_from_edge.weight), dim=1),
+               torch.cat((layer.tile_self.weight, layer.tile_from_node.weight), dim=1),
+               torch.cat((layer.edge_self.weight, layer.edge_from_node.weight), dim=1))
+    return tuple(w.to(torch.bfloat16) for w in weights) if half else weights
+
+
+def turned(layers) -> bool:
+    """Whether :func:`kernel_stack` runs these layers: every one fused, with one LayerNorm eps."""
+    return FUSED_LAYER and any(getattr(layer, "fused_turns", False) for layer in layers)
+
+
+def kernel_stack(layers, nodes: Tensor, tiles: Tensor, edges: Tensor, topo: KernelTopology):
+    """Every layer (:func:`kernel_layer` for each) with each layer's end and the next one's
+    LayerNorm in one operator (:func:`turn`): the embeddings between two layers are written once
+    and read once less in the forward, and their two gradients are summed in the kernel."""
+    batch, _, hidden = nodes.shape
+    relations = (topo.node_from_node, topo.node_from_tile, topo.node_from_edge, topo.tile_from_node,
+                 topo.edge_from_node)
+    tables = (*(r.idx for r in relations), *(r.w for r in relations), *(r.t_w for r in relations))
+    masks = (topo.node_mask, topo.tile_mask, topo.edge_mask)
+    half = bool(getattr(layers[0], "half_products", False))
+    norms = lambda layer: (layer.node_norm, layer.tile_norm, layer.edge_norm)
+    learned = lambda layer: (*(m.weight for m in norms(layer)), *(m.bias for m in norms(layer)))
+    x = (nodes.reshape(-1, hidden), tiles.reshape(-1, hidden), edges.reshape(-1, hidden))
+    stacked = norm_assemble(*x, *learned(layers[0]), *tables, eps=float(layers[0].node_norm.eps), half=half)
+    for i, layer in enumerate(layers):
+        u = [torch.nn.functional.linear(a, w) for a, w in zip(stacked, _stacked_weights(layer, half))]
+        bias = (layer.node_self.bias, layer.tile_self.bias, layer.edge_self.bias)
+        if i + 1 < len(layers):
+            following = layers[i + 1]
+            out = turn(*x, *u, *bias, *learned(following), *masks, *tables, eps=float(following.node_norm.eps))
+            x, stacked = out[:3], out[3:]
+        else:
+            x = residual(*x, *u, *bias, *masks)
+    return tuple(y.view(batch, -1, hidden) for y in x)
 
 
 def kernel_layer(layer, nodes: Tensor, tiles: Tensor, edges: Tensor, topo: KernelTopology):
@@ -551,22 +692,24 @@ def kernel_layer(layer, nodes: Tensor, tiles: Tensor, edges: Tensor, topo: Kerne
     message weight after its mean, one stacked GEMM per entity type on its inputs side by
     side. With :data:`FUSED_LAYER` the rest of the layer is two operators: the inputs from
     the embeddings (:func:`norm_assemble`) and the layer's end (:func:`residual`); without,
-    PyTorch's LayerNorm, relu and arithmetic around :func:`assemble`."""
+    PyTorch's LayerNorm, relu and arithmetic around :func:`assemble`.
+
+    ``layer.half_products`` (:func:`set_half_products`): the stacked products in bfloat16. Their
+    inputs, their outputs and the gradients of both are bfloat16; the embeddings between the
+    layers, the LayerNorms, the sums and the parameters (and so the optimizer) stay float32."""
     batch, _, hidden = nodes.shape
     nn, nt, ne, tn, en = (topo.node_from_node, topo.node_from_tile, topo.node_from_edge, topo.tile_from_node,
                           topo.edge_from_node)
     tables = (nn.idx, nt.idx, ne.idx, tn.idx, en.idx, nn.w, nt.w, ne.w, tn.w, en.w,
               nn.t_w, nt.t_w, ne.t_w, tn.t_w, en.t_w)
     linear = torch.nn.functional.linear
-    node_weight = torch.cat((layer.node_self.weight, layer.node_from_node.weight, layer.node_from_tile.weight,
-                             layer.node_from_edge.weight), dim=1)
-    tile_weight = torch.cat((layer.tile_self.weight, layer.tile_from_node.weight), dim=1)
-    edge_weight = torch.cat((layer.edge_self.weight, layer.edge_from_node.weight), dim=1)
+    half = FUSED_LAYER and bool(getattr(layer, "half_products", False))
+    node_weight, tile_weight, edge_weight = _stacked_weights(layer, half)
     norms = (layer.node_norm, layer.tile_norm, layer.edge_norm)
     if FUSED_LAYER and norms[0].eps == norms[1].eps == norms[2].eps:
         x = (nodes.reshape(-1, hidden), tiles.reshape(-1, hidden), edges.reshape(-1, hidden))
         xn, xt, xe = norm_assemble(*x, *(m.weight for m in norms), *(m.bias for m in norms), *tables,
-                                   eps=float(norms[0].eps))
+                                   eps=float(norms[0].eps), half=half)
         out = residual(*x, linear(xn, node_weight), linear(xt, tile_weight), linear(xe, edge_weight),
                        layer.node_self.bias, layer.tile_self.bias, layer.edge_self.bias,
                        topo.node_mask, topo.tile_mask, topo.edge_mask)

@@ -345,8 +345,8 @@ def check_luck_kernels(model: Any, kernels: str, device: Any, key: str = "train.
     the device: a device that is not CUDA, a recurrent network, a seat-set network, and the
     networks :class:`~catanrl.models.graph_kernels.FusedGraph` refuses. ``key`` is the config
     key the errors name (``train.rollout_kernels`` has the same limits)."""
-    if kernels not in ("fused", "fused16"):
-        raise ValueError(f"{key} is torch, fused or fused16, not {kernels!r}")
+    if kernels not in ("fused", "fused16", "fast16"):
+        raise ValueError(f"{key} is torch, fused, fused16 or fast16, not {kernels!r}")
     if getattr(model, "recurrent", False):
         raise ValueError(f"{key}: {kernels} needs a feed-forward network (the luck baseline refuses "
                          "a recurrent one: each chance outcome would need its memory)")
@@ -417,7 +417,7 @@ class LuckKernels:
         a board the kernels cannot hold, bit 2: a half or a value that is not finite), without
         waiting for the device: the caller reads the flag."""
         net = self.net
-        half = self.kernels == "fused16" and not self.exact
+        half = self.kernels != "fused" and not self.exact
         if self.value_only:
             run = net.value_only if half or self.kernels == "fused" else net.exact_value_only
             values, overflow = run(observations)
@@ -434,7 +434,7 @@ class LuckKernels:
                                                                      width)[..., net.present]
 
     def __call__(self, observations: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        half = self.kernels == "fused16" and not self.exact
+        half = self.kernels != "fused" and not self.exact
         values, present, flag = self.launch(observations)
         flag = int(flag)
         if flag & 1:
@@ -703,7 +703,7 @@ class LuckBaseline:
                 item["event"].synchronize()
             with self._on(1):
                 flag, single = item["out"][1].tolist()
-                if flag & 2 and kernels.kernels == "fused16":
+                if flag & 2 and kernels.kernels != "fused":
                     self.exact_steps += 1
                     kernels.begin_step(exact=True)
                     item["out"] = self._launch(kernels, item["rows"])

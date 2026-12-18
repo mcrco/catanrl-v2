@@ -138,6 +138,10 @@ OPTIONAL["runtime.eval_cache_mb"] = None
 #: background, on a device stream of their own, while the engine plays on (train.luck_kernels
 #: fused / fused16 without train.luck_moves; catanrl.train.luck.LuckBaseline, ``background``).
 OPTIONAL["runtime.luck_async"] = None
+#: ``runtime.fused_turns`` (unhashed; unset: off): the PPO update runs each graph layer's end and the
+#: next one's LayerNorm as one kernel (model.args.message_passing: kernel; the same arithmetic up to
+#: float rounding: catanrl.models.graph_sparse.kernel_stack).
+OPTIONAL["runtime.fused_turns"] = None
 #: Train keys of an algo that its ``configs/train/<algo>.yaml`` leaves out, with the value that
 #: means "unset": like :data:`OPTIONAL`, a config without them (or with them unset, dropped at
 #: resolution) hashes as it did before they existed. ``stop_epoch``: end the run after that
@@ -153,8 +157,10 @@ TRAIN_OPTIONAL: dict[str, dict[str, Any]] = {
     # CUDA kernels, catanrl.models.graph_kernels, folded from the live weights every rollout)
     # rollout_kernels: what runs the rollout's policy forwards (the same three choices; torch: the
     # module, as before the key)
+    # layer_products: the update's stacked matrix products in the graph layers (float32, or bf16:
+    # catanrl.models.graph_sparse.set_half_products; the weights and the optimizer stay float32)
     "ppo": {"stop_epoch": None, "luck_baseline": False, "luck_fraction": 1.0, "luck_moves": False,
-            "luck_kernels": "torch", "rollout_kernels": "torch"},
+            "luck_kernels": "torch", "rollout_kernels": "torch", "layer_products": "float32"},
     "alphazero": {"reuse": False, "outcome_vp_coef": 0.0, "outcome_turns_coef": 0.0},
 }
 #: ``forced_playouts`` / ``root_policy_temperature`` (AlphaZero): KataGo's forced playouts and
@@ -171,7 +177,8 @@ TRAIN_OPTIONAL["alphazero"]["exclude_inflight"] = False
 TRAIN_OPTIONAL["alphazero"]["full_root"] = "puct"
 #: train.luck_kernels of a PPO run: what values the luck rows (catanrl.train.luck); and
 #: train.rollout_kernels: what runs the rollout's policy forwards (catanrl.train.puffer_policy).
-LUCK_KERNELS = ("torch", "fused", "fused16")
+#: ``fast16`` (catanrl.models.graph_fast) is for these two alone: no search or match runs it.
+LUCK_KERNELS = ("torch", "fused", "fused16", "fast16")
 #: train.precision of a PPO run: float32; bfloat16 (PuffeRL's own autocast, with train.amp);
 #: float16 (needs train.amp: catanrl.train.puffer's autocast and GradScaler).
 PRECISIONS = ("float32", "bfloat16", "float16")
@@ -566,6 +573,11 @@ def _check_luck(train: Mapping[str, Any]) -> None:
     rollout = train.get("rollout_kernels", "torch")
     if not isinstance(rollout, str) or rollout not in LUCK_KERNELS:
         raise ConfigError(f"train.rollout_kernels is one of {', '.join(LUCK_KERNELS)}, not {rollout!r}")
+    products = train.get("layer_products", "float32")
+    if products not in ("float32", "bf16"):
+        raise ConfigError(f"train.layer_products is float32 or bf16, not {products!r}")
+    if products == "bf16" and train.get("precision", "float32") != "float32":
+        raise ConfigError("train.layer_products: bf16 needs train.precision: float32 (no autocast around it)")
 
 
 def _check_alphazero_full_root(train: Mapping[str, Any]) -> None:
