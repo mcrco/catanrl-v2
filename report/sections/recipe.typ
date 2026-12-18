@@ -901,7 +901,7 @@ PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True PATH=/opt/cuda/bin:$PATH catanr
   wandb: (("graph-m-2p-luck-warm3-main-af99ca1b", "graph-m-2p-luck-warm3/main"),),
   records: (),
 )
-#tldr[*Done 2026-12-17 19:13 PST: without search the net now scores 51.8% against `2p-graph-m-3` and 53.0% against `2p-graph-m-1`.* The lineage has the same 3.0 billion decisions as `2p-graph-m-3`'s. The gain over this stretch is +1.9 pp against `2p-graph-m-3`, at the edge of what 5,000 games resolve. The net has not yet been played inside the search.]
+#tldr[*Done 2026-12-17 19:13 PST: without search the net now scores 51.8% against `2p-graph-m-3` and 53.0% against `2p-graph-m-1`.* The lineage has the same 3.0 billion decisions as `2p-graph-m-3`'s. The gain over this stretch is +1.9 pp against `2p-graph-m-3`, at the edge of what 5,000 games resolve. *Inside the standard search it loses to `2p-graph-m-3`: 42.5% over 2,000 games.* `2p-graph-m-3` stays the best bot.]
 
 #lead[The run.] From `graph-m-2p-luck-warm2/main` at epoch 4,000 with a fresh optimizer state, a cosine learning rate from 0.00070 to 0.00025, and the rollout forwards in half precision (`rollout_kernels: fused16`). 6,711 epochs, 886 million decisions. Three things changed mid-run, each at a clean stop and resume:
 - *Epoch 159:* the RTX 2070 Super was replaced by an RTX 5070 Ti capped at 250 W (24.0 to 9.2 s an epoch).
@@ -941,10 +941,16 @@ PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True PATH=/opt/cuda/bin:$PATH catanr
 - *Health.* Truncated games in 3 of the 6,711 epochs (at most 0.3% of the epoch's games); in 200-epoch means, value loss 0.495 to 0.501, entropy from 0.070 to 0.062, 27 to 30% of the advantages' variance left, no step rerun for a half-precision overflow. Entropy and value loss dip for two or three epochs after each resume.
 - *One seed*, no control without the correction over this stretch.
 
-*Next.* The net against `2p-graph-m-3` with both inside the standard search (`configs/experiments/luck-warm3-vs-best.yaml`).
+#lead[Inside the search.] Both nets in the standard search (PUCT, 1,024 simulations, `dets=1`, `kernels=fused16`), head to head on 2,000 `heldout-2p-fr` games (first 1,000 boards, both seat orders), 2026-12-17 19:25 – 20:25 PST, W&B #link("https://wandb.ai/myang2-california-institute-of-technology-caltech/catanrl-v2/runs/luck-warm3-vs-best-main-c1db84bb")[luck-warm3-vs-best/main], record `e9c0f91a`:
+- *The luck net scores 42.50% #ci[40.35][44.68].* Ahead by 1.8 pp without search, behind by 7.5 pp with it. The leg trained inside the search from `2p-graph-m-3` scored 52.98% in the same match (@exp:az-graph-m-audit).
+- *Reading.* The search uses the value head and the policy's spread over several moves, not only the top move; `2p-graph-m-3` had 1,800 iterations of training on search results, this net none. Which of the two heads costs the points is not measured.
+- *Cost.* 60.2 minutes at 33.2 games a minute (12.3 on the old card).
+
+*Next.* Marco's call: search training from this net, or leave the search to `2p-graph-m-3`.
 
 #repro(```sh
 PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True PATH=/opt/cuda/bin:$PATH catanrl run configs/experiments/graph-m-2p-luck-warm3.yaml
+catanrl run configs/experiments/luck-warm3-vs-best.yaml  # the search match, about 1 h
 ```)
 
 == Mixed precision
