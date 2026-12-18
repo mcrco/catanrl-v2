@@ -946,7 +946,26 @@ PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True PATH=/opt/cuda/bin:$PATH catanr
 - *Reading.* The search uses the value head and the policy's spread over several moves, not only the top move; `2p-graph-m-3` had 1,800 iterations of training on search results, this net none. Which of the two heads costs the points is not measured.
 - *Cost.* 60.2 minutes at 33.2 games a minute (12.3 on the old card).
 
-*Next.* Marco's call: search training from this net, or leave the search to `2p-graph-m-3`.
+#lead[Why it searches worse] (Marco: compare the entropy, the value function and the top three actions). 40,000 positions from 4,000 held-out self-play games without search (half each net's, 10 a game, temperature 1), scored by all three nets with `tools/checkpoint_similarity.py`; the top-three numbers come from its score file.
+#figure(
+  btable(
+    columns: (1fr, auto, auto, auto),
+    align: (left, right, right, right),
+    header: ([], [Luck net], [`2p-graph-m-3`], [`2p-graph-m-1`]),
+    [Policy entropy, nats (mean)], [0.106], [0.405], [0.066],
+    [Positions with over 0.99 on one move], [84%], [35%], [89%],
+    [Mean probability of the second move], [0.026], [0.103], [0.019],
+    [Value: Brier score against who won], [0.1164], [0.1167], [0.1198],
+    [Value: log loss], [0.357], [0.358], [0.369],
+  ),
+  caption: [Policy sharpness and value quality on the same positions. The Brier intervals of the luck net and `2p-graph-m-3` overlap almost entirely (0.113 to 0.120 and 0.113 to 0.121).],
+) <tab:recipe-luck3-diag>
+- *The values are equally good.* Same Brier score and log loss, on either net's own games and in every quarter of the game; the two differ by 0.032 on average (correlation 0.96 early, 0.99 later) and by more than 0.1 in 6% of positions, where neither is better (0.212 and 0.219).
+- *The policies mostly agree on the candidates.* Same top move in 78.8% of positions (luck net and `2p-graph-m-1`: 80.7%; `2p-graph-m-3` and `2p-graph-m-1`: 82.7%); the other net's top move is among a net's top three in 96%.
+- *They differ in how sharp they are.* When the top moves differ (21% of positions), `2p-graph-m-3` still gives the luck net's move 0.17 (median 0.14), while the luck net gives `2p-graph-m-3`'s move 0.05 (median below 0.0001). `2p-graph-m-1`, also plain PPO, is as sharp as the luck net; the training on search results is what widened `2p-graph-m-3`.
+- *Reading, not tested.* The search explores a move in proportion to its prior. With a prior that is nearly one move, 1,024 simulations go down that move and the alternatives are barely checked, so the search adds little to the luck net. The test would be the same match with the luck net's prior widened inside the search.
+
+*Next.* Marco's call: the widened-prior match, search training from this net, or leave the search to `2p-graph-m-3`.
 
 #repro(```sh
 PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True PATH=/opt/cuda/bin:$PATH catanrl run configs/experiments/graph-m-2p-luck-warm3.yaml
