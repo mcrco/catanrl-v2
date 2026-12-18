@@ -1,0 +1,20 @@
+# the luck-subtracted ppo net (graph-m-2p-luck-warm3, 3.0B decisions in its lineage, never
+# trained with search) against 2p-graph-m-3, head to head, both inside the standard search.
+# (marco 2026-12-16: "train another 900m steps to match graph m 3 before the search harness check")
+#
+# why: without search the net scores 51.8% against 2p-graph-m-3 (5,000 games). 2p-graph-m-3 was
+# trained inside the search; this row says whether the ppo net is also the better net there.
+#
+# row: 2,000 heldout-2p-fr games (first 1,000 boards, both seat orders), +-2.2 pp at 50%:
+# a gap of 3 pp or more shows, a smaller one does not. same settings as audit-leg-vs-best.
+name: luck-warm3-vs-best
+kind: eval
+eval:
+  final:
+    - suite: {name: heldout-2p-fr, boards: 1000}
+      lineup:
+        - "MCTS:ckpt=graph-m-2p-luck-warm3/main@e6711#7e14fbf2c84a:sims=1024:dets=1:pending=64:reuse=true:transpositions=true:kernels=fused16:groups=2"
+        - "MCTS:ckpt=az-2p-graph-m-uniform/main+900@e1800#313282dc2c53:sims=1024:dets=1:pending=64:reuse=true:transpositions=true:kernels=fused16:groups=2"
+runtime: {device: cuda, threads: 12, num_envs: 256, infer_rows: 512}
+meta:
+  wandb: {project: catanrl-v2, entity: myang2-california-institute-of-technology-caltech}

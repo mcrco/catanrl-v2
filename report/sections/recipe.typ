@@ -887,10 +887,64 @@ python tools/rollout_kernels_bench.py --ckpt runs/graph-m-2p-luck-warm2/main/che
 - *Health.* Truncated games in 2 of the 4,000 epochs (at most 0.3% of the epoch's games); in 200-epoch means, value loss 0.495 to 0.500, entropy from 0.085 to 0.077, 30 to 34% of the advantages' variance left, no step rerun for a half-precision overflow.
 - *One seed*, no control without the correction over this stretch.
 
-*Next.* Marco's call: the net inside the search against `2p-graph-m-3`, more epochs, or search training from it.
+*Next.* Done: 6,711 more epochs are @exp:recipe-luck-3.
 
 #repro(```sh
 PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True PATH=/opt/cuda/bin:$PATH catanrl run configs/experiments/graph-m-2p-luck-warm2.yaml
+```)
+
+=== A third stretch to 3.0 billion decisions on the new card: `graph-m-2p-luck-warm3` #chip("done") <exp:recipe-luck-3>
+#meta(
+  dates: "2026-12-17 00:12 – 19:13 PST",
+  owner: "Marco (\"ok lets train another 900m steps to match graph m 3 before the search harness check?\")",
+  config: "configs/experiments/graph-m-2p-luck-warm3.yaml; started at main 241ecd8, from epoch 367 at main 13d2e2a (engine a8c236e); config hash af99ca1b",
+  wandb: (("graph-m-2p-luck-warm3-main-af99ca1b", "graph-m-2p-luck-warm3/main"),),
+  records: (),
+)
+#tldr[*Done 2026-12-17 19:13 PST: without search the net now scores 51.8% against `2p-graph-m-3` and 53.0% against `2p-graph-m-1`.* The lineage has the same 3.0 billion decisions as `2p-graph-m-3`'s. The gain over this stretch is +1.9 pp against `2p-graph-m-3`, at the edge of what 5,000 games resolve. The net has not yet been played inside the search.]
+
+#lead[The run.] From `graph-m-2p-luck-warm2/main` at epoch 4,000 with a fresh optimizer state, a cosine learning rate from 0.00070 to 0.00025, and the rollout forwards in half precision (`rollout_kernels: fused16`). 6,711 epochs, 886 million decisions. Three things changed mid-run, each at a clean stop and resume:
+- *Epoch 159:* the RTX 2070 Super was replaced by an RTX 5070 Ti capped at 250 W (24.0 to 9.2 s an epoch).
+- *Epoch 367:* `runtime.luck_async` and the update without per-micro-batch waits (@exp:recipe-luck-speed), 7.5 s an epoch. The update's result is bit-identical; the luck rows are valued by the same kernels in the background.
+- *Nine pauses* in all, for the card and for timing the speed work. About 15.8 h of running in 19.0 h of wall-clock.
+
+#lead[Select rows] against `2p-graph-m-3`'s raw policy, 1,000 games every 200 epochs, averaged in blocks of five (5,000 games, #sym.plus.minus 1.4 pp):
+#figure(
+  btable(
+    columns: (1fr, auto),
+    align: (left, right),
+    header: ([Epochs], [Score]),
+    [0 (one row)], [49.5%],
+    [200–1,000], [49.6%],
+    [1,200–2,000], [51.4%],
+    [2,200–3,000], [51.2%],
+    [3,200–4,000], [50.6%],
+    [4,200–5,000], [51.8%],
+    [5,200–6,000], [51.4%],
+    [6,200–6,600 (three rows)], [54.3%],
+  ),
+  caption: [Select rows of the third stretch. Flat near 51% from epoch 1,200 to 6,000; the last three rows are 53.0, 54.5 and 55.4%, which the held-out row below does not repeat.],
+) <tab:recipe-luck3-select>
+
+#lead[Held-out rows], raw policies on `heldout-2p-fr`, 5,000 games each, the final checkpoint (epoch 6,711):
+#figure(
+  btable(
+    columns: (1fr, auto, auto, auto),
+    align: (left, right, right, right),
+    header: ([Opponent (raw policy)], [At the start], [After 6,711 epochs], [Record]),
+    [`2p-graph-m-3` (best-2p)], [49.88% #ci[48.49][51.27]], [51.80% #ci[50.41][53.18]], [`f6cd1fb7`],
+    [`2p-graph-m-1`], [52.10% #ci[50.71][53.48]], [53.00% #ci[51.61][54.38]], [`707be310`],
+  ),
+  caption: [The net before and after the third stretch.],
+) <tab:recipe-luck3-final>
+- *Reading.* The net is ahead of `2p-graph-m-3` without search (the interval excludes 50%). The gain over the stretch is +1.9 pp against `2p-graph-m-3` (95% interval −0.0 to 3.9, rows taken as independent) and +0.9 pp against `2p-graph-m-1` (−1.1 to 2.9): 886 million decisions bought less than the 528 million before them (+2.2 and +2.8 pp).
+- *Health.* Truncated games in 3 of the 6,711 epochs (at most 0.3% of the epoch's games); in 200-epoch means, value loss 0.495 to 0.501, entropy from 0.070 to 0.062, 27 to 30% of the advantages' variance left, no step rerun for a half-precision overflow. Entropy and value loss dip for two or three epochs after each resume.
+- *One seed*, no control without the correction over this stretch.
+
+*Next.* The net against `2p-graph-m-3` with both inside the standard search (`configs/experiments/luck-warm3-vs-best.yaml`).
+
+#repro(```sh
+PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True PATH=/opt/cuda/bin:$PATH catanrl run configs/experiments/graph-m-2p-luck-warm3.yaml
 ```)
 
 == Mixed precision
