@@ -742,7 +742,7 @@ T="TURN:ckpt={ckpt}:preset"
 
 *Decision.* The dice-sampling changes are parked; the network-side work goes first (@exp:az-bundle).
 
-*Code.* `tools/search_noise.py` and the engine's depth counters are on `wt/search-diag` (engine branch `v2-search-diag`), unmerged while `az-2p-bundle` holds main's code.
+*Code.* `tools/search_noise.py` and the engine's depth counters, in main since 2026-12-18 (merged from `wt/search-diag`).
 
 #repro(```sh
 # from the wt/search-diag worktree; results: search-noise-e1800.json
