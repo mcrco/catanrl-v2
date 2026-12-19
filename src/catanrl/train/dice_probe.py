@@ -57,8 +57,8 @@ def dice_weight_norms(model: torch.nn.Module) -> dict[str, float]:
     (``dice/weight_norm``), the global features' and the tiles'. Empty without a graph trunk
     that reads the input (a network class that reads it another way). A seat-set trunk's
     global features are the seat-free ones and each seat's (``seat_dice_projection``)."""
-    from catanrl.models.graph import GraphTrunk
-    from catanrl.models.seat import SeatTrunk
+    from catanrl.models.graph.model import GraphTrunk
+    from catanrl.models.seat.model import SeatTrunk
 
     trunks = [m for m in model.modules()
               if isinstance(m, (GraphTrunk, SeatTrunk)) and m.dice_projection is not None]

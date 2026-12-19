@@ -25,7 +25,7 @@
 #     feature under fair dice), that number's cards left and its count in the window; 0 on the
 #     desert.
 #
-# 2. The outcome head (catanrl.models.graph.GraphOutcomeHead; KataGo trains its trunk on such
+# 2. The outcome head (catanrl.models.graph.model.GraphOutcomeHead; KataGo trains its trunk on such
 # extra targets: they are denser than the win/loss bit). Two small MLPs on the shared trunk,
 # built after every other part, 135,938 parameters (549,156 -> 685,094):
 #   final victory points of each seat (slot 0 = the seat to act, like the value head), hidden

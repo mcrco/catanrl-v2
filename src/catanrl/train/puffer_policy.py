@@ -142,7 +142,7 @@ class RolloutKernels:
         if self.shared:
             self.net = share.net
         else:
-            from catanrl.models.graph_kernels import fused_forward
+            from catanrl.models.graph.kernels import fused_forward
 
             self.net = fused_forward(model, kernels)
         self.exact_steps = 0
@@ -239,7 +239,7 @@ class PufferPolicy(nn.Module):
         else:
             self._heads = torch.compile(model.heads, dynamic=True) if compile else model.heads
         # model.args.message_passing gather / kernel: the first rollout rows are checked against
-        # what the neighbour tables hold (catanrl.models.graph_sparse.check_fanin), once.
+        # what the neighbour tables hold (catanrl.models.graph.sparse.check_fanin), once.
         self._check_fanin = any(getattr(m, "message_passing", "dense") != "dense" for m in model.modules())
         self.max_players = model.num_players
         self.num_rows = int(num_rows)
@@ -278,7 +278,7 @@ class PufferPolicy(nn.Module):
                 raise ValueError("the Serial batch must be every row in order")
         acting = torch.nonzero(self.model.acting(observations)).squeeze(1)
         if self._check_fanin and acting.numel():  # the rows the network runs on (a waiting row may be empty)
-            from catanrl.models.graph_sparse import check_fanin
+            from catanrl.models.graph.sparse import check_fanin
 
             check_fanin(self.model, observations.index_select(0, acting))
             self._check_fanin = False

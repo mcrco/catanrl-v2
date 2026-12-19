@@ -1,9 +1,9 @@
 """Recurrent graph network: the graph trunk with an LSTM over a seat's decisions.
 
 The network of the "how markov is a decision" experiment (report, sections 1
-and 3): the same :class:`~catanrl.models.graph.GraphTrunk` as ``graph-s``,
+and 3): the same :class:`~catanrl.models.graph.model.GraphTrunk` as ``graph-s``,
 then one LSTM cell over the trunk's pooled embedding, then the structured
-policy head and the per-seat value head of :mod:`catanrl.models.graph`. The
+policy head and the per-seat value head of :mod:`catanrl.models.graph.model`. The
 memory is injected into every head's input (added to the node, tile and
 edge embeddings and concatenated to the pooled state), so a remembered fact
 can move a placement as well as a global action or a value.
@@ -23,7 +23,7 @@ recurrent state threaded everywhere the first is, for a critic that is
 discarded after training.
 
 With ``aux`` the network carries the graph network's auxiliary head
-(:class:`~catanrl.models.graph.GraphAuxHead`) on the same memory-injected
+(:class:`~catanrl.models.graph.model.GraphAuxHead`) on the same memory-injected
 embeddings the policy and the value read, so its prediction of the other
 seats' hidden features is a function of the row and of what the seat
 remembers: how much hand information the memory adds beyond the row's hand
@@ -42,7 +42,7 @@ from typing import Any
 import torch
 from torch import nn
 
-from catanrl.models.graph import (
+from catanrl.models.graph.model import (
     HIDDEN_GAIN,
     Embeddings,
     GraphAuxHead,

@@ -500,7 +500,7 @@ def test_the_fused_kernels_keep_the_plain_gemms_and_read_the_dice_inputs_beside_
     weights give that network's first projections bit for bit, and trained ones the module's.
     (CPU, stub kernels: the arithmetic of the weights; tools/bundle_smoke.py checks the
     whole forward on the GPU.)"""
-    from catanrl.models import graph_kernels
+    from catanrl.models.graph import kernels as graph_kernels
 
     monkeypatch.setattr(graph_kernels, "kernels", lambda: SimpleNamespace(hidden=96))
     plain, model = model_of(False, preset="graph-s"), model_of(True, preset="graph-s")  # one seed

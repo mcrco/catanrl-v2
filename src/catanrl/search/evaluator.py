@@ -13,10 +13,10 @@ model's device:
   forward), so graphs cut most of the per-call overhead.
 
 ``kernels="fused"`` runs a shared-trunk graph network on custom CUDA kernels
-(:class:`~catanrl.models.graph_kernels.FusedGraph`): the same outputs to the last
+(:class:`~catanrl.models.graph.kernels.FusedGraph`): the same outputs to the last
 bits, 2.5x faster on a GTX 1080. Its rows are as batch-independent as the module's.
 ``kernels="fused16"`` runs their half-precision variant
-(:class:`~catanrl.models.graph_kernels.FusedGraph16`, for self-play search and an agent
+(:class:`~catanrl.models.graph.kernels.FusedGraph16`, for self-play search and an agent
 that asks for it: the outputs within half's rounding in the trunk, about 1.5x faster
 again on an RTX 2070 Super). The kernels flag a forward in which a half overflowed, one
 flag for the whole forward. ``fast``: its chunk is evaluated again by the float32 kernels.
@@ -24,7 +24,7 @@ flag for the whole forward. ``fast``: its chunk is evaluated again by the float3
 each row that overflows is alone (:meth:`BatchEvaluator._resolve`): those rows take the
 float32 kernels' outputs and every other row its half ones, whatever else was in the
 batch. A shared-trunk seat-set network (model class ``seat``) runs both on
-:mod:`catanrl.models.seat_kernels` (``FusedSeat`` / ``FusedSeat16``), under the same
+:mod:`catanrl.models.seat.kernels` (``FusedSeat`` / ``FusedSeat16``), under the same
 contract.
 
 On CPU there are no graphs, and strict mode evaluates rows one at a time:
@@ -94,7 +94,7 @@ class BatchEvaluator:
         self.exact_forwards = 0
         self.exact_rows = 0
         if kernels != "torch":
-            from catanrl.models.graph_kernels import fused_forward
+            from catanrl.models.graph.kernels import fused_forward
 
             if self.device.type != "cuda" or self.recurrent or heads != "both":
                 raise ValueError(f"kernels={kernels} evaluates both heads of a stateless network on a CUDA device")

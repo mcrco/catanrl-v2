@@ -1,6 +1,6 @@
 """One training step's network time by ``model.args.message_passing``: the forward and backward of
 graph-m's heads on a fixed batch of real rows, for dense, every ``gather`` formulation
-(:data:`catanrl.models.graph_sparse.FORMULATIONS`) and ``kernel``, eager and as the PPO trainer
+(:data:`catanrl.models.graph.sparse.FORMULATIONS`) and ``kernel``, eager and as the PPO trainer
 compiles it (``torch.compile(model.heads, dynamic=True)``).
 
 The rows are base-2p-fr positions at the full level (random play from the first ``--positions``
@@ -105,7 +105,7 @@ def main(argv=None) -> int:
     args = parse(argv)
     import torch
 
-    from catanrl.models import graph_sparse
+    from catanrl.models.graph import sparse as graph_sparse
 
     torch.set_num_threads(args.threads)
     cuda = args.device == "cuda"

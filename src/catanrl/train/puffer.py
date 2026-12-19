@@ -790,11 +790,11 @@ def _train_ppo(variant, writer, cfg, seed, launch, env_cfg, train, runtime, stri
     if runtime.get("luck_async") and (luck_kernels == "torch" or train.get("luck_moves", False)):
         raise ValueError("runtime.luck_async needs train.luck_kernels fused / fused16, without train.luck_moves")
     if (train.get("layer_products") or "float32") == "bf16":
-        from catanrl.models.graph_sparse import set_half_products
+        from catanrl.models.graph.sparse import set_half_products
 
         set_half_products(model)  # before anything compiles it
     if runtime.get("fused_turns"):
-        from catanrl.models.graph_sparse import set_fused_turns
+        from catanrl.models.graph.sparse import set_fused_turns
 
         set_fused_turns(model)
     rollout_kernels = train.get("rollout_kernels") or "torch"

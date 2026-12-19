@@ -1,6 +1,6 @@
 """Seat-set graph network: the graph network with the seats as a set.
 
-The graph network (:mod:`catanrl.models.graph`) ties every seat-relative slot to weights of
+The graph network (:mod:`catanrl.models.graph.model`) ties every seat-relative slot to weights of
 its own: a slot one-hot on the player embeddings, six ownership channels on every node, edge
 and tile, and a global vector that reads the six seats' features side by side. What it learns
 about the seat in slot 1 it learns again for slot 3, and a two-seat game never trains the
@@ -47,7 +47,7 @@ features on the global vector (``dice_projection``), each seat's on its token
 other present seats, the deck and the window).
 
 ``kernels: fused`` and ``fused16`` run a shared-trunk network of this class (hidden 96, no
-aux head) on :mod:`catanrl.models.seat_kernels`: the graph network's kernels for the board
+aux head) on :mod:`catanrl.models.seat.kernels`: the graph network's kernels for the board
 and the heads, kernels of its own for the seats.
 """
 
@@ -61,7 +61,7 @@ import torch
 from torch import nn
 
 from catanrl.envs.encoding import DICE_PREFIX, MAX_PLAYERS
-from catanrl.models.graph import (
+from catanrl.models.graph.model import (
     GRAPH_DEFAULTS,
     GRAPH_OPTIONAL,
     HIDDEN_GAIN,
@@ -202,7 +202,7 @@ class SeatPool(nn.Module):
 
 
 class SeatLayer(HeteroLayer):
-    """:class:`~catanrl.models.graph.HeteroLayer` with the seats as a fourth entity type.
+    """:class:`~catanrl.models.graph.model.HeteroLayer` with the seats as a fourth entity type.
 
     Besides the board's messages, a node, edge or tile receives its seats' (the sum over each
     relation, of a message ``relation_hidden`` wide per relation) and a seat its nodes', edges'
@@ -488,7 +488,7 @@ class SeatTrunk(nn.Module):
 
 
 class SeatNetwork(nn.Module):
-    """:class:`~catanrl.models.graph.GraphNetwork` on a :class:`SeatTrunk`: the same heads, built
+    """:class:`~catanrl.models.graph.model.GraphNetwork` on a :class:`SeatTrunk`: the same heads, built
     in the same order."""
 
     def __init__(self, reader, action_layout: Mapping[str, Any], *, args, num_players, policy: bool, value: bool,

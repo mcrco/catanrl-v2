@@ -21,7 +21,7 @@ launched itself (``self_device_time_total``); each is filed under a phase and a 
                zero_grad), other (the advantages, the sampling, the minibatch copies, the
                losses, the value-loss hook)
     group      topology        the incidence matrices. Eager (``--no-compile``): everything inside
-                               ``catanrl.models.graph.topology``. Compiled: a ``bmm`` whose
+                               ``catanrl.models.graph.model.topology``. Compiled: a ``bmm`` whose
                                operands are not hidden wide, and generated kernels named after
                                comparisons or ``arange`` (the rest of it is in ``fused``)
                bmm             the dense message-passing ``bmm`` (an operand ``hidden`` wide)
@@ -50,10 +50,10 @@ the GPU time, so the table shows where the filing puts things, not what a GPU sp
 Also: the wall time of the profiled ``train()`` and of the warm one before it (no profiler),
 and, for reference, the forward alone (no gradient) of one real micro-batch's acting rows
 through the module as the trainer compiles it and through
-:class:`~catanrl.models.graph_kernels.FusedGraph` (float32), the median of 30.
+:class:`~catanrl.models.graph.kernels.FusedGraph` (float32), the median of 30.
 
 ``--message-passing`` sets ``model.args.message_passing`` (dense, gather, kernel:
-:mod:`catanrl.models.graph_sparse`) on the same weights, and ``--formulation`` how ``gather`` is
+:mod:`catanrl.models.graph.sparse`) on the same weights, and ``--formulation`` how ``gather`` is
 written. ``update_s_per_epoch`` scales the last unprofiled update's wall time to 132,096 row steps
 x 2 passes (the run's epoch; at the run's settings it is that update's time).
 
@@ -115,7 +115,7 @@ def parse(argv=None) -> argparse.Namespace:
     parser.add_argument("--message-passing", default=None, choices=["dense", "gather", "kernel"],
                         help="model.args.message_passing (default: the config's)")
     parser.add_argument("--formulation", default=None,
-                        help="catanrl.models.graph_sparse.FORMULATION: how gather is written (default: the module's)")
+                        help="catanrl.models.graph.sparse.FORMULATION: how gather is written (default: the module's)")
     parser.add_argument("--top", type=int, default=40, help="rows of by_op and by_kernel")
     parser.add_argument("--forward-repeats", type=int, default=30)
     return parser.parse_args(argv)
@@ -222,7 +222,7 @@ def group_of(event, hidden: int) -> str:
     if name in SYNC_OPS:
         return "host_sync"
     node = event.cpu_parent
-    while node is not None:  # eager only: the region around catanrl.models.graph.topology
+    while node is not None:  # eager only: the region around catanrl.models.graph.model.topology
         if node.name == "catanrl::topology":
             return "topology"
         if node.name.split("::")[-1] in ("gather_sum", "assemble", "assemble_backward"):
@@ -334,7 +334,7 @@ def forward_reference(policy, observations, repeats: int) -> dict:
     out = {"micro_batch_rows": int(observations.shape[0]), "acting_rows": int(rows.shape[0]),
            "module_forward_ms": timed(module)}
     if cuda:
-        from catanrl.models.graph_kernels import FusedGraph, FusedGraph16
+        from catanrl.models.graph.kernels import FusedGraph, FusedGraph16
 
         try:
             fused, half = FusedGraph(model), FusedGraph16(model)
@@ -423,7 +423,8 @@ def main(argv=None) -> int:
             f"every {state['accumulate']}")
         return result
 
-    from catanrl.models import graph, graph_sparse
+    from catanrl.models.graph import model as graph
+    from catanrl.models.graph import sparse as graph_sparse
 
     original_topology, original_sparse = graph.topology, graph_sparse.sparse_topology
     original_formulation = graph_sparse.FORMULATION

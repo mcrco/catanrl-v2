@@ -168,7 +168,7 @@ class Revival:
 def is_graph(model: nn.Module) -> bool:
     """Whether ``model`` is the graph network itself (not a subclass on another trunk)."""
     from catanrl.models import GraphModel
-    from catanrl.models.graph import GraphNetwork
+    from catanrl.models.graph.model import GraphNetwork
 
     return isinstance(model, GraphModel) and model.network is GraphNetwork
 

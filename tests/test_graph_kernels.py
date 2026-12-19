@@ -290,7 +290,7 @@ def test_the_kernels_are_built_per_width(monkeypatch):
     build of its own, anything else refused. (CPU, stub builds.)"""
     from types import SimpleNamespace
 
-    from catanrl.models import graph_kernels
+    from catanrl.models.graph import kernels as graph_kernels
 
     built = []
     monkeypatch.setattr(graph_kernels, "_build", lambda hidden: built.append(hidden) or SimpleNamespace(hidden=hidden))

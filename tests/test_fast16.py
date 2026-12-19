@@ -1,4 +1,4 @@
-"""``fast16`` (catanrl.models.graph_fast): the rollout's half forward against the float32 kernels."""
+"""``fast16`` (catanrl.models.graph.fast): the rollout's half forward against the float32 kernels."""
 
 from __future__ import annotations
 
@@ -35,7 +35,7 @@ def test_fused_turns_is_not_hashed():
 @pytest.mark.gpu
 @needs_kernels
 def test_the_forward_is_the_float_kernels_within_rounding():
-    from catanrl.models.graph_fast import FastGraph16
+    from catanrl.models.graph.fast import FastGraph16
 
     model = wide_model().cuda()
     with torch.no_grad():
@@ -60,7 +60,7 @@ def test_the_forward_is_the_float_kernels_within_rounding():
 @needs_kernels
 @pytest.mark.parametrize("name", ["node_projection", "node_injection.0"])
 def test_a_half_past_its_range_is_flagged(name):
-    from catanrl.models.graph_fast import FastGraph16
+    from catanrl.models.graph.fast import FastGraph16
 
     model = wide_model().cuda()
     obs = torch.from_numpy(wide_rows(model, count=64)).cuda()

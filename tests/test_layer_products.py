@@ -17,7 +17,7 @@ from test_luck_baseline import resolved
 from test_luck_off_golden import reference_shaped
 
 from catanrl.config import ConfigError, config_hash
-from catanrl.models import graph_sparse
+from catanrl.models.graph import sparse as graph_sparse
 from catanrl.train import puffer
 
 

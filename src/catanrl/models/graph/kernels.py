@@ -39,7 +39,7 @@ self-play search (``train.kernels: fused16``) and for an MCTS agent whose spec s
 that agent has a key of its own, and an agent with ``kernels=fused`` (the stored records,
 the deployed search) stays on :class:`FusedGraph`.
 
-A seat-set network (model class ``seat``) runs on :mod:`catanrl.models.seat_kernels`
+A seat-set network (model class ``seat``) runs on :mod:`catanrl.models.seat.kernels`
 (``FusedSeat`` / ``FusedSeat16``): these kernels for the board and the heads, with kernels of
 its own for the seats. :func:`fused_forward` picks the class.
 """
@@ -51,7 +51,7 @@ from pathlib import Path
 import torch
 import torch.nn.functional as F
 
-#: The trunk width ``graph_kernels.cu`` is written at (graph-s): :func:`kernels`' build.
+#: The trunk width ``graph/kernels.cu`` is written at (graph-s): :func:`kernels`' build.
 HIDDEN = 96
 _KERNELS: dict[int, object] = {}
 
@@ -77,7 +77,7 @@ def _build(hidden: int):
     if hidden not in _KERNELS:
         from torch.utils.cpp_extension import load
 
-        source = Path(__file__).with_name("graph_kernels.cu")
+        source = Path(__file__).with_name("kernels.cu")
         # Hidden 96 keeps the name and the flags it was always built with: the source's own width.
         name, flags = "catanrl_graph_kernels", ["-O3"]
         if hidden != HIDDEN:
@@ -101,15 +101,15 @@ def _fold(weight: torch.Tensor, index: torch.Tensor, raw_width: int) -> torch.Te
 def fused_forward(model, kernels: str = "fused"):
     """The fused forward of ``model`` for ``kernels`` (``fused`` or ``fused16``), by its class:
     :class:`FusedGraph` / :class:`FusedGraph16`, or for a seat-set network (model class
-    ``seat``) :class:`~catanrl.models.seat_kernels.FusedSeat` / ``FusedSeat16``. Each refuses
+    ``seat``) :class:`~catanrl.models.seat.kernels.FusedSeat` / ``FusedSeat16``. Each refuses
     what it does not run."""
     half = kernels == "fused16"
     if kernels == "fast16":  # a PPO rollout's own (train.luck_kernels, train.rollout_kernels)
-        from catanrl.models.graph_fast import FastGraph16
+        from catanrl.models.graph.fast import FastGraph16
 
         return FastGraph16(model)
     if getattr(model, "spec", {}).get("class") == "seat":
-        from catanrl.models.seat_kernels import FusedSeat, FusedSeat16
+        from catanrl.models.seat.kernels import FusedSeat, FusedSeat16
 
         return (FusedSeat16 if half else FusedSeat)(model)
     return (FusedGraph16 if half else FusedGraph)(model)
@@ -119,8 +119,8 @@ _TRAIN_KERNELS: dict[int, object] = {}
 
 
 def train_kernels_for(hidden: int):
-    """The compiled training kernels (``graph_train_kernels.cu``: the gathers of
-    ``model.args.message_passing: kernel`` and their backward, :mod:`catanrl.models.graph_sparse`)
+    """The compiled training kernels (``graph/train_kernels.cu``: the gathers of
+    ``model.args.message_passing: kernel`` and their backward, :mod:`catanrl.models.graph.sparse`)
     for a trunk of ``hidden`` units, a multiple of 32: an extension of its own per width, built
     on first use and cached by torch like :func:`kernels_for`'s, which it leaves untouched."""
     if hidden < 32 or hidden % 32:
@@ -128,7 +128,7 @@ def train_kernels_for(hidden: int):
     if hidden not in _TRAIN_KERNELS:
         from torch.utils.cpp_extension import load
 
-        source = Path(__file__).with_name("graph_train_kernels.cu")
+        source = Path(__file__).with_name("train_kernels.cu")
         try:
             _TRAIN_KERNELS[hidden] = load(name=f"catanrl_graph_train_kernels_h{hidden}", sources=[str(source)],
                                           extra_cuda_cflags=["-O3", f"-DCATANRL_HPL={hidden // 32}"], verbose=False)
@@ -151,7 +151,7 @@ class FusedGraph:
     def __init__(self, model) -> None:
         if getattr(model, "spec", {}).get("class") == "seat":
             raise ValueError("FusedGraph runs the graph class's networks: a seat-set network (model class seat) "
-                             "runs on catanrl.models.seat_kernels.FusedSeat (graph_kernels.fused_forward picks)")
+                             "runs on catanrl.models.seat.kernels.FusedSeat (graph.kernels.fused_forward picks)")
         if getattr(model, "spec", {}).get("class") != "graph" or not getattr(model, "shared", False) or model.aux:
             raise ValueError("kernels=fused runs shared-trunk graph networks without an aux head (model.args.aux; "
                              "an outcome head and a soft policy head are accepted: no kernel runs them)")

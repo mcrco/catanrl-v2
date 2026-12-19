@@ -130,7 +130,7 @@ The luck rows on the search's kernels (``train.luck_kernels``)
 
 The luck rows are inference only, several per decision, and by default (``torch``) run through
 the rollout's own module. ``fused`` / ``fused16`` value them with the search's CUDA kernels
-instead (:class:`~catanrl.models.graph_kernels.FusedGraph` / ``FusedGraph16``, the same
+instead (:class:`~catanrl.models.graph.kernels.FusedGraph` / ``FusedGraph16``, the same
 network from the same weights; float32 up to summation order, or with its layers' GEMMs in
 half precision): :class:`LuckKernels`.
 
@@ -343,7 +343,7 @@ class _Hashed:
 def check_luck_kernels(model: Any, kernels: str, device: Any, key: str = "train.luck_kernels") -> None:
     """Refuse what ``train.luck_kernels: fused / fused16`` cannot run, before anything touches
     the device: a device that is not CUDA, a recurrent network, a seat-set network, and the
-    networks :class:`~catanrl.models.graph_kernels.FusedGraph` refuses. ``key`` is the config
+    networks :class:`~catanrl.models.graph.kernels.FusedGraph` refuses. ``key`` is the config
     key the errors name (``train.rollout_kernels`` has the same limits)."""
     if kernels not in ("fused", "fused16", "fast16"):
         raise ValueError(f"{key} is torch, fused, fused16 or fast16, not {kernels!r}")
@@ -356,7 +356,7 @@ def check_luck_kernels(model: Any, kernels: str, device: Any, key: str = "train.
     spec = getattr(model, "spec", {})
     if spec.get("class") == "seat":
         raise ValueError(f"{key}: {kernels} is not built for a seat-set network (model class seat: "
-                         f"no value-only forward on catanrl.models.seat_kernels): use {key}: torch")
+                         f"no value-only forward on catanrl.models.seat.kernels): use {key}: torch")
     if spec.get("class") != "graph" or not getattr(model, "shared", False) or getattr(model, "aux", False):
         raise ValueError(f"{key}: {kernels} runs shared-trunk graph networks without an aux head "
                          f"(model class {spec.get('class')!r}, shared {bool(getattr(model, 'shared', False))}, "
@@ -387,7 +387,7 @@ class LuckKernels:
 
     def __init__(self, model: Any, kernels: str, device: Any, *, value_only: bool = True) -> None:
         check_luck_kernels(model, kernels, device)
-        from catanrl.models.graph_kernels import fused_forward
+        from catanrl.models.graph.kernels import fused_forward
 
         self.model = model
         self.kernels = kernels

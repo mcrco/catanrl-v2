@@ -583,7 +583,7 @@ MATRIX = {"mm": 0, "addmm": 1, "bmm": 0, "baddbmm": 1, "matmul": 0, "linear": 0}
 ALLOCATIONS = ("empty", "new_empty", "empty_like", "empty_strided", "new_empty_strided")
 GROUPS = ("half matrix products", "float32 matrix products", "our kernels", "other device operations")
 OURS = ("topo_kernel", "entity16_kernel", "gather16_kernel", "assemble16_kernel", "entity_kernel", "gather_kernel",
-        "pool_kernel", "assemble_kernel")  # graph_kernels.cu's, as a profiler names them
+        "pool_kernel", "assemble_kernel")  # graph/kernels.cu's, as a profiler names them
 QUEUED = ("each call of one recorded eager forward issued again (2 to 256 times, about 2 ms of device time) behind a "
           "blocking matrix product, between two CUDA events on the stream: device time, launches excluded; the median "
           "of the samples whose launches were all queued before the device reached the first event")

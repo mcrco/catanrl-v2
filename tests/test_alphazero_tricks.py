@@ -561,7 +561,7 @@ def test_a_run_continues_its_source_outcome_head(monkeypatch):
 
 
 def test_the_fused_kernels_take_the_soft_head_network_and_fold_the_same_weights(monkeypatch):
-    from catanrl.models import graph_kernels
+    from catanrl.models.graph import kernels as graph_kernels
 
     monkeypatch.setattr(graph_kernels, "kernels", lambda: SimpleNamespace(hidden=96))
     full = trained_scale(model_of(preset="graph-s", outcome=True, seed=7))

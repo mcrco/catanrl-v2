@@ -24,7 +24,7 @@ from catanrl.agents import resolve_agent
 from catanrl.checkpoint import Checkpoint, ModelDrift
 from catanrl.envs.encoding import HIDDEN_FEATURES, action_size, row_layout
 from catanrl.models import LstmModel, build_model
-from catanrl.models.graph import GraphAuxHead
+from catanrl.models.graph.model import GraphAuxHead
 from catanrl.search.evaluator import BatchEvaluator
 from catanrl.train import puffer
 from catanrl.train.puffer_policy import PufferPolicy

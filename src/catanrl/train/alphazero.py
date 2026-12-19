@@ -126,7 +126,7 @@ iteration). A resume restores the weights, optimizer, replay buffer, counters
 and RNG; games in flight restart.
 
 With ``model.args.outcome`` (a shared graph trunk) the network carries the
-outcome head (:class:`catanrl.models.graph.GraphOutcomeHead`) and learn() adds
+outcome head (:class:`catanrl.models.graph.model.GraphOutcomeHead`) and learn() adds
 two auxiliary losses, ``outcome_vp_coef`` and ``outcome_turns_coef`` (optional
 train keys, above 0 exactly when the head exists) times a Huber loss
 (:data:`OUTCOME_HUBER_DELTA`) on
@@ -134,7 +134,7 @@ train keys, above 0 exactly when the head exists) times a Huber loss
 * each seated slot's final victory points over the game's points to win
   (seat-relative like the value targets; hidden victory point cards counted), and
 * the turns left until the game ends over
-  :data:`~catanrl.models.graph.OUTCOME_TURNS`,
+  :data:`~catanrl.models.graph.model.OUTCOME_TURNS`,
 
 on the positions of games that ended with a winner: a game cut at the turn
 limit has no such labels and its positions are masked from both losses (as are
@@ -356,7 +356,7 @@ from catanrl.envs.encoding import (
 )
 from catanrl.envs.puffer import POINTS_KEYS, STYLE_KEYS, plan_env
 from catanrl.models import CatanModel, feature_names
-from catanrl.models.graph import OUTCOME_TURNS
+from catanrl.models.graph.model import OUTCOME_TURNS
 from catanrl.search import BatchEvaluator, make_pool, run_pools, search_config
 from catanrl.search.pipeline import Group, Pipeline, run_groups
 from catanrl.search.pool import DIRICHLET_ALPHA, NetworkCache
@@ -1201,14 +1201,14 @@ class SelfPlay:
 
     def check_kernels(self, rows: int = 64) -> None:
         """``kernels: fused``: the evaluator's values against the module's own on acting rows. The
-        kernels are within 1e-6 of the module (graph_kernels.py; the seat-set network's too,
-        seat_kernels.py); an evaluator left on older weights is not, and self-play would search
+        kernels are within 1e-6 of the module (graph/kernels.py; the seat-set network's too,
+        seat/kernels.py); an evaluator left on older weights is not, and self-play would search
         with them unnoticed.
 
         ``kernels: fused16``: the same check on the float32 kernels over the copies its halves were
         converted from (the evaluator's ``exact``), as sharp as fused's, then the half-precision
         values themselves, which rounding moves by more (at most 1.5e-3 on 53,000 real rows of two
-        networks; graph_kernels.py): within 1e-2."""
+        networks; graph/kernels.py): within 1e-2."""
         kernels = self.train["kernels"]
         if kernels == "torch":
             return

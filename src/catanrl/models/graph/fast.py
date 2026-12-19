@@ -1,6 +1,6 @@
 """``fast16``: the graph network's half-precision forward for a PPO rollout's own rows
 (``train.luck_kernels`` / ``train.rollout_kernels``), moving fewer bytes than
-:class:`~catanrl.models.graph_kernels.FusedGraph16`.
+:class:`~catanrl.models.graph.kernels.FusedGraph16`.
 
 That forward is bound by the device's memory, not its arithmetic (a third of its time is
 matrix products), so this one changes what is written and read:
@@ -26,17 +26,17 @@ from pathlib import Path
 
 import torch
 
-from catanrl.models.graph_kernels import FusedGraph16
+from catanrl.models.graph.kernels import FusedGraph16
 
 _KERNELS: dict[int, object] = {}
 
 
 def fast_kernels_for(hidden: int):
-    """The compiled ``graph_fast_kernels.cu`` at a trunk width (built on first use, cached by torch)."""
+    """The compiled ``graph/fast_kernels.cu`` at a trunk width (built on first use, cached by torch)."""
     if hidden not in _KERNELS:
         from torch.utils.cpp_extension import load
 
-        source = Path(__file__).with_name("graph_fast_kernels.cu")
+        source = Path(__file__).with_name("fast_kernels.cu")
         try:
             _KERNELS[hidden] = load(name=f"catanrl_graph_fast_kernels_h{hidden}", sources=[str(source)],
                                     extra_cuda_cflags=["-O3", f"-DCATANRL_HPL={hidden // 32}"], verbose=False)

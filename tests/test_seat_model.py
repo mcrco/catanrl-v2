@@ -1,4 +1,4 @@
-"""The seat-set graph network (model class ``seat``, :mod:`catanrl.models.seat`; presets
+"""The seat-set graph network (model class ``seat``, :mod:`catanrl.models.seat.model`; presets
 ``graph-seat-s`` and ``graph-seat-tiny``), on the CPU:
 
 * the presets resolve, ``graph-seat-s`` is ``graph-s``'s size, and rows of every table size
@@ -40,7 +40,7 @@ from catanrl.envs.encoding import (
 )
 from catanrl.models import build_model, resolve_spec
 from catanrl.models.rows import feature_names
-from catanrl.models.seat import (
+from catanrl.models.seat.model import (
     SeatAttention,
     SeatPool,
     SeatTrunk,
@@ -577,7 +577,7 @@ def test_the_fused_kernels_are_the_class_s_own(tmp_path):
     """On the CPU: the evaluator asks for a CUDA device as for the graph class (the kernels
     themselves: tests/test_seat_kernels.py), the graph class's kernels name the seats', and
     train.kernels resolves for the class."""
-    from catanrl.models.graph_kernels import FusedGraph, FusedGraph16
+    from catanrl.models.graph.kernels import FusedGraph, FusedGraph16
     from catanrl.search.evaluator import BatchEvaluator
 
     model = fr_model(True, seed=7)
@@ -585,7 +585,7 @@ def test_the_fused_kernels_are_the_class_s_own(tmp_path):
         with pytest.raises(ValueError, match=f"kernels={kernels} .* CUDA"):
             BatchEvaluator(model, device="cpu", infer_rows=8, kernels=kernels)
     for fused in (FusedGraph, FusedGraph16):
-        with pytest.raises(ValueError, match="seat_kernels.FusedSeat"):
+        with pytest.raises(ValueError, match=r"seat\.kernels\.FusedSeat"):
             fused(model)
     assert BatchEvaluator(model, device="cpu", infer_rows=8).kernels == "torch"
     ref = saved(tmp_path, model)

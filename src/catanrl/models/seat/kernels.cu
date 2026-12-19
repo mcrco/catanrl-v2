@@ -1,11 +1,11 @@
-// Inference kernels for catanrl's seat-set graph network (models/seat.py), used by
-// models/seat_kernels.py beside the graph network's (graph_kernels.cu: the topology, the
+// Inference kernels for catanrl's seat-set graph network (models/seat/model.py), used by
+// models/seat/kernels.py beside the graph network's (graph/kernels.cu: the topology, the
 // board entities' residual + LayerNorm, their neighbour means, the pooling and the output
 // assembly are those). These do what the seats add: the seats' incidence with the board and
 // the slot-free board inputs, the seat tokens, a seat's messages summed into its nodes, edges
 // and tiles, the board's weighted means and the seat-to-seat mixing back into the seats, and
 // the tokens' residual + LayerNorm. Matrix products stay in cuBLAS. A row's work reads only
-// that row. Kernel structs are passed by value (graph_kernels.cu says why).
+// that row. Kernel structs are passed by value (graph/kernels.cu says why).
 #include <torch/extension.h>
 #include <ATen/cuda/CUDAContext.h>
 #include <cuda_runtime.h>
@@ -13,13 +13,13 @@
 
 namespace {
 
-constexpr int HPL = 3;          // board hidden / 32 (hidden 96, graph_kernels.cu's)
+constexpr int HPL = 3;          // board hidden / 32 (hidden 96, graph/kernels.cu's)
 constexpr int H = 32 * HPL;
 constexpr int MAXP = 6;         // seat slots (catanrl.envs.encoding.MAX_PLAYERS)
 constexpr int NR = 5;           // seat <-> node relations (seat.NODE_RELATIONS)
 constexpr int GROUPS = NR + 2;  // a seat's messages: the node relations', the edges', the tiles'
 constexpr int SPL = 8;          // seat_hidden <= 32 * SPL
-constexpr int NONFINITE = 2;    // the flag's bit for a half that is not finite (graph_kernels.cu)
+constexpr int NONFINITE = 2;    // the flag's bit for a half that is not finite (graph/kernels.cu)
 constexpr float HALF_MAX = 65504.f;
 
 __device__ __forceinline__ float warp_sum(float v) {
@@ -206,7 +206,7 @@ __device__ __forceinline__ void seat_norm(float v[SPL], int n, int S, const floa
   for (int k = 0; k < n; ++k) { const int h = lane + 32 * k; v[k] = (v[k] - mean) * rstd * g[h] + bt[h]; }
 }
 
-// One warp per token (graph_kernels.cu's entity_kernel at the seats' width): injection
+// One warp per token (graph/kernels.cu's entity_kernel at the seats' width): injection
 // (x = relu(LN(u + gb)) * present) or a residual step (x = (x + relu(u + u2 + ub)) * present),
 // then z = LN(x) when z is set.
 __global__ void step_kernel(Step a) {
@@ -440,7 +440,7 @@ torch::Tensor tokens(torch::Tensor ps, torch::Tensor turn, torch::Tensor present
 }
 
 // The tokens' injection (u, gb, inj_*) or residual step (u's first S columns + u2 + ub, all or
-// none), then z = LN(x) when z is set; as graph_kernels.cu's entities for one type.
+// none), then z = LN(x) when z is set; as graph/kernels.cu's entities for one type.
 void step(torch::Tensor x, c10::optional<torch::Tensor> u, c10::optional<torch::Tensor> u2,
           c10::optional<torch::Tensor> ub, c10::optional<torch::Tensor> gb, int64_t gbs,
           c10::optional<torch::Tensor> inj_g, c10::optional<torch::Tensor> inj_b, double inj_eps,

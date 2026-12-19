@@ -1,4 +1,4 @@
-// Training kernels for catanrl's graph network (models/graph_sparse.py, message_passing: kernel):
+// Training kernels for catanrl's graph network (models/graph/sparse.py, message_passing: kernel):
 // the gathers over the neighbour tables, forward and backward. A table is idx [D, K] (int64 flat
 // rows of the source) with weights w [D, K] (0: no neighbour); out[d] = sum_k w[d, k] * src[idx[d, k]].
 // The gradient of a gather is the same gather of the gradient over the transposed table, so no
@@ -6,9 +6,9 @@
 // results are the same bits on every run. Matrix products stay in cuBLAS (F.linear).
 // The fused layer (norm_assemble, residual and their gradients) also takes LayerNorm, the
 // residual step, the relu and the padding mask off PyTorch: one pass over the embeddings each.
-// As in graph_kernels.cu the trunk's width is a constant of the build (a warp works on one row,
+// As in graph/kernels.cu the trunk's width is a constant of the build (a warp works on one row,
 // each lane holds hidden / 32 of its units in registers): -DCATANRL_HPL, one extension per width
-// (graph_kernels.py train_kernels_for). Structs are passed and selected by value.
+// (graph/kernels.py train_kernels_for). Structs are passed and selected by value.
 #include <torch/extension.h>
 #include <ATen/cuda/CUDAContext.h>
 #include <cuda_runtime.h>

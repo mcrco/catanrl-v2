@@ -35,7 +35,8 @@ where = ["src"]
 include = ["catanrl*"]
 
 [tool.setuptools.package-data]
-"catanrl.models" = ["*.cu"]
+"catanrl.models.graph" = ["*.cu"]
+"catanrl.models.seat" = ["*.cu"]
 
 [tool.uv]
 no-build-isolation-package = ["pufferlib"]

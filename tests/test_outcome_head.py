@@ -48,7 +48,7 @@ from catanrl.config import ConfigError, Variant, config_hash, resolve
 from catanrl.envs.encoding import action_size, row_layout
 from catanrl.envs.puffer import plan_env
 from catanrl.models import build_model, resolve_spec
-from catanrl.models.graph import OUTCOME_TURNS
+from catanrl.models.graph.model import OUTCOME_TURNS
 from catanrl.runs import RunWriter, load_experiment
 from catanrl.train.alphazero import (
     OUTCOME_HUBER_DELTA,
@@ -294,7 +294,7 @@ def test_the_fused_kernels_take_the_head_network_and_fold_the_same_weights(monke
     """kernels=fused reads the trunk, the policy head and the value head: a network whose only
     extra head is the outcome head is accepted, and every folded weight is that of the same
     weights without it. (CPU, stub kernels; tools/bundle_smoke.py runs the forward on the GPU.)"""
-    from catanrl.models import graph_kernels
+    from catanrl.models.graph import kernels as graph_kernels
 
     monkeypatch.setattr(graph_kernels, "kernels", lambda: SimpleNamespace(hidden=96))
     full, bare = pair(preset="graph-s", scale=True)

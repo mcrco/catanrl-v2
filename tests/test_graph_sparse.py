@@ -1,5 +1,5 @@
 """model.args.message_passing: the graph network's messages over neighbour tables
-(catanrl.models.graph_sparse). ``gather`` (pure PyTorch, every formulation) and ``kernel`` (the
+(catanrl.models.graph.sparse). ``gather`` (pure PyTorch, every formulation) and ``kernel`` (the
 custom operators: their PyTorch reference on the CPU, the CUDA kernels under ``-m gpu``) have the
 dense network's parameters, outputs and gradients up to float rounding on real rows of several
 maps and player counts, padded dims included; the tables are the dense incidence matrices entry
@@ -21,8 +21,10 @@ from train_configs import tiny_ppo
 
 from catanrl.checkpoint import Checkpoint
 from catanrl.config import config_hash, resolve
-from catanrl.models import graph, graph_sparse, resolve_spec
-from catanrl.models.graph_sparse import FORMULATIONS, sparse_topology
+from catanrl.models import resolve_spec
+from catanrl.models.graph import model as graph
+from catanrl.models.graph import sparse as graph_sparse
+from catanrl.models.graph.sparse import FORMULATIONS, sparse_topology
 from catanrl.models.rows import RowReader
 from catanrl.train import puffer
 

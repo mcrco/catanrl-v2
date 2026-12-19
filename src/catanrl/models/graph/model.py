@@ -47,7 +47,7 @@ larger dims leaves the outputs unchanged.
 
 ``model.args.message_passing`` (optional; unset: ``dense``, the above) passes the same
 messages over neighbour tables instead: ``gather`` in pure PyTorch, ``kernel`` on custom
-CUDA kernels with a hand-written backward (:mod:`catanrl.models.graph_sparse`). The
+CUDA kernels with a hand-written backward (:mod:`catanrl.models.graph.sparse`). The
 parameters are the dense network's and the function is its own up to float rounding; made
 for the PPO update, where the ``bmm`` and their backward are a large part of the time.
 """
@@ -63,7 +63,7 @@ import torch
 from torch import nn
 
 from catanrl.envs.encoding import DICE_PREFIX, MAX_PLAYERS
-from catanrl.models import graph_sparse
+from catanrl.models.graph import sparse as graph_sparse
 from catanrl.models.rows import RowReader, Rows, mask_logits, orthogonal_, value_prior
 
 GRAPH_DEFAULTS: dict[str, Any] = {
@@ -88,7 +88,7 @@ GRAPH_OPTIONAL: dict[str, Any] = {
     "soft_policy": False,
 }
 #: An optional arg of the graph class alone (not of the classes built on it: seat, lstm), unset
-#: at ``dense``: how the trunk passes its messages (:data:`catanrl.models.graph_sparse.MESSAGE_PASSING`).
+#: at ``dense``: how the trunk passes its messages (:data:`catanrl.models.graph.sparse.MESSAGE_PASSING`).
 GRAPH_ONLY_OPTIONAL: dict[str, Any] = {"message_passing": graph_sparse.MESSAGE_PASSING[0]}
 POLICY_OUTPUT_GAIN = 0.01
 VALUE_OUTPUT_GAIN = 0.01
@@ -312,7 +312,7 @@ class GraphTrunk(nn.Module):
 
 def _seat_width(trunk) -> int:
     """The width of a trunk's seat embeddings (``Embeddings.players``): its entity width, unless
-    the trunk has seats of another (``seat_hidden``: :class:`catanrl.models.seat.SeatTrunk`)."""
+    the trunk has seats of another (``seat_hidden``: :class:`catanrl.models.seat.model.SeatTrunk`)."""
     return getattr(trunk, "seat_hidden", trunk.hidden)
 
 

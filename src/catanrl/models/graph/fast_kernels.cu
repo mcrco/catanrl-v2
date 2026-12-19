@@ -1,10 +1,10 @@
-// The trunk kernels of models/graph_fast.py (train.luck_kernels / rollout_kernels: fast16): the
+// The trunk kernels of models/graph/fast.py (train.luck_kernels / rollout_kernels: fast16): the
 // layer with its matrix product first and its messages after. A type's normalized rows go once
 // through one GEMM whose output holds the row's own update and the messages it sends, side by
 // side; the residual step then gathers the neighbours' messages itself. No gathered GEMM input is
 // written or read, and the embeddings between the layers are half: the kernels here are bound by
 // memory, not arithmetic. Sums and LayerNorms are float. A half that is not finite sets bit 2 of
-// the flag, as in graph_kernels.cu. The trunk's width is a constant of the build (-DCATANRL_HPL).
+// the flag, as in graph/kernels.cu. The trunk's width is a constant of the build (-DCATANRL_HPL).
 #include <torch/extension.h>
 #include <ATen/cuda/CUDAContext.h>
 #include <cuda_runtime.h>

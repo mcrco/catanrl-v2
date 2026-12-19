@@ -1,5 +1,5 @@
-// Inference kernels for catanrl's shared-trunk graph network (models/graph.py), used by
-// models/graph_kernels.py. Matrix products stay in cuBLAS (torch.mm / addmm); these kernels
+// Inference kernels for catanrl's shared-trunk graph network (models/graph/model.py), used by
+// models/graph/kernels.py. Matrix products stay in cuBLAS (torch.mm / addmm); these kernels
 // do the rest: the topology as neighbour lists, residual + LayerNorm, neighbour means,
 // pooling and the output assembly (the one- and two-output head layers as warp dot
 // products). A row's work reads only that row, so its outputs never depend on the other
@@ -7,7 +7,7 @@
 // parameter's address puts it in local memory, which cost 30x on these kernels.
 // The trunk's width is a constant of the build: a warp works on one entity and each lane holds
 // hidden / 32 of its units in registers. This source is written at hidden 96 (graph-s);
-// graph_kernels.py builds an extension of its own per other width (-DCATANRL_HPL: graph-m's
+// graph/kernels.py builds an extension of its own per other width (-DCATANRL_HPL: graph-m's
 // 192 is 6). The heads' widths and the global state's are arguments.
 #include <torch/extension.h>
 #include <ATen/cuda/CUDAContext.h>
@@ -37,7 +37,7 @@ struct Layout {
 };
 
 // One block per row: valid flags, the raw entity features copied contiguous, and the
-// neighbour lists in the dense incidence order (models/graph.py topology()).
+// neighbour lists in the dense incidence order (models/graph/model.py topology()).
 __global__ void topo_kernel(const float* __restrict__ obs, Layout d,
                             float* xn, float* xt, float* xe, float* vn, float* vt, float* ve,
                             int* nn, int* nnc, int* ne, int* nec, int* nt, int* ntc,

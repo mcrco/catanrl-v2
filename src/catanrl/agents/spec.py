@@ -105,8 +105,8 @@ class MctsParams:
     #: after records were stored leaves their keys and canonical specs as they were.
     reuse: bool = field(default=False, metadata={"key_if_set": True})
     transpositions: bool = field(default=False, metadata={"key_if_set": True})
-    #: ``fused``: the network on custom CUDA kernels (models/graph_kernels.py, and
-    #: models/seat_kernels.py for a seat-set network; shared-trunk networks on a CUDA device:
+    #: ``fused``: the network on custom CUDA kernels (models/graph/kernels.py, and
+    #: models/seat/kernels.py for a seat-set network; shared-trunk networks on a CUDA device:
     #: the graph class at a hidden that is a multiple of 32, the seat class at 96). Its outputs
     #: differ from the module's in the last bits, so it is keyed when set. ``fused16``: their
     #: half-precision variant (FusedGraph16 / FusedSeat16), about 1.5x the rows a second of

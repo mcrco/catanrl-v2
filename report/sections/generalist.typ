@@ -343,7 +343,7 @@ python tools/modal_train.py watch gen-base-2/main --every 10
 *Question.* Can search run the base as fast as it runs `graph-s`, and what else does an AlphaZero run from the base need?
 
 *Setup.* Marco (2026-11-16): "yeah go for it." Built by a subagent on `wt/seat-kernels`, off `wt/player-set`.
-- *Design.* A second extension (`seat_kernels.cu`, five kernels: the ownership relations, the seat tokens, their residual and LayerNorm, the seats' messages into the board, the board's messages per seat with the seat-to-seat attention). The board trunk, pooling and heads run on the graph kernels, whose source is unchanged: 90 arrays of graph-class outputs are bit-identical before and after.
+- *Design.* A second extension (`seat/kernels.cu`, five kernels: the ownership relations, the seat tokens, their residual and LayerNorm, the seats' messages into the board, the board's messages per seat with the seat-to-seat attention). The board trunk, pooling and heads run on the graph kernels, whose source is unchanged: 90 arrays of graph-class outputs are bit-identical before and after.
 - *Refused, with a message.* A separate trunk, an aux head, a hidden width other than 96 (so `graph-seat-tiny`), the CPU.
 - *Tests.* 142 passed on the GPU (81 new), 376 on the CPU, none failed.
 

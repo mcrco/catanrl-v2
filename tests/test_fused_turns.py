@@ -9,7 +9,7 @@ from test_graph_kernels import needs_kernels, shared_model, wide_model, wide_row
 from test_graph_kernels import rows as game_rows
 from test_graph_sparse import CASES, IDS, outputs_and_gradients, twin
 
-from catanrl.models import graph_sparse
+from catanrl.models.graph import sparse as graph_sparse
 
 
 def worst(got, want) -> tuple[float, float]:

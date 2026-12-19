@@ -14,7 +14,7 @@ Every model maps rows to ``(logits [B, A], values [B, P])``: logits with
 illegal actions at -1e9, values each seat's win probability in [0, 1] (slot 0
 = the row's own seat, absent seats 0). Classes:
 
-* ``graph``: :mod:`catanrl.models.graph` (dims-agnostic). With ``args.aux``
+* ``graph``: :mod:`catanrl.models.graph.model` (dims-agnostic). With ``args.aux``
   (a shared trunk) it carries an auxiliary head predicting the other seats'
   hidden features (``aux_predictions``); its training targets are the
   ``critic_players`` block of a row whose ``critic_level`` is above its
@@ -25,11 +25,11 @@ illegal actions at -1e9, values each seat's win probability in [0, 1] (slot 0
   without it. With ``args.soft_policy`` (optional, a shared trunk) it carries the soft
   policy head, a second policy head that only the AlphaZero trainer's soft policy loss
   runs (``training_heads``), under the same rule;
-* ``seat``: :mod:`catanrl.models.seat` (dims-agnostic): the graph network with the seats
+* ``seat``: :mod:`catanrl.models.seat.model` (dims-agnostic): the graph network with the seats
   as a set (shared weights for every seat, the seats a fourth entity type of the message
   passing, attention between them), behind the graph network's heads and with its
   options (``shared``, ``aux``, ``outcome``, a separate critic level; no soft policy
-  head). Its fused kernels: :mod:`catanrl.models.seat_kernels`;
+  head). Its fused kernels: :mod:`catanrl.models.seat.kernels`;
 * ``mlp``: :mod:`catanrl.models.mlp` (padded dims only);
 * ``cnn``: :mod:`catanrl.models.cnn` (v1's cross-dimensional CNN; the BASE board only);
 * ``lstm``: :mod:`catanrl.models.lstm` (dims-agnostic, recurrent: the graph
@@ -64,7 +64,7 @@ from catanrl.envs.encoding import (
 )
 from catanrl.models.base import CatanModel
 from catanrl.models.cnn import CNN_DEFAULTS, CnnModel
-from catanrl.models.graph import GRAPH_DEFAULTS, GRAPH_ONLY_OPTIONAL, GRAPH_OPTIONAL, GraphNetwork
+from catanrl.models.graph.model import GRAPH_DEFAULTS, GRAPH_ONLY_OPTIONAL, GRAPH_OPTIONAL, GraphNetwork
 from catanrl.models.lstm import LSTM_DEFAULTS, LstmNetwork
 from catanrl.models.mlp import MLP_DEFAULTS, FlatNetwork
 from catanrl.models.rows import (
@@ -74,7 +74,7 @@ from catanrl.models.rows import (
     mask_logits,
     value_prior,
 )
-from catanrl.models.seat import SEAT_DEFAULTS, SEAT_OPTIONAL, SeatNetwork
+from catanrl.models.seat.model import SEAT_DEFAULTS, SEAT_OPTIONAL, SeatNetwork
 
 MODEL_CONFIG_DIR = Path(__file__).resolve().parents[3] / "configs" / "models"
 CLASSES: dict[str, dict[str, Any]] = {
@@ -119,7 +119,7 @@ def resolve_spec(spec: Mapping[str, Any]) -> dict[str, Any]:
     args = dict(spec.get("args") or {})
     optional = OPTIONAL_ARGS.get(cls, {})
     if "message_passing" in args:
-        from catanrl.models.graph_sparse import MESSAGE_PASSING
+        from catanrl.models.graph.sparse import MESSAGE_PASSING
 
         if cls != "graph":
             raise ValueError(f"model.args.message_passing is the graph class's (the neighbour tables run its "
@@ -277,7 +277,7 @@ class GraphModel(CatanModel):
     def heads_with_outcome(self, obs):
         """(masked logits, value logits, present, final VP fractions [B, P], turns left /
         OUTCOME_TURNS [B]) in one trunk pass: the training forward of a network with the
-        outcome head (:class:`~catanrl.models.graph.GraphOutcomeHead`)."""
+        outcome head (:class:`~catanrl.models.graph.model.GraphOutcomeHead`)."""
         if not self.outcome:
             raise ValueError("this network has no outcome head (model.args.outcome)")
         rows = self.backbone.reader(obs)
@@ -319,7 +319,7 @@ class GraphModel(CatanModel):
 
 
 class SeatModel(GraphModel):
-    """The graph model on the seat-set trunk (:mod:`catanrl.models.seat`): the seats as a set
+    """The graph model on the seat-set trunk (:mod:`catanrl.models.seat.model`): the seats as a set
     with shared weights, behind the graph network's heads, parts and options."""
 
     network = SeatNetwork

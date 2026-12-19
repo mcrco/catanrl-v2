@@ -113,7 +113,7 @@ def graph_stub(**changes):
 
 
 def test_what_the_kernels_cannot_run_is_refused_before_the_device_is_touched(monkeypatch):
-    from catanrl.models import graph_kernels
+    from catanrl.models.graph import kernels as graph_kernels
 
     def no_build(*args, **kwargs):
         raise AssertionError("a refusal must come before the kernels are built")
@@ -631,7 +631,7 @@ def test_the_value_only_forward_is_the_full_forwards_values(net):
     """Stopping at the value head changes the values by the last bits at most (torch's sigmoid
     for the kernel's), in float32 and in half, and they stay within the kernels' bounds of the
     module (tests/test_graph_kernels.py: 1e-5 for fused, 2e-3 for fused16 against fused)."""
-    from catanrl.models.graph_kernels import FusedGraph, FusedGraph16
+    from catanrl.models.graph.kernels import FusedGraph, FusedGraph16
 
     if net == "graph-s":
         model = shared_model(["base-2p"]).cuda()
@@ -669,7 +669,7 @@ def test_the_value_only_forward_is_the_full_forwards_values(net):
 def test_the_fold_of_moved_weights_is_a_new_builds(kernels):
     """After an update the kernels still hold the old weights' copies; ``refresh`` makes them
     a new build's, bit for bit, without building a kernel."""
-    from catanrl.models import graph_kernels
+    from catanrl.models.graph import kernels as graph_kernels
 
     model = wide_model().cuda()
     rows = torch.from_numpy(wide_rows(model, count=32)).cuda()

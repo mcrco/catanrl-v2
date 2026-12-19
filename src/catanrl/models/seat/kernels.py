@@ -2,13 +2,13 @@
 
 :class:`FusedSeat` computes what :class:`~catanrl.models.SeatModel` computes (masked logits
 and ``sigmoid(value logits) * present``) from the same weights, as
-:class:`~catanrl.models.graph_kernels.FusedGraph` does for the graph network and with its
+:class:`~catanrl.models.graph.kernels.FusedGraph` does for the graph network and with its
 kernels for everything the two networks share: the topology as neighbour lists, the board
 entities' residual + LayerNorm, their neighbour means, the pooling, the heads and the output
-assembly. What the seats add runs on kernels of its own (``seat_kernels.cu``):
+assembly. What the seats add runs on kernels of its own (``seat/kernels.cu``):
 
 * one kernel reads the ownership channels once per row: each entity's weight by seat and
-  relation (:func:`catanrl.models.seat.relations`, kept as the dense [entity, seat] weights:
+  relation (:func:`catanrl.models.seat.model.relations`, kept as the dense [entity, seat] weights:
   six seats at most), and the first projections' inputs in the module's order (the plain
   features, "mine" and "another seat's"), so those projections are the module's weights in
   one GEMM per entity type, the dice input's columns and weights (``obs.dice_state``) beside
@@ -36,7 +36,7 @@ kept apart: a network warm-started with zero dice weights is within rounding of 
 here, not bit-equal to it.
 
 :class:`FusedSeat16` runs the board's GEMMs and the heads' hidden layers in half precision,
-as :class:`~catanrl.models.graph_kernels.FusedGraph16` (self-play search, ``train.kernels:
+as :class:`~catanrl.models.graph.kernels.FusedGraph16` (self-play search, ``train.kernels:
 fused16``); the seats' stream and GEMMs stay float32. On the same checkpoint's rows its
 logits are within 6e-4 of their scale of :class:`FusedSeat`'s and its values within 3e-4.
 """
@@ -47,8 +47,8 @@ from pathlib import Path
 
 import torch
 
-from catanrl.models.graph_kernels import FusedGraph, FusedGraph16, kernels
-from catanrl.models.seat import DISTANCE_NEAR, DISTANCE_ON, DISTANCE_ONE, NODE_RELATIONS
+from catanrl.models.graph.kernels import FusedGraph, FusedGraph16, kernels
+from catanrl.models.seat.model import DISTANCE_NEAR, DISTANCE_ON, DISTANCE_ONE, NODE_RELATIONS
 
 _KERNELS = None
 
@@ -59,7 +59,7 @@ def seat_kernels():
     if _KERNELS is None:
         from torch.utils.cpp_extension import load
 
-        source = Path(__file__).with_name("seat_kernels.cu")
+        source = Path(__file__).with_name("kernels.cu")
         try:
             _KERNELS = load(name="catanrl_seat_kernels", sources=[str(source)], extra_cuda_cflags=["-O3"],
                             verbose=False)
@@ -109,7 +109,7 @@ class FusedSeat(FusedGraph):
             at = idx[block][torch.as_tensor(canonical, dtype=torch.long, device=idx[block].device).flatten()]
             return torch.where(at < raw[block], at, torch.full_like(at, -1)).tolist()
 
-        # The relations kernel's table of raw columns, in seat_kernels.cu's order: it reads the
+        # The relations kernel's table of raw columns, in seat/kernels.cu's order: it reads the
         # per-slot channels of the row's own slots and writes the first projections' inputs in
         # the module's order, so their weights are the module's.
         self.dice = trunk.dice_projection is not None
@@ -258,7 +258,7 @@ class FusedSeat(FusedGraph):
 
 class FusedSeat16(FusedSeat, FusedGraph16):
     """:class:`FusedSeat` with the board's GEMMs and the heads' hidden layers in half
-    precision, as :class:`~catanrl.models.graph_kernels.FusedGraph16` (its docstring says
+    precision, as :class:`~catanrl.models.graph.kernels.FusedGraph16` (its docstring says
     what is half and what stays float32, and what the flag's bit 2 means); float32 logits and
     values within rounding of :class:`FusedSeat`'s. The seats stay float32: their stream,
     their GEMMs (six tokens a row at most) and what they exchange with the board, which is

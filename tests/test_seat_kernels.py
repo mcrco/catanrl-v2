@@ -1,4 +1,4 @@
-"""kernels=fused for the seat-set network (model class ``seat``, models/seat_kernels.py): the
+"""kernels=fused for the seat-set network (model class ``seat``, models/seat/kernels.py): the
 shared-trunk network on the graph kernels plus the seats' own gives the module's outputs (to
 the last bits) on rows of two, three and four seats, with and without the dice input, on
 BASE and hexagon boards, with the attention and without it; its strict rows do not depend on
@@ -21,8 +21,8 @@ from test_seat_model import Columns
 from catanrl import games
 from catanrl.envs.encoding import action_size, dims_for, make_encoder, row_layout
 from catanrl.models import build_model
-from catanrl.models.graph import GraphValueHead
-from catanrl.models.graph_kernels import FusedGraph, FusedGraph16
+from catanrl.models.graph.model import GraphValueHead
+from catanrl.models.graph.kernels import FusedGraph, FusedGraph16
 from catanrl.search import BatchEvaluator
 
 #: What gen-base-2 trains on, by seats: every table size in rows of four slots.
@@ -197,7 +197,7 @@ def test_the_evaluator_refuses_what_the_seat_kernels_do_not_run():
     with pytest.raises(ValueError, match="kernels=fused16 .* CUDA"):
         BatchEvaluator(model, device="cpu", infer_rows=8, kernels="fused16")
     for graph in (FusedGraph, FusedGraph16):  # the graph class's own: they name the seats'
-        with pytest.raises(ValueError, match="seat_kernels.FusedSeat"):
+        with pytest.raises(ValueError, match=r"seat\.kernels\.FusedSeat"):
             graph(model)
     if torch.cuda.is_available():
         for kernels in ("fused", "fused16"):
@@ -360,7 +360,7 @@ def self_play_rows(model, scenario, count=8, keep=256, seed=0):
 def test_the_trained_network_on_its_own_games(scenario):
     """gen-base-2/main@e3800 (mix-graph-seat-s-2: graph-seat-s, private level, dice input): the
     kernels against the module on rows of games it plays itself, within the bounds
-    seat_kernels.py documents, and fused16 within half's rounding of fused."""
+    seat/kernels.py documents, and fused16 within half's rounding of fused."""
     from catanrl.runs import RunError, load_checkpoint
 
     try:

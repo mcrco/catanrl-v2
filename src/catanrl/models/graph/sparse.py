@@ -1,6 +1,6 @@
 """The graph network's message passing over neighbour tables (``model.args.message_passing``).
 
-:mod:`catanrl.models.graph` aggregates with dense per-sample incidence matrices and ``bmm``.
+:mod:`catanrl.models.graph.model` aggregates with dense per-sample incidence matrices and ``bmm``.
 A hex board's incidences are few and of bounded fan-in (a node has at most three neighbours,
 edges and tiles, a tile six corners, an edge two ends), so each aggregation is also a gather
 over a table of neighbour slots. This module has the tables and the two ways of using them:
@@ -11,10 +11,10 @@ over a table of neighbour slots. This module has the tables and the two ways of 
     ``torch.compile`` do the rest. :data:`FORMULATION` picks how the gather is written.
 
 ``kernel``
-    the layer as :class:`~catanrl.models.graph_kernels.FusedGraph` runs it: each message
+    the layer as :class:`~catanrl.models.graph.kernels.FusedGraph` runs it: each message
     weight after its mean, a type's inputs side by side (``[n | mean of neighbour nodes | of
     tiles | of edges]``) and one stacked GEMM per entity type, the inputs assembled by one
-    CUDA kernel (``graph_train_kernels.cu``) whose backward is hand-written (the transposed
+    CUDA kernel (``graph/train_kernels.cu``) whose backward is hand-written (the transposed
     gathers of the gradient: no gathered tensor is materialised, in either direction). The
     injections apply their global-state columns once per row instead of once per entity. On a
     device or dtype the kernels do not run (CPU, float64, autocast's half, a hidden that is
@@ -54,7 +54,7 @@ from catanrl.models.rows import Rows
 
 #: ``model.args.message_passing``: the first is the unset value (absent from the spec).
 MESSAGE_PASSING = ("dense", "gather", "kernel")
-MAXD = 3      # a node's neighbours, edges and tiles (hex boards; graph_kernels.cu's MAXD)
+MAXD = 3      # a node's neighbours, edges and tiles (hex boards; graph/kernels.cu's MAXD)
 CORNERS = 6   # a tile's corners
 #: How ``gather`` writes an aggregation (:data:`FORMULATIONS`); picked by measurement
 #: (tools/ppo_update_profile.py --message-passing gather --formulation ...).
@@ -83,7 +83,7 @@ class Gather:
 
 @dataclass
 class SparseTopology:
-    """:class:`catanrl.models.graph.Topology` as neighbour tables (``gather``)."""
+    """:class:`catanrl.models.graph.model.Topology` as neighbour tables (``gather``)."""
 
     node_valid: Tensor  # [B, N, 1]
     tile_valid: Tensor  # [B, T, 1]
@@ -133,7 +133,7 @@ def _flat(table: Tensor, per_row: int) -> Tensor:
 
 def sparse_topology(rows: Rows, valid: Mapping[str, int], kernel: bool = False) -> SparseTopology:
     """The neighbour tables of a batch of rows: the incidences of
-    :func:`catanrl.models.graph.topology`, entry for entry."""
+    :func:`catanrl.models.graph.model.topology`, entry for entry."""
     batch, nodes = rows.nodes.shape[0], rows.nodes.shape[1]
     tiles, edges = rows.tiles.shape[1], rows.edges.shape[1]
     dtype = rows.nodes.dtype
@@ -278,7 +278,7 @@ def aggregate(x: Tensor, g: Gather) -> Tensor:
 
 
 def gather_layer(layer, nodes: Tensor, tiles: Tensor, edges: Tensor, topo: SparseTopology):
-    """:meth:`catanrl.models.graph.HeteroLayer.forward` with gathers for its ``bmm``."""
+    """:meth:`catanrl.models.graph.model.HeteroLayer.forward` with gathers for its ``bmm``."""
     n = layer.node_norm(nodes)
     t = layer.tile_norm(tiles)
     e = layer.edge_norm(edges)
@@ -305,7 +305,7 @@ def _kernels(x: Tensor):
     hidden = x.shape[1]
     if not x.is_cuda or x.dtype != torch.float32 or hidden % 32 or hidden < 32:
         return None
-    from catanrl.models.graph_kernels import train_kernels_for
+    from catanrl.models.graph.kernels import train_kernels_for
 
     return train_kernels_for(hidden)
 
@@ -688,7 +688,7 @@ def kernel_stack(layers, nodes: Tensor, tiles: Tensor, edges: Tensor, topo: Kern
 
 
 def kernel_layer(layer, nodes: Tensor, tiles: Tensor, edges: Tensor, topo: KernelTopology):
-    """:meth:`catanrl.models.graph.HeteroLayer.forward` as the search's kernels run it: every
+    """:meth:`catanrl.models.graph.model.HeteroLayer.forward` as the search's kernels run it: every
     message weight after its mean, one stacked GEMM per entity type on its inputs side by
     side. With :data:`FUSED_LAYER` the rest of the layer is two operators: the inputs from
     the embeddings (:func:`norm_assemble`) and the layer's end (:func:`residual`); without,
