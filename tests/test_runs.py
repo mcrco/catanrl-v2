@@ -488,3 +488,14 @@ def test_a_copied_pt_is_its_own_identity(tmp_path):
     assert bound == f"{copy.resolve()}#{e0.weights_sha256[:12]}"
     shutil.rmtree(load_experiment("exp/v").path)  # the header's run is gone; the copy still serves
     assert [r.run for r in load_experiment("exp/warm").lineage()] == [None]
+
+
+def test_a_bound_lineup_keeps_the_execution_params_its_spec_set():
+    """A final naming another run's checkpoint is played from the spec's canonical form, which
+    has no execution params: ``pending`` and ``groups`` are put back from the spec."""
+    bound = "MCTS:ckpt=a/b@e1#0123456789ab:sims=1024:dets=1:kernels=fused16:pick=value"
+    spec = "MCTS:ckpt=a/b@e1:sims=1024:dets=1:pending=64:kernels=fused16:groups=2:pick=value"
+    assert runs._with_execution(bound, spec) == bound + ":pending=64:groups=2"
+    assert runs._with_execution(bound, bound) == bound
+    assert runs._with_execution(bound + ":pending=8", spec) == bound + ":pending=8:groups=2"
+    assert runs._with_execution("F", "F") == "F"

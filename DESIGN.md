@@ -119,6 +119,126 @@ each seat's own trajectory exact at one network evaluation per game step.
 Rewards: 1 to the winner, 0 to everyone else (or truncation: 0); optional
 shaping as in v1 behind a config flag.
 
+**Chance events and the luck baseline (`train.luck_baseline`, optional and
+off by default: a config without it keeps its hash, and PPO is then bit for
+bit what it was).** The trainer never sees a dice roll as a step: rolls are
+forced moves the env plays between two learner decisions, so every roll's
+noise sits inside the temporal-difference residuals. The engine knows each
+chance action's outcomes and exact odds (`action_outcomes`, the search's
+chance nodes: the balanced dice's own odds, the cards left in the deck, the
+victim's hand). With `VecEnv(chance_outcomes=True)` a step records every
+chance event it plays (a roll, a development card bought, a robber steal;
+the learner's own action or a forced or bot move, by any seat) and
+`chance_rows()` returns them batched: per event one row per distinct outcome
+with its odds, the row of the outcome that happened flagged, and the position
+right after the outcome encoded like a training row for the seat to move
+there. The rollout values all rows of a step in one batched forward of its
+own network (no gradient; the value head gives every seat's win probability,
+as for training rows) and a seat's **luck** at an event is the value of the
+outcome that happened minus the odds-weighted mean over the outcomes. Given
+the position its mean is zero whatever the critic is worth, so it is a
+control variate (backgammon's roll-out variance reduction, AIVAT in poker):
+PPO subtracts each row's luck, summed over the events between two decisions,
+from the residual, `reward + V(next) - V(now) - luck`, for the policy's
+advantages and the critic's lambda targets alike. It enters like a reward,
+so the trainer subtracts it from the stored rewards after the rollout and
+PufferLib's advantage kernel is untouched. The choices:
+
+* *Where an outcome is valued*: right after it, for the seat to move there,
+  with that seat's legal actions in the mask. That is the only position the
+  outcome alone decides (the next learner decision can lie behind further
+  rolls). The critic was trained only on rows whose seat has a choice; after
+  a roll the roller often has nothing but "end turn", so a share of the rows
+  (`luck/single_action_share`: 15-20% with graph-m-2p-lr's last weights, half
+  under random play) are positions of a kind it never trained on, though
+  ordinary game states. A worse valuation there costs variance reduction,
+  never bias.
+* *What is covered*: dice rolls, development card draws and steals, each
+  with exact odds; with hidden information the rows are what training rows
+  are (the mover's view, plus the critic block if any). Not covered: the
+  random bots' choices and anything a policy samples (that is the
+  advantage's own signal). Outcomes that leave the same position (two totals
+  that pay nobody) are one row with their odds added, unless rows carry the
+  dice state.
+* *Game ends*: an outcome that ends the game (a victory point card drawn) is
+  worth the true result, 1 to the winner and 0 to the others, with no
+  forward. A game that ends in the step keeps its events up to the end; the
+  game the auto-reset then starts records none before its first decision.
+* *The critic's targets* are not clamped to [0, 1] with the option on (a win
+  after bad luck is worth more than 1; clamping would bias the corrected
+  targets towards the inside). The loss stays the binary cross-entropy,
+  whose gradient `sigmoid(logit) - target` is linear in the target.
+  `luck/targets_outside` logs the share outside (0-4% of an epoch's targets
+  with the reference weights), and `losses/value_loss` is then not comparable with a run
+  without the option.
+* *Cost*: about 4.5 outcome rows per learner decision in two-player play
+  with the reference weights (0.6 events, 7-8 distinct outcomes each), each a
+  forward of the rollout's network. `train.luck_fraction` (optional, in
+  (0, 1)) covers that share of the events, chosen by a hash of the game's
+  seed and the event's number and so independent of its outcome: still mean
+  zero, that share of the noise removed at that share of the cost.
+  `luck/*` logs the luck's size, the variance of the advantages and targets
+  with and without it on the same rollout, the events and rows per decision
+  and the extra forwards' share of the rollout time.
+
+**The other seats' sampled moves (`train.luck_moves`, optional, with
+`luck_baseline`; off: the luck baseline alone, bit for bit).** To a seat, the
+action another seat samples from its policy is one more random draw with
+known odds. Every learner decision is then a chance event for every *other*
+seat: with `VecEnv(move_outcomes=True)` a step records where each legal
+action of the decision it applies leads (`move_rows()`), the rollout values
+those positions as it values chance outcomes, and the seats that did not move
+lose
+
+    move luck = W(s, a) - sum over legal a' of pi(a' | s) x W(s, a')
+
+from their reward of that transition, where `pi` is the distribution the
+action was sampled from (the softmax of the masked logits). The mover's own
+return is untouched: its own sampling is what its advantage measures. The
+choices:
+
+* *The afterstate value `W(s, a')`* is found without playing anything random.
+  A chance action (a card bought, a steal, a roll when a card could be played
+  first) is worth the odds-weighted mean of the critic's values right after
+  each outcome. Any other action is played together with the forced moves
+  that follow it (seats with one legal action), up to a seat with a choice
+  (the critic's value there), the game's end (the result; 0 to everybody at
+  the turn limit) or a forced chance action, typically the next seat's roll
+  after "end turn" (the odds-weighted mean over its outcomes). Valuing the
+  roll's outcomes rather than the position before the roll costs rows but is
+  what makes the two corrections fit: the chance node's mean is the move's
+  afterstate value and the chance event's baseline at once.
+* *No double counting*: for the action played, the step's own chance event at
+  that node supplies the mean (no extra rows), or the next decision's stored
+  value does when the action leads straight to it. Move luck plus chance luck
+  of a transition is then the next decision's value minus its expectation
+  over the mover's policy and chance, minus the chance luck's older gap
+  (outcome positions with a single legal action are valued by the critic
+  directly, not by what follows; zero when the outcome's position is itself
+  a decision). `catanrl.train.luck` writes the identity out and
+  `tests/test_luck_moves.py` checks it on real rollouts.
+* *Who moves*: self-play seats share the rollout's network, so the odds are
+  the learner's own. Engine bots (`R`, `V`) are not corrected: a learner's
+  afterstate stops at the position before a bot's choice, and a game with one
+  learner seat records nothing. There is no frozen-network opponent pool in
+  this trainer.
+* *Single-action positions* are never decisions (the engine plays them): no
+  luck, no rows.
+* *Exact, and what it costs*: every legal action is valued; `luck_fraction`
+  thins chance events only. With graph-m-2p-luck-warm's weights at epoch
+  3,500 a decision has 10 legal actions and 27 afterstate rows, against 4.7
+  rows for the chance luck, so the luck forwards grow about sevenfold. At
+  that stage it buys nothing measurable: the policy's most likely action
+  has odds 0.96 on average, the move luck is under 1% of the variance the
+  chance luck leaves, and the share of advantage variance left is 0.29 with
+  or without it (docs/experiments-implementation.md has the table). A cap on
+  the alternatives (the most likely actions up to 0.99 of the odds, the
+  rest at their mean, still mean zero) would keep 99.7% of the move luck for
+  about one row a move; it is not built.
+
+Feed-forward networks only (a recurrent one would need each outcome's
+memory).
+
 ### 1.5 Hidden information: the card tracker
 
 `HandTracker` (C++) follows a game from one seat's point of view using only
@@ -157,14 +277,31 @@ backs up. N-player: nodes back up a value per seat (max^n: each node picks by
 the value of its own player to move); chance nodes are exact (dice, dev
 draws, steals). Root options: PUCT with Dirichlet noise, or Gumbel root
 (sequential halving) for low budgets; determinized roots from the tracker.
+A PUCT root can also flatten its priors (`root_policy_temperature`) and
+bring every action it has visited up to `sqrt(k * prior * visits)` visits
+(`forced_playouts`), both KataGo's and both for self-play's full searches
+only (`train.root_policy_temperature`, `train.forced_playouts`; no agent
+has them). The root is a search's own setting as well as a pool's
+(`SearchOptions.root`): self-play with `train.full_root: gumbel` runs its
+full searches with a Gumbel root in the pool of its PUCT fast searches, and
+a Gumbel search's tree re-roots as a PUCT search's (below the root both
+select by PUCT). With several leaves per round a descent can reach a leaf whose
+evaluation is still awaited: the search's round ends there, or with
+`collision_retries` the descent is given up and the next made at once (its
+path keeps one visit until the round's leaves are issued); `exclude_inflight`
+keeps visits in flight out of the value means. Both are off by default and
+self-play's (`train.collision_retries`, `train.exclude_inflight`).
 `advance()` re-roots a search at a deterministic root action's child, keeping
 the subtree: the MCTS agent's `reuse` option (6.5) carries a seat's search
 from one decision to the next when the real game evolved by exactly the
 action played (most of the gain is the discard chain after a 7 and the bank
 trades before a build). Byte-identical leaf rows of a batch (a determinized
 search's worlds at `private` level, one position reached by two action
-orders) are evaluated once by `DedupEvaluator`, bitwise the plain evaluation
-under the strict contract.
+orders) and rows a search evaluated before are evaluated once: the engine's
+evaluation cache (`cppanatron.EvalCache`, one table per agent and network)
+hands the network only the rows it does not know, bitwise the plain
+evaluation under the strict contract (`CATANRL_EVAL_CACHE_MB` sizes it, 256
+unless set; 0 is the Python `DedupEvaluator` it replaced).
 
 The **AlphaZero / expert-iteration loop** (`catanrl.train.alphazero`) is:
 self-play games through `SearchPool` with a network (fresh, or a PPO
@@ -630,8 +767,10 @@ continuation, and `${init}` stays the parent's start.
 
 **Warm starts** take `init_from: {ckpt: REF, parts: [actor, critic]}`, or
 one ref per part (v1's hybrid). Each part loads strictly through the checks
-in 6.3. `e000000.pt` is always saved, and `catanrl ls` flags a `best` that is
-still the parent's weights.
+in 6.3. `parts` may also name `outcome`, the AlphaZero trainer's outcome head
+(`model.args.outcome`), which a warm start otherwise builds fresh: the network
+and the checkpoint must both have one. `e000000.pt` is always saved, and
+`catanrl ls` flags a `best` that is still the parent's weights.
 
 **Critic refits.** `init_from.split_shared: true` loads a shared-trunk graph
 checkpoint into separate actor and critic networks (`model.args.shared:
@@ -677,14 +816,35 @@ Examples: `POLICY:arch-lineage/graph-s-s42.g1@ref`,
   decisions; the Catanatron player decides one position at a time);
   `transpositions=true` turns on the engine's transposition table (one node
   for a position reached by reordered actions); `dedup` (execution-only,
-  default true) evaluates byte-identical leaf rows once. `reuse` and
+  default true) evaluates byte-identical leaf rows once (the engine's
+  evaluation cache, 1.6; its size is the environment's, in no key). `reuse` and
   `transpositions` are in the canonical spec and `key_dict()` only when set,
-  so adding them moved no stored record's key.
+  so adding them moved no stored record's key. `kernels` (keyed when set, the
+  same way) names what runs the network: `torch` (default, the module),
+  `fused` (custom CUDA kernels, the module's outputs to the last bits) or
+  `fused16` (their half-precision variant, about 1.5x the rows a second;
+  outputs within half's rounding of `fused`'s, so another agent with a key
+  and eval ids of its own, compared with `fused` like any other agent).
+  `groups` (execution-only like `dedup`, default 1) splits the games in
+  flight into that many search groups, which take turns on the device and
+  share the evaluation cache. On CUDA the rounds go through self-play's
+  pipeline (page-locked rows, a round's forwards queued, one wait a round;
+  `CATANRL_EVAL_PIPELINE=0` holds them to the serial loop, in no key): the
+  same games from the same searches in strict mode, whatever the loop and
+  the groups, so neither is in a key or a record.
 * **`tracker`** (MCTS with dets, BELIEF): `pool` (default) or `exact`, the
   hand tracker mode the worlds are dealt from (1.5). It is in the canonical
   spec and `key_dict()`, so eval records tell the two apart. The native
   harness keeps VecEnv's trackers exact when any agent asks, and each agent
   passes its own deal, so a lineup can mix both.
+* **`world_choice`** (MCTS with dets): `sample` (default) draws the `dets`
+  worlds; `likely` takes the `dets` most likely deals of the hidden cards
+  (the engine lists every deal with its exact probability) and searches each
+  by its probability among them, so the worlds no longer depend on the
+  decision's seed. It is in the canonical spec and `key_dict()` only when
+  set. A position with too many deals to list (several seats holding unknown
+  resource cards) is refused by the engine; a two-player position always
+  lists.
 * **PREDICT** (2.1) takes `ckpt` (a `public` or `full` policy; a `private`
   one has nothing to fill and is refused), `predictor` (a `private`
   checkpoint whose network has the aux head; any other level, no head, or a
@@ -766,8 +926,8 @@ Examples: `POLICY:arch-lineage/graph-s-s42.g1@ref`,
 
 Its `key_dict()` drops execution params (device, threads). It adds the model
 args and, for MCTS, the full engine `SearchConfig` read back from the
-binding, less `transpositions` at its default; `reuse` and `transpositions`
-appear in `params` only when set.
+binding, less `transpositions` (and the other `SEARCH_KEY_IF_SET` options)
+at its default; `reuse` and `transpositions` appear in `params` only when set.
 
 | Backend | Entry point |
 |---|---|

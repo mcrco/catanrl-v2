@@ -13,6 +13,13 @@ params (a positional value is ``ckpt``)::
 ``tracker`` (MCTS with dets, BELIEF) picks how the hand tracker deals the
 worlds: ``pool`` (the default) deals the unknown cards uniformly, ``exact``
 draws from the exact posterior over hidden steals (``cpp.TrackerMode``).
+``world_choice`` (MCTS with dets) picks the worlds: ``sample`` (the default)
+draws ``dets`` of them, ``likely`` takes the ``dets`` most likely deals of the
+hidden cards and searches each by its probability among them
+(``cpp.WorldChoice``; keyed only when set).
+``pick`` (MCTS) is the move a finished search plays: ``search`` (the default) the
+engine's own choice, ``value`` the best-valued of the root's final candidates
+(keyed only when set).
 
 ``PREDICT`` (DESIGN 2.1) plays a ``public`` or ``full`` policy (``ckpt``) on one
 row: the game's private row with the other seats' hidden features filled in
@@ -98,15 +105,33 @@ class MctsParams:
     #: after records were stored leaves their keys and canonical specs as they were.
     reuse: bool = field(default=False, metadata={"key_if_set": True})
     transpositions: bool = field(default=False, metadata={"key_if_set": True})
-    #: ``fused``: the network on custom CUDA kernels (models/graph_kernels.py; shared-trunk
-    #: graph networks on a CUDA device). Its outputs differ from the module's in the last
-    #: bits, so it is keyed when set.
-    kernels: Literal["torch", "fused"] = field(default="torch", metadata={"key_if_set": True})
+    #: ``fused``: the network on custom CUDA kernels (models/graph_kernels.py, and
+    #: models/seat_kernels.py for a seat-set network; shared-trunk networks on a CUDA device:
+    #: the graph class at a hidden that is a multiple of 32, the seat class at 96). Its outputs
+    #: differ from the module's in the last bits, so it is keyed when set. ``fused16``: their
+    #: half-precision variant (FusedGraph16 / FusedSeat16), about 1.5x the rows a second of
+    #: ``fused``; its outputs are within half's rounding of those (values within 1.5e-3, the same
+    #: best action on 99.97% of rows), not their bits, so it is a value of its own in the key:
+    #: another agent than ``fused``, to be compared with it like one.
+    kernels: Literal["torch", "fused", "fused16"] = field(default="torch", metadata={"key_if_set": True})
     #: Seconds a decision may search (0: no limit): the search stops at the first round past
     #: it and plays its most-visited move so far (at least one round runs). A wall clock, so
     #: play depends on the machine: the server harness only, for a ladder's per-move limit,
     #: where the bridge spreads it over every decision one move of the ladder takes.
     deadline: float = field(default=0.0, metadata={"key_if_set": True})
+    #: ``likely``: the ``dets`` most likely deals of the hidden cards in place of ``dets``
+    #: sampled ones, each searched by its probability among them (the engine's
+    #: ``SearchConfig.world_choice``): the worlds no longer depend on the decision's seed.
+    #: The engine refuses a position with too many deals to list (several seats holding
+    #: unknown resource cards; a two-player position always lists).
+    world_choice: Literal["sample", "likely"] = field(default="sample", metadata={"key_if_set": True})
+    #: The move a finished search plays. ``search``: the engine's own choice (PUCT: the most
+    #: visited; Gumbel: the Sequential Halving winner, the best noise + log prior + sigma(Q) of
+    #: its final candidates, where a prior near 1 outweighs a few points of value: on the site
+    #: the 2,048-simulation bot kept eight moves its own search valued 1 to 8 points under the
+    #: other finalist). ``value``: the best-valued of the root's final candidates, the actions
+    #: with at least three quarters of the most visits (a Gumbel root's last two survivors).
+    pick: Literal["search", "value"] = field(default="search", metadata={"key_if_set": True})
     dedup: bool = field(default=True, metadata={"execution": True})
     #: Leaves one search sends to the network per forward (virtual visits while they
     #: wait). More leaves per forward is what makes a GPU pay: at 1 the search is one
@@ -114,6 +139,12 @@ class MctsParams:
     #: keyed through the engine SearchConfig (``max_pending`` in ``key_dict()["search"]``),
     #: not the canonical spec, which stays as it was for every record made at 1.
     pending: int = field(default=1, metadata={"execution": True})
+    #: Search groups: the games in flight split into that many pools, which take turns on the
+    #: device while the engine collects and applies the others' leaves (catanrl.search.pipeline,
+    #: as self-play's ``runtime.search_groups``), on one evaluation cache. Every search is its
+    #: own seed and tree, so under a strict evaluator the games are those of one group to the
+    #: bit: like ``dedup`` it is how the searches run, and in no key.
+    groups: int = field(default=1, metadata={"execution": True})
     device: str = field(default="auto", metadata={"execution": True})
     threads: int = field(default=0, metadata={"execution": True})
 
@@ -201,15 +232,19 @@ def key_params(params: Any) -> dict:
 
 #: ``SearchConfig`` attributes in ``key_dict()["search"]`` only at a non-default value: engine
 #: options added after records were stored (an older engine build has no such attribute).
-SEARCH_KEY_IF_SET = ("transpositions", "canonical_discards")
+SEARCH_KEY_IF_SET = ("transpositions", "canonical_discards", "root_policy_temperature", "forced_playouts",
+                     "world_choice", "collision_retries", "exclude_inflight")
+#: ``SearchConfig`` attributes that are never in ``key_dict()["search"]``: how a search is run
+#: (on how many threads, which of them frees its trees), which no result depends on.
+SEARCH_KEY_NEVER = ("threads", "free_backlog")
 
 
 def search_details(config: Any) -> dict:
-    """``key_dict()["search"]``: every public ``SearchConfig`` attribute but ``threads``, the
-    :data:`SEARCH_KEY_IF_SET` options only when set."""
+    """``key_dict()["search"]``: every public ``SearchConfig`` attribute but the
+    :data:`SEARCH_KEY_NEVER` ones, the :data:`SEARCH_KEY_IF_SET` options only when set."""
     default = type(config)()
     return {name: _plain(getattr(config, name)) for name in dir(config)
-            if not name.startswith("_") and name != "threads"
+            if not name.startswith("_") and name not in SEARCH_KEY_NEVER
             and not (name in SEARCH_KEY_IF_SET and getattr(config, name) == getattr(default, name))}
 
 
@@ -347,12 +382,18 @@ def _build_params(key: str, args: Sequence[Any], named: Mapping[str, Any]) -> An
             raise SpecError("MCTS: oracle=true searches the true game and takes no tracker")
         if params.dets < 1:
             raise SpecError("MCTS: dets counts sampled worlds (>= 1); use oracle=true for the true game")
+        if params.oracle and params.world_choice != "sample":
+            raise SpecError("MCTS: oracle=true searches the true game and takes no world_choice")
         if params.sims < 1:
             raise SpecError("MCTS: sims must be positive")
         if params.pending < 1:
             raise SpecError("MCTS: pending counts leaves per forward (>= 1)")
         if params.deadline < 0:
             raise SpecError("MCTS: deadline is seconds a decision may search (> 0; 0 for none)")
+        if params.groups < 1:
+            raise SpecError("MCTS: groups counts search groups (>= 1; 1 for one pool)")
+        if params.pick == "value" and params.temperature != 0:
+            raise SpecError("MCTS: pick=value plays the best-valued final candidate and takes no temperature")
     if key == "BELIEF" and params.worlds < 1:
         raise SpecError("BELIEF: worlds must be positive")
     if key == "PREDICT" and not params.predictor:
@@ -449,14 +490,25 @@ def _resolve_model(key, args, named, harness, games) -> ResolvedAgent:
     ckpt, ref = pin(params.ckpt, "all" if one_network else "actor")
     params = dataclasses.replace(params, ckpt=str(ref))
     levels, dims = ckpt.levels, ckpt.dims
+    if ckpt.dice_state and key in ("PREDICT", "TRADE"):
+        # POLICY, BELIEF and MCTS read the dice input from the checkpoint; these two build
+        # their networks' rows themselves, without it.
+        raise SpecError(f"{key}: {ref} reads the dice input (obs.dice_state), which {key} does not encode yet; "
+                        "play it as POLICY, BELIEF or MCTS")
     predictor, predictor_ref = None, None
     critic, critic_ref = None, None
     if key == "PREDICT":
         predictor, predictor_ref = pin(params.predictor, "aux")  # the trunk and the aux head: what the agent runs
+        if predictor.dice_state:
+            raise SpecError(f"PREDICT: predictor {predictor_ref} reads the dice input (obs.dice_state), which PREDICT "
+                            "does not encode yet")
         params = dataclasses.replace(params, predictor=str(predictor_ref))
         _check_predict(ref, levels, predictor, predictor_ref)
     if key == "TRADE":
         critic, critic_ref = (ckpt, ref) if one_network else pin(params.critic, "critic")  # its values: what the agent reads
+        if critic.dice_state:
+            raise SpecError(f"TRADE: critic {critic_ref} reads the dice input (obs.dice_state), which TRADE does not "
+                            "encode yet")
         params = dataclasses.replace(params, critic=str(critic_ref))  # the canonical spec always names the critic
         _check_trade(critic, critic_ref, harness)
     if ckpt.recurrent:

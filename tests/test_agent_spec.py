@@ -7,6 +7,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import cppanatron as cpp
+import numpy as np
 import pytest
 import torch
 from catanatron.models.player import Color
@@ -194,8 +195,159 @@ def test_a_deadline_is_keyed_only_when_set_and_only_the_server_takes_it(ckpts):
         resolve_agent("MCTS:ckpt=exp/v:sims=8:deadline=-1", harness="server")
 
 
+def test_pick_is_keyed_only_when_set_and_plays_the_best_valued_final_candidate(ckpts):
+    """pick=value plays the best-valued of the root's final candidates in place of the search's
+    own choice: keyed when set, and the default leaves every canonical spec and key as it was."""
+    base = resolve_agent("MCTS:ckpt=exp/v:sims=8:root=gumbel")
+    written = resolve_agent("MCTS:ckpt=exp/v:sims=8:root=gumbel:pick=search")
+    assert written.canonical == base.canonical and written.key_dict() == base.key_dict()
+    assert "pick" not in base.key_dict()["params"] and "pick" not in keyed_fields(base.params)
+    value = resolve_agent("MCTS:ckpt=exp/v:sims=8:root=gumbel:pick=value")
+    assert value.canonical == base.canonical + ":pick=value" and value.fair
+    assert value.key_dict()["params"] == {**base.key_dict()["params"], "pick": "value"}
+    assert value.key_dict()["search"] == base.key_dict()["search"]  # the search itself is the same
+    with pytest.raises(SpecError, match="pick=value"):
+        resolve_agent("MCTS:ckpt=exp/v:sims=8:pick=value:temperature=1.0")
+    assert base.native(device="cpu").pick == "search"
+    native = value.native(device="cpu")
+    assert native.pick == "value"
+
+    class Root:
+        def __init__(self, visits, q):
+            self._visits, self._q = np.array(visits, dtype=np.uint32), np.array(q, dtype=np.float64)
+
+        def visits(self, sid):
+            return self._visits
+
+        def q(self, sid):
+            return self._q
+
+    nan = float("nan")
+    # The two finalists (480 visits each): the search chose 0, the other is valued 5 points higher.
+    assert native._picked(Root([480, 480, 224, 32, 0], [0.50, 0.55, 0.70, 0.90, nan]), 7, 0) == 1
+    assert native.counters["repicked"] == 1
+    # The search's own choice stands where it is the best-valued finalist, or the only one.
+    assert native._picked(Root([480, 479, 224, 0], [0.55, 0.50, 0.70, nan]), 7, 0) == 0
+    assert native._picked(Root([2048, 0, 0], [0.4, nan, nan]), 7, 0) == 0
+    # A choice that is no finalist (a search cut short) gives way to the best-valued one.
+    assert native._picked(Root([100, 480, 470], [0.9, 0.3, 0.4]), 7, 0) == 2
+    assert native._picked(Root([0, 0, 0], [nan, nan, nan]), 7, 1) == 1  # nothing searched
+    assert native.counters["repicked"] == 2
+    # pick=search never looks.
+    assert base.native(device="cpu")._picked(Root([480, 480], [0.1, 0.9]), 7, 0) == 0
+
+
+def test_world_choice_is_keyed_only_when_set(ckpts):
+    """world_choice=likely searches the dets most likely worlds by their probabilities: keyed when
+    set, in the params and in the engine SearchConfig, and the default leaves every canonical
+    spec, key and eval id as it was."""
+    from catanrl import canon
+    from catanrl.eval import results
+    from catanrl.eval.suites import Suite
+
+    suite = Suite(name="t", purpose="dev", seed=1, boards=1, scenarios=({"game": "base-2p"},), turn_limit=500)
+
+    def eval_id(agent) -> str:
+        return canon.digest(results.eval_key([agent, resolve_agent("F")], suite, harness="native"))
+
+    base = resolve_agent("MCTS:ckpt=exp/v:sims=8:dets=8")
+    written = resolve_agent("MCTS:ckpt=exp/v:sims=8:dets=8:world_choice=sample")
+    assert base.canonical.endswith(":allow_drift=false:tracker=pool")
+    assert written.canonical == base.canonical and written.key_dict() == base.key_dict()
+    assert eval_id(written) == eval_id(base)
+    assert "world_choice" not in base.key_dict()["params"] and "world_choice" not in base.key_dict()["search"]
+    assert "world_choice" not in keyed_fields(base.params)
+    assert base.native(device="cpu").config.world_choice == cpp.WorldChoice.SAMPLE
+    assert search_details(search_config(base.params, max_players=2)) == base.key_dict()["search"]
+
+    likely = resolve_agent("MCTS:ckpt=exp/v:sims=8:dets=8:world_choice=likely:reuse=true")
+    assert likely.canonical == base.canonical + ":reuse=true:world_choice=likely" and likely.fair
+    assert resolve_agent(likely.canonical).canonical == likely.canonical
+    assert likely.key_dict()["params"] == {**base.key_dict()["params"], "reuse": True, "world_choice": "likely"}
+    assert likely.key_dict()["search"] == {**base.key_dict()["search"], "world_choice": "LIKELY"}
+    assert eval_id(likely) != eval_id(resolve_agent("MCTS:ckpt=exp/v:sims=8:dets=8:reuse=true"))
+    assert resolve_agent(likely.canonical, harness="server").canonical == likely.canonical
+    native = likely.native(device="cpu")
+    assert native.config.world_choice == cpp.WorldChoice.LIKELY and native.config.determinizations == 8
+    assert native.needs_trackers and native.reuse
+    # One world is the single most likely deal.
+    assert resolve_agent("MCTS:ckpt=exp/v:sims=8:world_choice=likely").native(device="cpu").config.determinizations == 1
+
+    with pytest.raises(SpecError):
+        resolve_agent("MCTS:ckpt=exp/v:sims=8:dets=8:world_choice=best")
+    with pytest.raises(SpecError, match="world_choice"):
+        resolve_agent("MCTS:ckpt=exp/v:sims=8:oracle=true:world_choice=likely")
+    with pytest.raises(ValueError, match="world_choice"):
+        search_config({"sims": 8, "oracle": True, "world_choice": "likely"}, max_players=2)
+    with pytest.raises(ValueError, match="world_choice"):
+        search_config({"sims": 8, "dets": 4, "world_choice": "best"}, max_players=2)
+    config = search_config({"sims": 8, "dets": 4, "world_choice": "likely"}, max_players=2)
+    assert config.world_choice == cpp.WorldChoice.LIKELY and config.determinizations == 4
+
+
+def test_root_exploration_is_self_plays_and_keyed_only_when_set(ckpts):
+    """The engine's forced playouts and root policy temperature are ``search_config`` params that no
+    MCTS agent has: an agent's key holds neither, and a config that sets them reads back with them."""
+    base = resolve_agent("MCTS:ckpt=exp/v:sims=8")
+    assert not {"forced_playouts", "root_policy_temperature"} & set(base.key_dict()["search"])
+    for name in ("forced_playouts=2", "root_policy_temperature=1.25"):
+        with pytest.raises(SpecError):
+            resolve_agent(f"MCTS:ckpt=exp/v:sims=8:{name}")
+    params = {"sims": 8, "oracle": True, "noise": True}
+    plain = search_config(params, max_players=2, threads=0)
+    assert (plain.forced_playouts, plain.root_policy_temperature) == (0.0, 1.0)
+    shaped = search_config({**params, "forced_playouts": 2, "root_policy_temperature": 1.25}, max_players=2, threads=0)
+    assert search_details(shaped) == {**search_details(plain), "forced_playouts": 2.0, "root_policy_temperature": 1.25}
+    # the collision options: the same (self-play's, keyed only when set)
+    assert not {"collision_retries", "exclude_inflight"} & set(base.key_dict()["search"])
+    for name in ("collision_retries=8", "exclude_inflight=true"):
+        with pytest.raises(SpecError):
+            resolve_agent(f"MCTS:ckpt=exp/v:sims=8:{name}")
+    assert (plain.collision_retries, plain.exclude_inflight) == (0, False)
+    carried_on = search_config({**params, "collision_retries": 8, "exclude_inflight": True}, max_players=2, threads=0)
+    assert search_details(carried_on) == {**search_details(plain), "collision_retries": 8, "exclude_inflight": True}
+
+
+def test_free_backlog_is_the_environments_and_reaches_no_key(ckpts, monkeypatch):
+    """``CATANRL_FREE_BACKLOG`` sets the engine's ``free_backlog`` (which thread frees the trees a
+    search discards) for every pool this process builds, the MCTS agent's among them, and like
+    ``threads`` it is in no key: the agent's key and an eval's key and id are the same with it."""
+    from catanrl import canon
+    from catanrl.eval import results
+    from catanrl.eval.suites import Suite
+    from catanrl.search.pool import FREE_BACKLOG_ENV
+
+    spec = "MCTS:ckpt=exp/v:sims=8:dets=2:reuse=true:device=cpu"
+    suite = Suite(name="t", purpose="dev", seed=1, boards=1, scenarios=({"game": "base-2p"},), turn_limit=500)
+
+    def keys() -> tuple:
+        agent = resolve_agent(spec)
+        key = results.eval_key([agent, resolve_agent("F")], suite, harness="native")
+        return agent, (agent.canonical, agent.key_dict(), key, canon.digest(key))
+
+    monkeypatch.delenv(FREE_BACKLOG_ENV, raising=False)
+    engine = cpp.SearchConfig().free_backlog
+    plain, unset = keys()
+    assert not {"free_backlog", "threads"} & set(plain.key_dict()["search"])
+    assert plain.native().config.free_backlog == engine
+    for nodes in (0, 1 << 20):
+        monkeypatch.setenv(FREE_BACKLOG_ENV, str(nodes))
+        agent, with_it = keys()
+        assert with_it == unset
+        config = search_config(agent.params, max_players=2, threads=3)
+        assert (config.free_backlog, config.threads) == (nodes, 3) != (engine, 3)
+        assert search_details(config) == plain.key_dict()["search"]
+        native = agent.native()
+        assert native.config.free_backlog == nodes  # the config its pool is built with
+    for bad in ("-1", "many", "1.5"):
+        monkeypatch.setenv(FREE_BACKLOG_ENV, bad)
+        with pytest.raises(ValueError, match=FREE_BACKLOG_ENV):
+            search_config(plain.params, max_players=2)
+
+
 def _rebuilds_unchanged(entry: dict) -> None:
-    params = MctsParams(ckpt="x", **entry["params"])
+    # ``pending`` is no key param (and in no canonical spec): it is keyed as the search's max_pending.
+    params = MctsParams(ckpt="x", **entry["params"], pending=entry["search"]["max_pending"])
     assert key_params(params) == entry["params"]
     config = search_config(params, max_players=entry["search"]["max_players"], threads=0)
     assert search_details(config) == entry["search"]

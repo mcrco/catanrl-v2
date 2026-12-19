@@ -1,0 +1,60 @@
+# strength test of train.layer_products: bf16 (marco, 2026-12-17: "yeah"). graph-m-2p-luck-warm3 again from
+# the same checkpoint, schedule and seed, with one change: the graph layers' stacked products in bfloat16.
+# stopped at epoch 700 and played against warm3's own epoch-700 checkpoint, 5,000 games (+-1.4 pp), and
+# both against 2p-graph-m-3. rule, set before the run: bf16 passes if its 95% interval against warm3@e700
+# reaches 50%; it can only show a loss of about 2 pp or more (float16 autocast lost 2.3 pp at epoch 300).
+name: graph-m-2p-luck-bf16
+seed: 42
+env:
+  scenarios: [{game: base-2p-fr, turn_limit: 1000, maps: 4096}]
+  num_envs: 1032
+model: {preset: graph-m, args: {shared: true, message_passing: kernel}}
+obs: {level: full}
+train:
+  algo: ppo
+  total_timesteps: 886_496_256    # 6,711 epochs: graph-m-2p-lr's epochs 16,000 to 22,711
+  optimizer: muon               # heavyball ForeachMuon(heavyball_momentum=True), as puffer-graph2
+  learning_rate: 0.00070        # graph-m-2p-lr's cosine at its epoch 16,000; down to 0.00025, its value at 22,711
+  lr_schedule: constant         # catanrl's KL schedule off; the cosine is PuffeRL's anneal_lr
+  anneal_lr: true
+  min_lr_ratio: 0.357
+  adam_beta1: 0.95              # Muon's momentum
+  adam_beta2: 0.999             # not read by Muon
+  adam_eps: 1.0e-12             # not read by Muon
+  gamma: 1.0                    # no discount (discount-2p: same strength, longer games)
+  gae_lambda: 0.95
+  update_epochs: 2
+  clip_coef: 0.2
+  vf_coef: 2.0
+  vf_clip_coef: 0.2             # not read (per-seat value loss)
+  ent_coef: 0.005
+  max_grad_norm: 2.0
+  bptt_horizon: 64
+  minibatch_size: 16384
+  max_minibatch_size: 2048      # header: memory
+  prio_alpha: 0.8
+  prio_beta0: 0.2
+  vtrace_rho_clip: 1.0
+  vtrace_c_clip: 1.0
+  critic_targets: lambda
+  critic_gamma: 1.0
+  luck_baseline: true
+  luck_kernels: fused16
+  rollout_kernels: fused16
+  layer_products: bf16
+  stop_epoch: 700
+  precision: float32
+  amp: false
+  checkpoint_interval: 100
+init_from: {ckpt: "graph-m-2p-luck-warm2/main@e4000#f58b1795dd5d", parts: [actor, critic]}
+eval:
+  champion: "az-2p-graph-m-uniform/main+900@e1800#313282dc2c53"   # 2p-graph-m-3, best-2p
+  select: null
+  monitor: []
+  final:
+    - {suite: heldout-2p-fr, lineup: ["POLICY:ckpt=${run}@latest", "POLICY:ckpt=graph-m-2p-luck-warm3/main@e700#45391600a6d4"]}
+    - {suite: heldout-2p-fr, lineup: ["POLICY:ckpt=${run}@latest", "POLICY:ckpt=${champion}"]}
+    - {suite: heldout-2p-fr, lineup: ["POLICY:ckpt=graph-m-2p-luck-warm3/main@e700#45391600a6d4", "POLICY:ckpt=${champion}"]}
+meta:
+  wandb: {project: catanrl-v2, entity: myang2-california-institute-of-technology-caltech}
+runtime: {luck_async: true, device: cuda, threads: 12, num_envs: 512, compile: true}

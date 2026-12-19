@@ -1,0 +1,81 @@
+{
+ "epochs": [
+  {
+   "actions": "59f8f7c4a83fda00",
+   "logprobs": "1abb4b0b2fcaecc7",
+   "observations": "c8db7a1997c22fcd",
+   "rewards": "5f70bf18a0860070",
+   "targets": "d25a0a4dfd78af0a",
+   "terminals": "5f70bf18a0860070",
+   "values": "fdb180caca37de23"
+  },
+  {
+   "actions": "d2e5993ee15cf508",
+   "logprobs": "b3bdd90a956684dd",
+   "observations": "2a0b865416edc2ae",
+   "rewards": "5f70bf18a0860070",
+   "targets": "ec9ee50871fce5d3",
+   "terminals": "5f70bf18a0860070",
+   "values": "0fec0df6a0b80296"
+  },
+  {
+   "actions": "35ceea0b96399d3a",
+   "logprobs": "12405320199a46c3",
+   "observations": "454ae3c33ed6605d",
+   "rewards": "5f70bf18a0860070",
+   "targets": "7d6cbdc83669b108",
+   "terminals": "5f70bf18a0860070",
+   "values": "e792239fe2d14b36"
+  }
+ ],
+ "losses": [
+  {
+   "losses/approx_kl": 7.081437070155516e-05,
+   "losses/clipfrac": 0.0,
+   "losses/entropy": 2.17743057012558,
+   "losses/explained_variance": 0.18115973472595215,
+   "losses/importance": 1.0008564665913582,
+   "losses/old_approx_kl": -0.0007856672582420288,
+   "losses/policy_loss": 0.021729893080191687,
+   "losses/value_loss": 0.6931489184498787
+  },
+  {
+   "losses/approx_kl": 2.734975964813202e-05,
+   "losses/clipfrac": 0.0,
+   "losses/entropy": 1.7248032242059708,
+   "losses/explained_variance": 0.2583019733428955,
+   "losses/importance": 0.9999839812517166,
+   "losses/old_approx_kl": 4.334757061863481e-05,
+   "losses/policy_loss": 0.04722827998921275,
+   "losses/value_loss": 0.6931497678160667
+  },
+  {
+   "losses/approx_kl": 1.2172411061328603e-05,
+   "losses/clipfrac": 0.0,
+   "losses/entropy": 1.9128021597862244,
+   "losses/explained_variance": 0.42522865533828735,
+   "losses/importance": 0.9993470683693886,
+   "losses/old_approx_kl": 0.0006651011204831248,
+   "losses/policy_loss": 0.062475363054545596,
+   "losses/value_loss": 0.6931470409035683
+  }
+ ],
+ "weights": [
+  [
+   0,
+   "c6e4bf2d72e8247307bbefabd379d79d96c481da06e6936d343ff3d493c29ba5"
+  ],
+  [
+   1,
+   "4a1b353418ceb2bea21d8e688439ecf0d65f9da105c20d6ede2f2662cdbdd61f"
+  ],
+  [
+   2,
+   "1ada9d61403d31bd32a412fe7327d550c5e64e93c2d851ffff83bdb518a0bd86"
+  ],
+  [
+   3,
+   "33a19a509ac0b1ecbde6e225b59b04304d2ae49124a328e497b743c29fd1aeb1"
+  ]
+ ]
+}

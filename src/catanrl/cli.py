@@ -150,6 +150,16 @@ def _parser() -> argparse.ArgumentParser:
     house.add_argument("--state", default="house", help="keys, transcripts and games.jsonl go here")
     house.add_argument("--device", default="cpu")
 
+    analyst = sub.add_parser("analyst", help="analyze the site's finished games for its replays (game review)")
+    analyst.add_argument("config", help="a YAML file: server, poll_s and engines (label, spec, when)")
+    analyst.add_argument("--server", help="override the file's server URL")
+    analyst.add_argument("--state", default="analyst", help="analyses.jsonl goes here")
+    analyst.add_argument("--device", default="cpu")
+    analyst.add_argument("--once", action="store_true", help="analyze what is queued, then exit")
+    analyst.add_argument("--game", help="analyze this game only (even if analyzed before), then exit")
+    analyst.add_argument("--redo-all", action="store_true",
+                         help="analyze again every listed game people played (after the analysis changed), then exit")
+
     oh = sub.add_parser("openhex", help="keep our bots queued on OpenHex (open-hex.web.app)",
                         description="catanrl openhex CONFIG [--check | --describe NAME], catanrl openhex stats "
                                     "CONFIG, catanrl openhex release CONFIG TAG, or catanrl openhex fetch CONFIG "
@@ -320,6 +330,24 @@ def _cmd_house(args) -> int:
     return 0
 
 
+def _cmd_analyst(args) -> int:
+    import logging
+
+    from catanrl.bridge.analysis import Service, load_engines
+
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(levelname)s %(message)s")
+    settings, engines = load_engines(args.config)
+    service = Service(args.server or settings["server"], engines, state_dir=args.state, device=args.device,
+                      poll_s=settings.get("poll_s", 120))
+    if args.game:
+        return 0 if service.analyze(args.game) is not None else 1
+    if args.redo_all:
+        logging.getLogger(__name__).info("%d games analyzed again", service.redo_all())
+        return 0
+    service.run(once=args.once)
+    return 0
+
+
 def _cmd_openhex(args) -> int:
     """Keep the bots queued until told to stop. Two ways to stop: SIGUSR1
     drains (the bots leave their queues, play out the games they are in, and
@@ -396,9 +424,10 @@ def _cmd_openhex(args) -> int:
     resolved = {entry.name: resolve_agent(entry.spec, harness="server") for entry in running}
     stamps = deploy.build_stamps(running, resolved, gits)
     stop = threading.Event()
-    bots = [OpenHexBot(resolved[entry.name], keys[entry.name], entry.mode, base=api, device=args.device,
+    bots = [OpenHexBot(resolved[entry.name], keys[entry.name], entry.mode, base=api,
+                       device=entry.device or args.device,
                        state_dir=Path(args.state) / entry.name, name=entry.name, stamp=stamps[entry.name],
-                       stop=stop)
+                       stop=stop, trades=deploy.trades_of(entry))
             for entry in running]
     for bot in bots:
         bot.announce()
@@ -455,7 +484,7 @@ def _openhex_check(args, settings, entries) -> int:
         if entry in running:
             try:
                 resolved = resolve_agent(entry.spec, harness="server")
-                native_for(resolved, device=args.device)  # the network loads and passes its self-test
+                native_for(resolved, device=entry.device or args.device)  # the network loads and passes its self-test
                 weights = ",".join(ref.weights_sha256[:12] for ref in resolved.checkpoints)
             except Exception as error:  # noqa: BLE001 - report every bot's failure, not the first
                 problems.append(f"{entry.name}: the agent does not load: {type(error).__name__}: {error}")
@@ -564,6 +593,8 @@ def main(argv: list[str] | None = None) -> int:
             return _cmd_house(args)
         if args.command == "openhex":
             return _cmd_openhex(args)
+        if args.command == "analyst":
+            return _cmd_analyst(args)
         if args.command == "play":
             from catanrl.bridge.server_bot import play_tui
 

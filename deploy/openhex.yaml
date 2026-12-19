@@ -1,15 +1,19 @@
-# Our bots on OpenHex (https://open-hex.web.app). A registration is permanent (its
-# name, description, Elo and record are fixed to it; OpenHex cannot rename, edit or
-# delete one), so each model we deploy is a new registration, a *version*, and this
-# file keeps every version ever registered: retired ones stay (retired: true) for the
-# record and `catanrl openhex stats`; the runner skips them. Every ckpt is pinned by
-# its weights' #sha. API keys: one per registration, in /etc/catanrl/openhex.env.
+# Our bots on OpenHex (https://open-hex.web.app). A registration keeps its id, key, rating
+# and record for good and cannot be deleted, so each model we deploy is a new
+# registration, a *version*, and this file keeps every version ever registered: retired
+# ones stay (retired: true) for the record and `catanrl openhex stats`; the runner skips
+# them. Its name and description can be edited (PATCH /api/bots/me; a rename once in 24 h):
+# the name here must follow a rename, since the runner checks each key's name against it.
+# Names are catanrl-<mode>-<greedy|search>-v<N> since 2026-11-16 (greedy: the network's top
+# move, no search); games created before a rename keep the name they were played under.
+# Every ckpt is pinned by its weights' #sha. API keys: one per registration, in
+# ~/.config/catanrl/openhex.env on yang.
 # Procedure (pin, tag, --check, --describe, register, overlap, retire): see
 # deploy/openhex-handoff.md, "Versioning".
 bots:
   # v1: the first three registrations (2026-10-17), deployed before versioning; their
   # specs pinned to what @best resolved to when they played.
-  - name: catanrl-1v1
+  - name: catanrl-1v1-greedy-v1  # catanrl-1v1 until 2026-11-16
     mode: 1v1
     version: 1v1-v1
     spec: BELIEF:ckpt=puffer-graph2/full@e3350#3355b5059503:worlds=16
@@ -17,17 +21,19 @@ bots:
     bot_id: 05c4a25c6c0e46e1
     deployed: 2026-10-17
     tag: openhex-1v1-v3.1
-    retired: false
-  - name: catanrl-4p
+    retired: true
+    retired_at: 2026-11-16  # last played 2026-10-27; not to be deployed again (Marco)
+  - name: catanrl-4p-greedy-v1  # catanrl-4p until 2026-11-16
     mode: 4p
     version: 4p-v1
     spec: POLICY:ckpt=ppo-4p/main@e3650#813b2c61338f
     key_env: OPENHEX_KEY_4P
     bot_id: 068460ec188f4a2c
     deployed: 2026-10-17
-    tag: openhex-1v1-v3.1
-    retired: false
-  - name: catanrl-1v1-search
+    tag: openhex-1v1-v4
+    retired: true
+    retired_at: 2026-11-24  # replaced by catanrl-4p-greedy-v2 (the same net, trading)
+  - name: catanrl-1v1-search-v1  # catanrl-1v1-search until 2026-11-16
     mode: 1v1
     version: 1v1-search-v1
     # sims=1024 on the OCI VM's CPU (2026-10-20); on yang's GTX 1080 since 2026-10-24 at 2^16
@@ -43,7 +49,7 @@ bots:
   # ~1.57b steps on OpenHex's 1v1 rules (friendly robber, balanced dice). heldout-2p-fr, 5,000
   # games each: POLICY 98.92 vs F, 64.66 vs v1's net, 51.0 vs ppo-2p-fr/full@e7600; BELIEF
   # 98.94 vs F, 51.18 vs e7600.
-  - name: catanrl-1v1-v2
+  - name: catanrl-1v1-greedy-v2  # catanrl-1v1-v2 until 2026-11-16
     mode: 1v1
     version: 1v1-v2
     spec: BELIEF:ckpt=ppo-2p-fr3/full@e4350#43eca7ffdd41:worlds=16
@@ -96,7 +102,48 @@ bots:
     version: 1v1-search-v3.1
     spec: MCTS:ckpt=az-2p-kata/main+1500@e1800#7c44ec80540a:sims=131072:dets=1:pending=64:reuse=true:transpositions=true:kernels=fused:deadline=45
     key_env: OPENHEX_KEY_1V1_SEARCH_V3_1
+    bot_id: e296048b5a1c4a83
     deployed: 2026-11-15
     tag: openhex-1v1-v3.1
     evidence: [ea2574432c1ce3fc, 4411825addefb873, e917f9bb47b8ad4c, 809619df11e87cc8]
+    retired: true
+    retired_at: 2026-11-21  # replaced by catanrl-1v1-search-v4
+  # v4 (2026-11-21, Marco): az-2p-graph-m-uniform/main@e900 (2p-graph-m-2), the first graph-m
+  # net (hidden 192, 4 layers; graph-s: 96, 3) and the first with the balanced-dice state as
+  # an input: 2p-graph-m-1 (PPO from scratch) after 900 iterations of search training
+  # (152,862 games), in search-v3.1's search. Measured at 1,024 sims against fr3's fair raw
+  # bot on the same 2,000 heldout-2p-fr games: 67.00% with this net, 62.95% with
+  # search-v3.1's (paired +4.05 pp, p = 0.004), 64.65% with 2p-graph-s-8 (p = 0.086), 57.25%
+  # with its own start. Not measured at 2^18 sims or against search-v3.1 itself. Before it
+  # was registered its budget went from 2^17 to 2^18 sims (Marco, 2026-11-22: one world,
+  # search deeper; dets=8 lost to dets=1 at 1,024 sims). Timed on yang's GTX 1080 at batch 1
+  # beside the live bots: 2^17 takes 14.5 s a decision (median of 90, slowest 16.5 s), 2^18
+  # 27.3 s (median of 40, slowest 30.2 s, 4.8 GB of host RAM), about 9,600 sims a second,
+  # none cut by the 45 s deadline; a move of several decisions (a discard, a knight and its
+  # robber) shares the 45 s and may be ("cut" in games.jsonl's search).
+  - name: catanrl-1v1-search-v4
+    mode: 1v1
+    version: 1v1-search-v4
+    spec: MCTS:ckpt=az-2p-graph-m-uniform/main@e900#73249d10e959:sims=262144:dets=1:pending=64:reuse=true:transpositions=true:kernels=fused:deadline=45
+    key_env: OPENHEX_KEY_1V1_SEARCH_V4
+    bot_id: 6010bbe3010142f5
+    deployed: 2026-11-22
+    tag: openhex-4p-v2.4  # (2026-11-25: a seat that leaves is followed; OpenHex's win on turn and Longest Road)
+    evidence: [af97f7595f82b53d, ea2574432c1ce3fc, cc4ccbcc8cb418f6, 9c7a904b68e6fb51]
+    retired: false
+  # 4p v2 (2026-11-23, Marco: "bot trades with players"): 4p-v1's net and spec, and trades
+  # with the other players by the net's own value head (bridge.trading.TradeJudge at its
+  # defaults: it answers the current player's offers, and offers up to twice on its own move,
+  # 6 s for the answers, at most 20 s of the move). No eval record: the trading was tested
+  # for correctness against OpenHex's engine (open-hex 57e47d0), not measured for strength.
+  - name: catanrl-4p-greedy-v2
+    mode: 4p
+    version: 4p-v2
+    spec: POLICY:ckpt=ppo-4p/main@e3650#813b2c61338f
+    key_env: OPENHEX_KEY_4P_V2
+    bot_id: bd60a755aa724519
+    deployed: 2026-11-24
+    tag: openhex-4p-v2.4
+    trades: true
+    device: cpu  # (off search-v4's GPU: CUDA refuses its allocations while a graph is captured)
     retired: false

@@ -11,14 +11,15 @@ import pytest
 import torch
 import torch.nn.functional as F
 
-from catanrl import canon
-from catanrl.config import ConfigError, Variant, config_hash, load_plan, resolve
+from catanrl import canon, runs
+from catanrl.config import TRAIN_OPTIONAL, ConfigError, Variant, config_hash, load_plan, resolve
 from catanrl.envs.encoding import encoder_dims
-from catanrl.envs.puffer import plan_env
+from catanrl.envs.puffer import POINTS_KEYS, STYLE_KEYS, plan_env
 from catanrl.runs import RunWriter, load_experiment
 from catanrl.search import BatchEvaluator, run_pools
 from catanrl.train.alphazero import (
     ALPHAZERO_KEYS,
+    ALPHAZERO_OPTIONAL,
     PROBE_ROWS,
     Monitors,
     ReplayBuffer,
@@ -159,6 +160,27 @@ def test_a_tiny_run_trains_checkpoints_and_selects(monkeypatch):
     assert net.dims_agnostic
 
 
+def test_a_run_logs_the_style_of_its_games(monkeypatch):
+    """Beside environment/length: the final victory points, the development cards and the
+    awards changing hands, as the env's pop_stats gave them for the iteration."""
+    popped = []
+    original = cpp.VecEnv.pop_stats
+
+    def spy(self):
+        popped.append(original(self))
+        return popped[-1]
+
+    monkeypatch.setattr(cpp.VecEnv, "pop_stats", spy)
+    run(variant())
+    rows = load_experiment("az/t").metrics()
+    assert len(rows) == len(popped) == 2 and sum(row["environment/episodes"] for row in rows) > 0
+    for row, stats in zip(rows, popped):
+        assert row["environment/length"] == stats["length"]
+        for key in (*POINTS_KEYS, *STYLE_KEYS):
+            assert row[f"environment/{key}"] == stats[key], key
+    assert rows[-1]["environment/winner_vp"] == 0.0  # every game was cut at 8 turns
+
+
 def test_resume_restores_the_replay_buffer_and_counters(monkeypatch):
     v = variant()
     real = RunWriter.should_stop
@@ -237,6 +259,372 @@ def test_the_start_scores_half_against_itself():
     assert best["epoch"] == 0 or best["metric"] > 0.5
 
 
+def first_update(monkeypatch) -> dict:
+    """What the optimizer holds when a launch first learns: filled by the launches that follow."""
+    import catanrl.train.alphazero as az
+
+    seen, original = {}, az.learn
+
+    def spy(model, optimizer, *args, **kwargs):
+        seen.setdefault("optimizer", copy.deepcopy(optimizer.state_dict()))
+        return original(model, optimizer, *args, **kwargs)
+
+    monkeypatch.setattr(az, "learn", spy)
+    return seen
+
+
+def same_optimizer(a: dict, b: dict, *, but: tuple[str, ...] = ()) -> bool:
+    """Two optimizer states: the same moments and step counts, and the same options but ``but``."""
+    groups = all({k: v for k, v in x.items() if k not in but} == {k: v for k, v in y.items() if k not in but}
+                 for x, y in zip(a["param_groups"], b["param_groups"], strict=True))
+    return groups and a["state"].keys() == b["state"].keys() and all(
+        torch.equal(torch.as_tensor(a["state"][i][k]), torch.as_tensor(b["state"][i][k]))
+        for i in a["state"] for k in a["state"][i])
+
+
+def test_a_fork_trains_at_its_own_learning_rate_and_weight_decay(monkeypatch):
+    """optimizer.load_state_dict restores the stored options with the moments: a continued run
+    takes the two its config sets from the config, and keeps Adam's moments."""
+    assert run(variant(iterations=1)).status == "finished"
+    parent = load_experiment("az/t")
+    saved = torch.load(parent.path / "trainer_state.pt", weights_only=False)["optimizer"]
+    assert [(g["lr"], g["weight_decay"]) for g in saved["param_groups"]] == [(TRAIN["learning_rate"],
+                                                                             TRAIN["weight_decay"])]
+    child = runs.fork("az/t", as_="t+lr", overrides=["train.iterations=3", "train.learning_rate=2.5e-5",
+                                                     "train.weight_decay=0.01"])
+    seen = first_update(monkeypatch)
+    assert run(child).status == "finished"
+    assert [(g["lr"], g["weight_decay"]) for g in seen["optimizer"]["param_groups"]] == [(2.5e-5, 0.01)]
+    assert same_optimizer(seen["optimizer"], saved, but=("lr", "weight_decay")) and saved["state"]
+    forked = load_experiment("az/t+lr")
+    assert [m["learning_rate"] for m in forked.metrics()] == [2.5e-5, 2.5e-5]
+    final = torch.load(forked.path / "trainer_state.pt", weights_only=False)["optimizer"]
+    assert [(g["lr"], g["weight_decay"]) for g in final["param_groups"]] == [(2.5e-5, 0.01)]
+    assert [m["learning_rate"] for m in parent.metrics()] == [TRAIN["learning_rate"]]
+
+
+# ---------------------------------------------------------------- several games ending in one step
+
+
+def test_the_rows_of_a_game_are_dropped_when_another_game_of_its_env_ended_in_the_same_step():
+    """The VecEnv plays on after a game ends until a seat has a choice, so a game without one ends
+    in the same step and the step's rewards hold both games' winners (the 2026-12-01 audit, 3.5).
+    _finish counts the env's finished games (as _last_outcome does for the outcome labels): one
+    game, and its rows are filed with the step's winner; more, and they are dropped and counted,
+    not labelled with whichever seat comes first. Real self-play on a standard map never has
+    two (asserted here on short games)."""
+    play, replay, _ = selfplay()
+    assert not play.outcome and play.finished.tolist() == [0, 0, 0, 0]
+    rng, stats = np.random.default_rng(1), {"leaves": 0.0, "full": 0.0, "depth": 0.0, "max_depth": 0.0}
+    for step in range(60):
+        play.step(0, step, rng, replay, stats)
+    assert play.games > 0 and play.finished.sum() == play.games and play.unattributed == 0
+    assert [int(play.vec.last_outcome(env)["games"]) for env in range(4)] == play.finished.tolist()
+
+    class Counting:
+        """The VecEnv, with env 0's count of finished games set by the test."""
+
+        def __init__(self, vec):
+            self.vec, self.games = vec, 0
+
+        def __getattr__(self, name):
+            return getattr(self.vec, name)
+
+        def last_outcome(self, env):
+            return {**self.vec.last_outcome(env), "games": self.games} if env == 0 else self.vec.last_outcome(env)
+
+    play.vec = vec = Counting(play.vec)
+    b = play.buffers
+    obs = b["observations"][0].astype(np.float16)
+
+    def end(games_ended: int, rewards: list[float]) -> None:
+        """Env 0's step: ``games_ended`` games over, with two rows of the first one pending."""
+        b["terminals"][:] = 0
+        b["terminals"][:2] = 1
+        b["rewards"][:2] = rewards
+        play.pending[0] = [_Pending(obs, None, seat, 2, 0, None, 0.0) for seat in (0, 1)]
+        vec.games = int(play.finished[0]) + games_ended
+        play._finish(replay)
+
+    size, games = replay.size, play.games
+    end(2, [1.0, 1.0])  # two games, a winner each: which won the first is not in the step
+    assert replay.size == size and play.unattributed == 1 and play.pending[0] == [] and play.games == games + 1
+    assert play.finished[0] == vec.games
+    end(2, [0.0, 1.0])  # nor here: seat 1 may have won the second, and the first been cut
+    assert replay.size == size and play.unattributed == 2
+    end(1, [0.0, 1.0])  # one game: seat 1 won it
+    assert replay.size == size + 2 and play.unattributed == 2
+    assert replay.value[size:size + 2].tolist() == [[0.0, 1.0], [1.0, 0.0]]  # seat-relative: own slot first
+    end(1, [0.0, 0.0])  # one game, cut at the turn limit: shared
+    assert replay.size == size + 4 and replay.value[size + 2:size + 4].tolist() == [[0.5, 0.5], [0.5, 0.5]]
+
+
+# ---------------------------------------------------------------- weight_decay_matrices_only
+
+
+def by_parameter(model, optimizer) -> dict[str, dict]:
+    """An optimizer's state per parameter name."""
+    return {name: optimizer.state[parameter] for name, parameter in model.named_parameters()
+            if parameter in optimizer.state}
+
+
+def test_unset_the_optimizer_is_the_one_group_adamw_of_every_earlier_run():
+    """Without weight_decay_matrices_only (or with it false) build_optimizer is the call the trainer
+    made before the key: one group of model.parameters() in their order, every option the same."""
+    from catanrl.train.alphazero import build_optimizer
+
+    model = selfplay()[2]
+    train = {**TRAIN, "learning_rate": 3e-4, "weight_decay": 0.02}
+    before = torch.optim.AdamW(model.parameters(), lr=3e-4, weight_decay=0.02)
+    for options in (train, {**train, "weight_decay_matrices_only": False}):
+        built = build_optimizer(model, options)
+        assert type(built) is torch.optim.AdamW and built.state_dict() == before.state_dict()
+        (group,) = built.param_groups
+        assert all(a is b for a, b in zip(group["params"], model.parameters(), strict=True))
+        assert (group["lr"], group["weight_decay"]) == (3e-4, 0.02)
+
+
+def test_matrices_only_decays_the_parameters_of_two_or_more_dimensions():
+    """With the key: two groups, the weight matrices at weight_decay and everything else (biases,
+    LayerNorm weights and biases, the policy head's nobody vector) at none, every parameter in
+    exactly one, both at the learning rate. A step on zero gradients (Adam moves nothing, so only
+    the decay acts) shrinks the matrices by 1 - lr * weight_decay and leaves the rest to the
+    bit; the one-group optimizer shrinks all of them."""
+    from catanrl.train.alphazero import build_optimizer
+
+    model = selfplay()[2]
+    train = {**TRAIN, "learning_rate": 0.5, "weight_decay": 0.1, "weight_decay_matrices_only": True}
+    grouped = build_optimizer(model, train)
+    decayed, plain = grouped.param_groups
+    assert (decayed["lr"], decayed["weight_decay"], plain["lr"], plain["weight_decay"]) == (0.5, 0.1, 0.5, 0.0)
+    names = {id(p): name for name, p in model.named_parameters()}
+    assert all(p.ndim >= 2 for p in decayed["params"]) and all(p.ndim < 2 for p in plain["params"])
+    assert sorted(names[id(p)] for g in grouped.param_groups for p in g["params"]) == sorted(names.values())
+    assert len(decayed["params"]) + len(plain["params"]) == len(names)  # each once
+    undecayed = {names[id(p)] for p in plain["params"]}
+    assert any(name.endswith(".bias") for name in undecayed)
+    norms = {f"{module}.{part}" for module, m in model.named_modules() if isinstance(m, torch.nn.LayerNorm)
+             for part in ("weight", "bias")}
+    assert norms and norms <= undecayed
+    assert {name for name in names.values() if name.endswith("nobody")} <= undecayed
+    assert not any(name.endswith(".bias") for name in set(names.values()) - undecayed)
+
+    with torch.no_grad():  # off zero, so a decay shows on every parameter
+        for parameter in model.parameters():
+            parameter.add_(1.0)
+    start = {name: p.detach().clone() for name, p in model.named_parameters()}
+    for name, optimizer in (("grouped", grouped), ("one", build_optimizer(model, {**train,
+                                                                                 "weight_decay_matrices_only": False}))):
+        with torch.no_grad():
+            for key, parameter in model.named_parameters():
+                parameter.copy_(start[key])
+                parameter.grad = torch.zeros_like(parameter)
+        optimizer.step()
+        for key, parameter in model.named_parameters():
+            shrunk = name == "one" or parameter.ndim >= 2
+            expected = start[key] * (1.0 - 0.5 * 0.1) if shrunk else start[key]
+            assert torch.allclose(parameter, expected, rtol=1e-6, atol=0.0), (name, key)
+            assert shrunk or torch.equal(parameter, start[key])
+
+
+def test_a_stored_state_of_the_other_grouping_is_re_indexed_and_keeps_every_moment():
+    """load_optimizer_state: a one-group state (every run before the key) into the two-group
+    optimizer and back gives each parameter its own step count and moments (AdamW keeps them per
+    parameter); a state with the optimizer's own grouping loads as torch loads it; one of another
+    network's sizes is refused with a message that names the key."""
+    from catanrl.train.alphazero import build_optimizer, load_optimizer_state, set_optimizer_options
+
+    model = selfplay()[2]
+    train = {**TRAIN, "learning_rate": 1e-3, "weight_decay": 0.01}
+    on = {**train, "weight_decay_matrices_only": True}
+    one = build_optimizer(model, train)
+    generator = torch.Generator().manual_seed(0)
+    for _ in range(3):
+        for parameter in model.parameters():
+            parameter.grad = torch.randn(parameter.shape, generator=generator)
+        one.step()
+    stored = copy.deepcopy(one.state_dict())
+    assert len(stored["param_groups"]) == 1 and len(stored["state"]) == len(list(model.parameters()))
+
+    def same(a, b) -> bool:
+        return a.keys() == b.keys() and all(
+            x.keys() == b[k].keys() and all(torch.equal(torch.as_tensor(x[f]), torch.as_tensor(b[k][f])) for f in x)
+            for k, x in a.items())
+
+    two = build_optimizer(model, on)
+    with pytest.raises(ValueError):  # what torch alone does with it
+        build_optimizer(model, on).load_state_dict(stored)
+    load_optimizer_state(two, stored, model)
+    assert same(by_parameter(model, two), by_parameter(model, one))
+    assert all(int(entry["step"]) == 3 for entry in by_parameter(model, two).values())
+    assert [(g["lr"], g["weight_decay"]) for g in two.param_groups] == [(1e-3, 0.01), (1e-3, 0.0)]
+    set_optimizer_options(two, {**on, "learning_rate": 2e-3, "weight_decay": 0.05})
+    assert [(g["lr"], g["weight_decay"]) for g in two.param_groups] == [(2e-3, 0.05), (2e-3, 0.0)]
+    # the regrouped optimizer takes the very steps the one-group one takes, but for the decay of the vectors:
+    # with no decay at all the two are one optimizer
+    weights = {name: p.detach().clone() for name, p in model.named_parameters()}
+    grads = [torch.randn(p.shape, generator=generator) for p in model.parameters()]
+    results = []
+    for optimizer in (one, two):
+        set_optimizer_options(optimizer, {**train, "weight_decay": 0.0})
+        with torch.no_grad():
+            for (name, parameter), grad in zip(model.named_parameters(), grads, strict=True):
+                parameter.copy_(weights[name])
+                parameter.grad = grad.clone()
+        optimizer.step()
+        results.append({name: p.detach().clone() for name, p in model.named_parameters()})
+    assert all(torch.equal(results[0][name], results[1][name]) for name in weights)
+    assert any(not torch.equal(results[0][name], weights[name]) for name in weights)
+    # two groups back into one (a fork that drops the key), and the same grouping as torch loads it
+    grouped_state = copy.deepcopy(two.state_dict())
+    back = build_optimizer(model, train)
+    load_optimizer_state(back, grouped_state, model)
+    assert same(by_parameter(model, back), by_parameter(model, two))
+    again = build_optimizer(model, on)
+    load_optimizer_state(again, grouped_state, model)
+    assert same(by_parameter(model, again), by_parameter(model, two))
+    assert again.state_dict()["param_groups"] == grouped_state["param_groups"]  # its options too, as torch loads
+    # another network's state
+    other = torch.nn.Linear(3, 2)
+    with pytest.raises(RuntimeError, match="weight_decay_matrices_only"):
+        load_optimizer_state(build_optimizer(other, on), stored, other)
+    with pytest.raises(RuntimeError, match="one parameter group or two"):
+        load_optimizer_state(build_optimizer(model, on), {"state": {}, "param_groups": [{"params": []}] * 3}, model)
+
+
+def test_the_decay_key_is_optional_and_a_parent_without_it_is_forked_into_a_run_with_it(monkeypatch):
+    """Unset, the key leaves configs and hashes as they were. A run with it stores a two-group
+    state; a fork that sets it on a parent without it starts from the parent's
+    moments, regrouped, at its own weight decay on the matrices and none on the rest."""
+    assert TRAIN_OPTIONAL["alphazero"] == ALPHAZERO_OPTIONAL and ALPHAZERO_OPTIONAL["weight_decay_matrices_only"] is False
+    plain = variant("plain")
+    assert "weight_decay_matrices_only" not in plain.config["train"]
+    unset = variant("plain", weight_decay_matrices_only=False)
+    assert unset.config_hash == plain.config_hash and unset.config["train"] == plain.config["train"]
+    assert load_plan("az-2p-kata").variants[0].config_hash == "2e3b1866f7a37e4a"  # from before the key
+    on = variant("on", weight_decay_matrices_only=True)
+    assert on.config["train"]["weight_decay_matrices_only"] is True and on.config_hash != plain.config_hash
+    with pytest.raises(ConfigError, match="expected bool"):
+        variant("plain", weight_decay_matrices_only="yes")
+    with pytest.raises(ValueError, match="true or false"):
+        check_train({**TRAIN, "weight_decay_matrices_only": 1})
+
+    # a run with the key: two groups in its state
+    assert run(variant("on", iterations=1, weight_decay_matrices_only=True)).status == "finished"
+    stored = torch.load(load_experiment("az/on").path / "trainer_state.pt", weights_only=False)["optimizer"]
+    assert [g["weight_decay"] for g in stored["param_groups"]] == [TRAIN["weight_decay"], 0.0] and stored["state"]
+    # a fork of a parent without the key, with it
+    assert run(variant(iterations=1)).status == "finished"
+    parent = torch.load(load_experiment("az/t").path / "trainer_state.pt", weights_only=False)
+    assert len(parent["optimizer"]["param_groups"]) == 1
+    child = runs.fork("az/t", as_="t+decay", overrides=["train.iterations=2", "train.weight_decay=0.01",
+                                                        "train.weight_decay_matrices_only=true"])
+    assert child.config["train"]["weight_decay_matrices_only"] is True
+    seen = first_update(monkeypatch)
+    assert run(child).status == "finished"
+    first = seen["optimizer"]
+    assert [(g["lr"], g["weight_decay"]) for g in first["param_groups"]] == [(TRAIN["learning_rate"], 0.01),
+                                                                            (TRAIN["learning_rate"], 0.0)]
+    model = build_policy_model(child.config, plan_env(child.config["env"], pool_seed=1).dims)
+    dims = [p.ndim for p in model.parameters()]
+    order = [i for i, d in enumerate(dims) if d >= 2] + [i for i, d in enumerate(dims) if d < 2]
+    assert [len(g["params"]) for g in first["param_groups"]] == [sum(d >= 2 for d in dims), sum(d < 2 for d in dims)]
+    assert len(first["state"]) == len(parent["optimizer"]["state"]) == len(dims)
+    for index, position in enumerate(order):  # the fork's entry of a parameter is the parent's
+        mine, theirs = first["state"][index], parent["optimizer"]["state"][position]
+        assert mine.keys() == theirs.keys() and all(
+            torch.equal(torch.as_tensor(mine[k]), torch.as_tensor(theirs[k])) for k in mine)
+        assert tuple(mine["exp_avg"].shape) == tuple(list(model.parameters())[position].shape)
+    final = torch.load(load_experiment("az/t+decay").path / "trainer_state.pt", weights_only=False)
+    assert final["epoch"] == 2 and [g["weight_decay"] for g in final["optimizer"]["param_groups"]] == [0.01, 0.0]
+
+
+def test_a_run_with_the_decay_key_resumes_from_its_own_two_group_state(monkeypatch):
+    """A resume of a run with the key restores its two-group optimizer as it was saved, bit for
+    bit, and goes on."""
+    v = variant("on", iterations=2, weight_decay_matrices_only=True)
+    real = RunWriter.should_stop
+
+    def stop_each_iteration(self):
+        if len(canon.read_jsonl(self.path / "metrics.jsonl")) >= self.launch + 1:
+            self.stop_reason = "interrupted"
+            return True
+        return real(self)
+
+    monkeypatch.setattr(RunWriter, "should_stop", stop_each_iteration)
+    assert run(v).status == "interrupted"
+    path = load_experiment("az/on").path
+    saved = torch.load(path / "trainer_state.pt", weights_only=False)["optimizer"]
+    assert len(saved["param_groups"]) == 2 and saved["state"]
+    seen = first_update(monkeypatch)
+    assert run(v).status == "finished"
+    assert same_optimizer(seen["optimizer"], saved)
+    assert torch.load(path / "trainer_state.pt", weights_only=False)["epoch"] == 2
+
+
+def test_a_fork_may_play_a_larger_map_pool_and_its_resumes_keep_it(monkeypatch):
+    """The parent's state names the parent's pool. A fork that sets its scenarios starts from that
+    state on its own pool (map j keeps its seed, so a larger pool holds the parent's boards), and
+    stores the pool at its first commit: a later launch on yet another pool is refused."""
+    import catanrl.train.alphazero as az
+    from catanrl.seeding import derive_seed
+
+    assert run(variant(iterations=1)).status == "finished"
+    parent = load_experiment("az/t")
+    child = runs.fork("az/t", as_="t+maps", overrides=[
+        "train.iterations=3", "env.scenarios=[{game: base-2p, maps: 8, turn_limit: 8}]"])
+    real = RunWriter.should_stop
+
+    def stop_after_one(self):
+        if len(canon.read_jsonl(self.path / "metrics.jsonl")) >= 1:
+            self.stop_reason = "interrupted"
+            return True
+        return real(self)
+
+    monkeypatch.setattr(RunWriter, "should_stop", stop_after_one)
+    assert run(child).status == "interrupted"
+    forked = load_experiment("az/t+maps")
+    pools = [plan_env(v.config["env"], pool_seed=derive_seed(3, "map_pool")).pool for v in (parent, forked)]
+    assert pools[1]["scenarios"][0]["maps"][:4] == pools[0]["scenarios"][0]["maps"]
+    assert [m["map_pool"] for m in parent.metrics()] == [pools[0]["hash"]]
+    assert [m["map_pool"] for m in forked.metrics()] == [pools[1]["hash"]] and pools[0]["hash"] != pools[1]["hash"]
+    state = torch.load(forked.path / "trainer_state.pt", weights_only=False)
+    assert state["map_pool"] == pools[1]["hash"] and not az.parents_state(child.config, state)
+    with RunWriter.open(child, argv=["test"]) as writer, pytest.raises(RuntimeError, match="map pool"):
+        train_alphazero(SimpleNamespace(config={**child.config, "env": parent.config["env"]}), writer)
+
+
+def test_a_resume_keeps_its_optimizer_and_takes_a_changed_learning_rate(monkeypatch):
+    """A resume under the run's own config restores the optimizer as it was saved, bit for bit.
+    The launch paths refuse a resume under another config (check_stored); handed one all the
+    same, the trainer learns at that config's rate."""
+    v = variant(iterations=3)
+    real = RunWriter.should_stop
+
+    def stop_each_iteration(self):
+        if len(canon.read_jsonl(self.path / "metrics.jsonl")) >= self.launch + 1:
+            self.stop_reason = "interrupted"
+            return True
+        return real(self)
+
+    monkeypatch.setattr(RunWriter, "should_stop", stop_each_iteration)
+    assert run(v).status == "interrupted"
+    path = load_experiment("az/t").path
+    saved = torch.load(path / "trainer_state.pt", weights_only=False)["optimizer"]
+    seen = first_update(monkeypatch)
+    assert run(v).status == "interrupted"
+    assert same_optimizer(seen["optimizer"], saved) and saved["state"]
+    seen.clear()
+    saved = torch.load(path / "trainer_state.pt", weights_only=False)["optimizer"]
+    slower = {**v.config, "train": {**v.config["train"], "learning_rate": 1e-5}}
+    with RunWriter.open(v, argv=["test"]) as writer:
+        train_alphazero(SimpleNamespace(config=slower), writer)
+    assert writer.status == "finished"
+    assert [g["lr"] for g in seen["optimizer"]["param_groups"]] == [1e-5]
+    assert same_optimizer(seen["optimizer"], saved, but=("lr",))
+    assert [m["learning_rate"] for m in load_experiment("az/t").metrics()] == [TRAIN["learning_rate"]] * 2 + [1e-5]
+
+
 @pytest.mark.train
 def test_self_play_and_learning_are_deterministic():
     shas = []
@@ -270,6 +658,113 @@ def test_record_fast_false_stores_only_the_full_searches():
     assert 0 < replay.size and replay.added + len(waiting) == stats["full"] < play.decisions  # every move counts
     assert play.games > 0 and replay.has_policy[: replay.size].all() and all(r.policy is not None for r in waiting)
     assert np.allclose(replay.policy[: replay.size].astype(np.float32).sum(1), 1.0, atol=2e-3)
+
+
+def recorded(play, replay) -> tuple[int, int]:
+    """The decisions stored so far, in the replay or waiting for their game's end: with a policy
+    target, and without."""
+    waiting = [r for rows in play.pending for r in rows]
+    full = sum(r.policy is not None for r in waiting) + (int(replay.has_policy[: replay.size].sum()) if replay.size else 0)
+    return full, replay.added + len(waiting) - full
+
+
+@pytest.mark.parametrize("record_fast", [True, False])
+def test_record_fast_prob_at_one_draws_nothing(record_fast):
+    play, replay, _ = selfplay(full_search_prob=0.5, record_fast=record_fast, record_fast_prob=1.0)
+    stats = {"leaves": 0.0, "full": 0.0, "depth": 0.0, "max_depth": 0.0}
+    rng, twin = np.random.default_rng(0), np.random.default_rng(0)
+    for step in range(40):
+        twin.random(int(play.buffers["acting"].sum()))  # the full-search draws, the step's only ones
+        play.step(0, step, rng, replay, stats)
+    assert rng.random() == twin.random()
+    fast = play.decisions - stats["full"] if record_fast else 0  # every fast search, or none
+    assert recorded(play, replay) == (stats["full"], fast) and stats["recorded_fast"] == fast
+    assert 0 < stats["full"] < play.decisions
+
+
+def test_record_fast_prob_stores_that_share_of_the_fast_searches():
+    """Each fast-searched move is stored with probability record_fast_prob, by a second draw per
+    acting row from the step's generator; the full searches all are, as before."""
+    play, replay, _ = selfplay(full_search_prob=0.5, record_fast_prob=0.25)
+    stats = {"leaves": 0.0, "full": 0.0, "depth": 0.0, "max_depth": 0.0}
+    rng, twin = np.random.default_rng(0), np.random.default_rng(0)
+    want = np.zeros(2, np.int64)
+    for step in range(150):
+        acting = int(play.buffers["acting"].sum())
+        full, kept = twin.random(acting) < 0.5, twin.random(acting) < 0.25
+        want += (full.sum(), (kept & ~full).sum())
+        play.step(0, step, rng, replay, stats)
+        assert recorded(play, replay) == tuple(want)
+    assert rng.random() == twin.random()
+    assert (stats["full"], stats["recorded_fast"]) == tuple(want) and play.games > 0
+    fast = play.decisions - stats["full"]
+    assert fast > 200 and 0.17 < stats["recorded_fast"] / fast < 0.33  # 0.25 +- 3 sd of 200 draws
+    has = replay.has_policy[: replay.size]
+    assert has.any() and not has.all() and not replay.policy[: replay.size][~has].any()  # value-only rows, as ever
+
+
+def test_record_fast_prob_is_optional_hashed_and_checked():
+    """Absent from ALPHAZERO_KEYS and alphazero.yaml, so configs without it hash as before it
+    existed (az-2p-kata's pinned hash); in (0, 1], and below 1 only with record_fast: true."""
+    assert "record_fast_prob" not in ALPHAZERO_KEYS and ALPHAZERO_OPTIONAL["record_fast_prob"] == 1.0
+    assert "record_fast_prob" not in check_train(ALPHAZERO_KEYS)
+    assert check_train({**TRAIN, "record_fast_prob": 0.25})["record_fast_prob"] == 0.25
+    for bad in (0.0, -0.5, 1.5, True, "0.25", None):
+        with pytest.raises(ValueError, match=r"record_fast_prob is .* in \(0, 1\]"):
+            check_train({**TRAIN, "record_fast_prob": bad})
+    with pytest.raises(ValueError, match="record_fast: false stores none"):
+        check_train({**TRAIN, "record_fast": False, "record_fast_prob": 0.25})
+    assert check_train({**TRAIN, "record_fast": False, "record_fast_prob": 1.0})["record_fast"] is False
+    plain = variant("plain")
+    assert "record_fast_prob" not in plain.config["train"]
+    for unset in ({"record_fast_prob": 1.0}, {"record_fast_prob": 1}, {"record_fast_prob": None},
+                  {"record_fast": True, "record_fast_prob": 1.0}):
+        same = variant("plain", **unset)
+        assert same.config_hash == plain.config_hash and same.config["train"] == plain.config["train"]
+    assert variant("plain", record_fast=False, record_fast_prob=1.0).config["train"]["record_fast"] is False
+    thinned = variant("plain", record_fast_prob=0.25)
+    assert thinned.config["train"]["record_fast_prob"] == 0.25 and thinned.config_hash != plain.config_hash
+    for bad, match in (({"record_fast_prob": 0.0}, r"in \(0, 1\]"), ({"record_fast_prob": 1.01}, r"in \(0, 1\]"),
+                       ({"record_fast_prob": "0.25"}, r"in \(0, 1\]"),
+                       ({"record_fast": False, "record_fast_prob": 0.25}, "record_fast: false stores none"),
+                       ({"record_fast_probs": 0.25}, "record_fast_prob")):
+        with pytest.raises(ConfigError, match=match):
+            variant(**bad)
+    assert load_plan("az-2p-kata").variants[0].config_hash == "2e3b1866f7a37e4a"
+
+
+@pytest.mark.train
+def test_a_run_that_thins_its_fast_rows_logs_them_and_resumes(monkeypatch):
+    """record_fast_prob in a run: the rows it logs are the rows it stores, the learner's share of
+    policy rows rises with it, and a stopped run goes on with the draws of the uninterrupted one
+    (they come from the iteration's generator; the games under way at the stop are lost as ever)."""
+    run(variant("whole", iterations=3, record_fast_prob=0.25))
+    real = RunWriter.should_stop
+
+    def stop_each_iteration(self):
+        if len(canon.read_jsonl(self.path / "metrics.jsonl")) >= self.launch + 1:
+            self.stop_reason = "interrupted"
+            return True
+        return real(self)
+
+    monkeypatch.setattr(RunWriter, "should_stop", stop_each_iteration)
+    for name in ("cut", "again"):
+        statuses = [run(variant(name, iterations=3, record_fast_prob=0.25)).status for _ in range(3)]
+        assert statuses == ["interrupted", "interrupted", "finished"]
+    whole, cut, again = (load_experiment(f"az/{name}") for name in ("whole", "cut", "again"))
+    shas = [[c.weights_sha256 for c in r.checkpoints()] for r in (whole, cut, again)]
+    assert shas[1] == shas[2] and shas[0][:2] == shas[1][:2]  # a resume is reproducible
+    keys = ("selfplay/recorded_full", "selfplay/recorded_fast")
+    counts = [[tuple(m[k] for k in keys) for m in r.metrics()] for r in (whole, cut, again)]
+    assert counts[0] == counts[1] == counts[2] and [m["launch"] for m in cut.metrics()] == [0, 1, 2]
+    full, fast = np.array(counts[0]).sum(0)
+    decisions = whole.metrics()[-1]["decisions"]
+    assert 0.1 < fast / (decisions - full) < 0.4 and fast > 0
+    state = torch.load(whole.path / "trainer_state.pt", weights_only=False)["replay"]
+    assert state["added"] <= full + fast and int(state["has_policy"][: state["size"]].sum()) <= full
+    assert all(0.6 < m["train/policy_rows"] <= 1.0 for m in whole.metrics())  # about 0.5 / (0.5 + 0.5 * 0.25)
+    run(variant("all", iterations=1))
+    assert load_experiment("az/all").metrics()[0]["train/policy_rows"] < 0.75  # about 0.5 with every fast row
 
 
 @pytest.mark.train
@@ -422,10 +917,11 @@ def test_monitors_are_logging_only(target):
     assert torch.equal(a["rng"]["torch"], b["rng"]["torch"]) and a["rng"]["python"] == b["rng"]["python"]
     assert [c.weights_sha256 for c in on.checkpoints()] == [c.weights_sha256 for c in off.checkpoints()]
     added = ("oos/", "search/overrule", "search/target_entropy", "search/net_entropy", "search/kl_target_net",
-             "target/", "drift/", "throughput/", "selfplay/decisions_per_s", "selfplay/leaves_per_s",
+             "target/", "drift/", "units/", "throughput/", "selfplay/decisions_per_s", "selfplay/leaves_per_s",
              "selfplay/games_per_hour")
     for x, y in zip(on.metrics(), off.metrics(), strict=True):
         assert "train/policy_loss" in x and "drift/kl_init" in x and "search/overrule" in x
+        assert "units/dead_policy" in x  # every checkpoint (here every iteration): catanrl.train.revive
         assert ("target/entropy" in x) == ("target/kl_net" in x) == bool(target)
         assert ("target/pruned" in x) == (target.get("policy_target") == "pruned")
         assert {k: v for k, v in x.items() if not k.startswith(added)} == {
@@ -628,7 +1124,7 @@ def test_check_train_refuses_targets_it_cannot_build():
         pruned = {**ALPHAZERO_KEYS, "policy_target": "pruned", "root": "puct", "dets": dets}
         assert check_train(pruned)["policy_target"] == "pruned"
     assert check_train({**ALPHAZERO_KEYS, "kernels": "fused16"})["kernels"] == "fused16"
-    for bad, match in (({"policy_target": "visits"}, "engine, gumbel or pruned"),
+    for bad, match in (({"policy_target": "visits"}, "engine, gumbel, pruned or pruned_keep_better"),
                        ({"policy_target": "gumbel", "root": "puct"}, "Gumbel root's improved policy; a PUCT"),
                        ({"policy_target": "pruned"}, "PUCT root's visits"),  # the default root is gumbel
                        ({"policy_target": "pruned", "root": "puct", "dets": 2}, "dets 0 or 1"),
@@ -853,6 +1349,107 @@ def test_pruned_visits_at_the_edges():
     # several root worlds each ran their own PUCT: refused
     with pytest.raises(ValueError, match="one root world"):
         pruned_visits(np.stack([logits, logits]), legal, n, values, c_puct=0.75)
+
+
+def test_keep_better_never_cuts_an_action_valued_at_least_as_the_most_visited_one():
+    """The case of the 2026-12-01 audit (1.1). Action A: prior 0.99, Q 0.50, 900 visits. Action B:
+    prior 0.0005, Q 0.52, 400 visits: a move the search found better than the network's
+    favourite. The bar S is A's PUCT score, above A's Q by A's exploration term, so B's Q lies
+    between the two: under ``pruned`` B is cut to the visits its tiny prior earns, here none;
+    with ``keep_better`` (policy_target: pruned_keep_better) B keeps all 400."""
+    c = 0.75
+    weights = {0: 0.99, 1: 0.0005, 2: 0.0095}
+    visits, q = {0: 900, 1: 400}, {0: 0.50, 1: 0.52}
+    logits, legal, n, values, prior = hand_root(weights, visits, q)
+    assert prior[0] == pytest.approx(0.99) and prior[1] == pytest.approx(0.0005)
+    bar = q[0] + c * prior[0] * np.sqrt(1301.0) / 901.0
+    assert q[0] < q[1] < bar
+    old = pruned_visits(logits, legal, n, values, c_puct=c)
+    assert old.tolist() == [900, 0, 0, 0, 0, 0, 0, 0, 0]  # the defect, as documentation: B is gone
+    assert np.array_equal(old, pruned_visits(logits, legal, n, values, c_puct=c, keep_better=False))
+    new = pruned_visits(logits, legal, n, values, c_puct=c, keep_better=True)
+    assert new.tolist() == [900, 400, 0, 0, 0, 0, 0, 0, 0]
+    # an action whose Q equals the most visited one's is kept too; one just below is cut as before
+    logits, legal, n, values, _ = hand_root(weights, {0: 900, 1: 400, 2: 50}, {0: 0.50, 1: 0.50, 2: 0.4999})
+    assert pruned_visits(logits, legal, n, values, c_puct=c).tolist()[:3] == [900, 0, 8]
+    assert pruned_visits(logits, legal, n, values, c_puct=c, keep_better=True).tolist()[:3] == [900, 400, 8]
+
+
+def test_keep_better_is_the_old_rule_when_no_other_action_is_valued_as_high():
+    """With every other action's Q below the most visited one's (unvisited ones have none), the
+    two rules give the same visits to the bit: on the hand-made roots above and on random ones."""
+    c = 0.75
+    hand = [({0: 0.88, 1: 1e-12, 2: 0.08, 4: 0.015, 5: 0.01, 7: 0.01, 8: 0.005},
+             {0: 500, 1: 55, 2: 30, 4: 9, 5: 5, 7: 1}, {0: 0.60, 1: 0.40, 2: 0.58, 4: 0.55, 5: 0.50, 7: 0.50}),
+            ({1: 0.3, 3: 0.7, 6: 1e-9}, {6: 40}, {6: 0.2}),
+            ({1: 0.3, 3: 0.7, 6: 1e-9}, {1: 20, 3: 70, 6: 10}, {1: 0.4, 3: 0.5, 6: 0.45})]
+    for weights, visits, q in hand:
+        logits, legal, n, values, _ = hand_root(weights, visits, q)
+        old = pruned_visits(logits, legal, n, values, c_puct=c)
+        assert np.array_equal(old, pruned_visits(logits, legal, n, values, c_puct=c, keep_better=True))
+    assert old.tolist() != n.tolist()  # and the old rule did cut something
+    rng = np.random.default_rng(0)
+    cuts = 0
+    for _ in range(200):
+        size = 12
+        legal = rng.random(size) < 0.7
+        legal[:2] = True
+        logits = rng.normal(0.0, 3.0, size)
+        n = np.where(legal & (rng.random(size) < 0.8), rng.integers(1, 200, size), 0).astype(np.uint32)
+        n[0] = 500  # the most visited, with the highest Q
+        values = np.where(n > 0, rng.uniform(0.0, 0.69, size), np.nan)
+        values[0] = 0.7
+        old = pruned_visits(logits, legal, n, values, c_puct=c)
+        assert np.array_equal(old, pruned_visits(logits, legal, n, values, c_puct=c, keep_better=True))
+        cuts += int(old.sum() < n[legal].sum())
+    assert cuts > 100
+    # no visit at all, and no legal action: zeros under either rule
+    assert not pruned_visits(logits, legal, np.zeros(size, np.uint32), np.full(size, np.nan), c_puct=c,
+                             keep_better=True).any()
+
+
+def test_pruned_keep_better_is_a_policy_target_and_moves_no_other_configs_hash(monkeypatch):
+    """policy_target: pruned_keep_better resolves and is checked like pruned (a PUCT root, one
+    root world); a config that does not name it hashes as before; self-play under it hands
+    pruned_visits keep_better and under pruned does not."""
+    from catanrl.config import ConfigError, load_plan
+
+    assert load_plan("az-2p-kata").variants[0].config_hash == "2e3b1866f7a37e4a"  # a pruned config, as it was
+    pruned, better = variant("a", policy_target="pruned", root="puct"), variant("a", policy_target="pruned_keep_better",
+                                                                               root="puct")
+    assert better.config["train"]["policy_target"] == "pruned_keep_better"
+    assert better.config_hash != pruned.config_hash
+    assert {k: v for k, v in better.config["train"].items() if k != "policy_target"} == {
+        k: v for k, v in pruned.config["train"].items() if k != "policy_target"}
+    with pytest.raises(ConfigError, match="PUCT root's visits"):
+        variant("a", policy_target="pruned_keep_better")  # the default root is gumbel
+    with pytest.raises(ConfigError, match="dets 0 or 1"):
+        variant("a", policy_target="pruned_keep_better", root="puct", dets=2)
+    train = {**ALPHAZERO_KEYS, "policy_target": "pruned_keep_better", "root": "puct"}
+    assert check_train(train)["policy_target"] == "pruned_keep_better"
+    with pytest.raises(ValueError, match="PUCT root's visits"):
+        check_train({**train, "root": "gumbel"})
+    with pytest.raises(ValueError, match="dets 0 or 1"):
+        check_train({**train, "dets": 2})
+
+    import catanrl.train.alphazero as az
+
+    real, flags = az.pruned_visits, []
+
+    def spy(*args, **kwargs):
+        flags.append(kwargs.get("keep_better", False))
+        kept = real(*args, **kwargs)
+        assert np.all(kept >= real(*args, **{**kwargs, "keep_better": False}))  # it only ever keeps more
+        return kept
+
+    monkeypatch.setattr(az, "pruned_visits", spy)
+    for name, expected in (("pruned", False), ("pruned_keep_better", True)):
+        flags.clear()
+        play, replay, _ = selfplay(policy_target=name, root="puct", sims=16, fast_sims=4, full_search_prob=1.0)
+        rng, stats = np.random.default_rng(1), {"leaves": 0.0, "full": 0.0, "depth": 0.0, "max_depth": 0.0}
+        for step in range(4):
+            play.step(0, step, rng, replay, stats)
+        assert flags and all(flag is expected for flag in flags)
 
 
 class Sharp(BatchEvaluator):
@@ -1189,3 +1786,368 @@ def test_a_reuse_run_drops_its_trees_before_learning_and_logs_them(monkeypatch):
     off = load_experiment("az/off")
     assert not any(k in m for m in off.metrics() for k in ("selfplay/reused", "selfplay/carried_full"))
     assert off.checkpoints()[-1].weights_sha256 != shas[0][-1] and off.config_hash != load_experiment("az/a").config_hash
+
+
+# ---------------------------------------------------------------- root exploration (train.forced_playouts,
+# train.root_policy_temperature)
+
+EXPLORE = {"forced_playouts": 2.0, "root_policy_temperature": 1.25}
+UNSET = {"forced_playouts": 0.0, "root_policy_temperature": 1.0}
+
+
+def test_root_exploration_is_optional_hashed_and_refused_where_it_cannot_work():
+    """Absent from ALPHAZERO_KEYS and alphazero.yaml, so configs without the two keys hash as before
+    they existed (az-2p-kata's pinned hash); finite numbers, set only on PUCT roots."""
+    assert TRAIN_OPTIONAL["alphazero"] == ALPHAZERO_OPTIONAL and UNSET.items() <= ALPHAZERO_OPTIONAL.items()
+    assert not set(UNSET) & set(ALPHAZERO_KEYS) and not set(UNSET) & set(check_train(ALPHAZERO_KEYS))
+    puct = {**ALPHAZERO_KEYS, "root": "puct"}
+    assert EXPLORE.items() <= check_train({**puct, **EXPLORE}).items()
+    assert check_train({**puct, "forced_playouts": 2})["forced_playouts"] == 2
+    assert check_train({**ALPHAZERO_KEYS, **UNSET})["root"] == "gumbel"  # unset, spelled out
+    for bad, match in (({"forced_playouts": -0.5}, "non-negative"), ({"forced_playouts": float("inf")}, "finite"),
+                       ({"forced_playouts": float("nan")}, "finite"), ({"forced_playouts": True}, "number"),
+                       ({"forced_playouts": "2"}, "number"), ({"root_policy_temperature": 0.0}, "positive"),
+                       ({"root_policy_temperature": -1.0}, "positive"), ({"root_policy_temperature": None}, "number"),
+                       ({"root_policy_temperature": float("inf")}, "finite"),
+                       ({"root": "gumbel", "forced_playouts": 2.0}, "root: puct"),
+                       ({"root": "gumbel", "root_policy_temperature": 1.25}, "root: puct")):
+        with pytest.raises(ValueError, match=match):
+            check_train({**puct, **bad})
+    plain = variant("plain", root="puct")
+    assert not set(UNSET) & set(plain.config["train"])
+    unset = variant("plain", root="puct", forced_playouts=0, root_policy_temperature=1.0)
+    assert unset.config_hash == plain.config_hash and unset.config["train"] == plain.config["train"]
+    forced = variant("plain", root="puct", forced_playouts=2)
+    assert forced.config["train"]["forced_playouts"] == 2.0 and "root_policy_temperature" not in forced.config["train"]
+    assert isinstance(forced.config["train"]["forced_playouts"], float)
+    assert forced.config_hash == variant("plain", root="puct", forced_playouts=2.0).config_hash
+    both = variant("plain", root="puct", **EXPLORE)
+    assert EXPLORE.items() <= both.config["train"].items()
+    assert len({plain.config_hash, forced.config_hash, both.config_hash}) == 3
+    for bad, match in (({"forced_playouts": 2.0}, "root: puct"), ({"root_policy_temperature": 1.25}, "root: puct"),
+                       ({"root": "puct", "forced_playouts": -1}, "non-negative"),
+                       ({"root": "puct", "forced_playouts": float("nan")}, "finite"),
+                       ({"root": "puct", "root_policy_temperature": 0}, "positive"),
+                       ({"root": "puct", "root_policy_temperature": "hot"}, "number"),
+                       ({"root": "puct", "forced_playout": 2.0}, "forced_playouts")):
+        with pytest.raises(ConfigError, match=match):
+            variant(**bad)
+    kata = load_plan("az-2p-kata").variants[0]
+    assert kata.config_hash == "2e3b1866f7a37e4a" and not set(UNSET) & set(kata.config["train"])
+
+
+# ---------------------------------------------------------------- collisions (train.collision_retries,
+# train.exclude_inflight)
+
+COLLIDE = {"collision_retries": 8, "exclude_inflight": True}
+COLLIDE_UNSET = {"collision_retries": 0, "exclude_inflight": False}
+
+
+def test_collision_options_are_optional_hashed_and_checked():
+    """Absent from ALPHAZERO_KEYS and alphazero.yaml, so configs without the two keys hash as before
+    they existed (az-2p-kata's pinned hash); a non-negative integer and a bool, for either root."""
+    assert COLLIDE_UNSET.items() <= ALPHAZERO_OPTIONAL.items() and COLLIDE_UNSET.items() <= TRAIN_OPTIONAL["alphazero"].items()
+    assert not set(COLLIDE_UNSET) & set(ALPHAZERO_KEYS) and not set(COLLIDE_UNSET) & set(check_train(ALPHAZERO_KEYS))
+    assert COLLIDE.items() <= check_train({**ALPHAZERO_KEYS, **COLLIDE}).items()  # a Gumbel root too
+    assert check_train({**ALPHAZERO_KEYS, **COLLIDE_UNSET})["root"] == "gumbel"  # unset, spelled out
+    for bad, match in (({"collision_retries": -1}, "non-negative"), ({"collision_retries": 2.0}, "integer"),
+                       ({"collision_retries": True}, "integer"), ({"collision_retries": "8"}, "integer"),
+                       ({"exclude_inflight": 1}, "true or false"), ({"exclude_inflight": None}, "true or false")):
+        with pytest.raises(ValueError, match=match):
+            check_train({**ALPHAZERO_KEYS, **bad})
+    plain = variant("plain")
+    assert not set(COLLIDE_UNSET) & set(plain.config["train"])
+    unset = variant("plain", **COLLIDE_UNSET)
+    assert unset.config_hash == plain.config_hash and unset.config["train"] == plain.config["train"]
+    retries = variant("plain", collision_retries=8)
+    assert retries.config["train"]["collision_retries"] == 8 and "exclude_inflight" not in retries.config["train"]
+    both = variant("plain", **COLLIDE)
+    assert COLLIDE.items() <= both.config["train"].items()
+    assert len({plain.config_hash, retries.config_hash, both.config_hash,
+                variant("plain", collision_retries=4).config_hash}) == 4
+    for bad, match in (({"collision_retries": -1}, "non-negative"), ({"collision_retries": 1.5}, "integer"),
+                       ({"collision_retries": True}, "integer"), ({"exclude_inflight": "yes"}, "bool"),
+                       ({"collision_retry": 8}, "collision_retries")):
+        with pytest.raises(ConfigError, match=match):
+            variant(**bad)
+    kata = load_plan("az-2p-kata").variants[0]
+    assert kata.config_hash == "2e3b1866f7a37e4a" and not set(COLLIDE_UNSET) & set(kata.config["train"])
+
+
+@pytest.mark.parametrize("reuse", [False, True])
+def test_collision_options_reach_every_pool_and_keep_the_budgets(reuse):
+    """Unset, no pool has the options (the engine's defaults: the search as it was). Set, every
+    pool has them, the fast searches' too, and self-play runs: each search still makes exactly its
+    simulations (a re-rooted one tops its root up), with descents that collided on the way and
+    nothing left in flight."""
+    common = {"root": "puct", "sims": 96, "fast_sims": 24, "pending": 16, "fast_pending": 4, "full_search_prob": 0.5,
+              "forced_playouts": 2.0, **({"reuse": True} if reuse else {})}
+    plain = selfplay(**common)[0]
+    assert all({key: getattr(pool.config, key) for key in COLLIDE_UNSET} == COLLIDE_UNSET for pool in plain.pools)
+    torch.manual_seed(0)
+    play, replay, _ = selfplay(**common, **COLLIDE)
+    assert all({key: getattr(pool.config, key) for key in COLLIDE} == COLLIDE for pool in play.pools)
+    watched, seen = watch(play), []
+    for pool in watched:
+        def select(sid, temperature, pool=pool):
+            stats = pool.pool.stats(sid)
+            seen.append((int(pool.pool.visits(sid).sum()), int(stats.simulations), int(stats.collisions),
+                         int(stats.in_flight)))
+            return pool.pool.select(sid, temperature)
+        pool.select = select
+    rng, stats = np.random.default_rng(0), {"leaves": 0.0, "full": 0.0, "depth": 0.0, "max_depth": 0.0}
+    for step in range(6):
+        play.step(0, step, rng, replay, stats)
+    visits, simulations, collisions, in_flight = (np.array(column) for column in zip(*seen))
+    assert len(seen) >= 16 and (simulations <= visits).all() and (simulations == visits).any()
+    if reuse:  # a root topped up to its cap, or played from as it is with more
+        assert (visits >= 24).all() and ((visits == 96) | (visits == 24) | (simulations == 0)).all()
+    else:  # every tree starts empty
+        assert set(visits.tolist()) == {96, 24} and (simulations == visits).all()
+    assert collisions.sum() > 0 and not in_flight.any()
+
+
+class Peaked(BatchEvaluator):
+    """The network with its policy logits scaled up, far less than Sharp's: a prior under which PUCT
+    alone leaves the root actions it visits well short of the visits forced playouts ask for, and
+    some root actions unvisited."""
+
+    def __call__(self, observations: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        logits, values = super().__call__(observations)
+        return logits * np.float32(100.0), values
+
+
+class Watched:
+    """One of SelfPlay's pools that notes every search's root as its move is selected, by search
+    id: the priors the root selected by, the network's, and its visits."""
+
+    def __init__(self, pool: cpp.SearchPool) -> None:
+        self.pool = pool
+        self.roots: dict[int, tuple[np.ndarray, np.ndarray, np.ndarray]] = {}
+
+    def __getattr__(self, name: str):
+        return getattr(self.pool, name)
+
+    def __len__(self) -> int:
+        return len(self.pool)
+
+    def select(self, sid: int, temperature: float) -> int:
+        self.roots[sid] = (self.pool.root_search_priors(sid)[0], self.pool.root_priors(sid)[0],
+                           np.asarray(self.pool.visits(sid), np.float64))
+        return self.pool.select(sid, temperature)
+
+
+def watch(play: SelfPlay) -> list[Watched]:
+    """``play`` (one search group) searching through :class:`Watched` pools."""
+    watched = [Watched(pool) for pool in play.pools]
+    play.groups, play.pools = [watched], watched
+    return watched
+
+
+def tempered(prior: np.ndarray, temperature: float) -> np.ndarray:
+    """``prior ** (1 / temperature)``, renormalized: the engine's root policy temperature."""
+    powered = prior.astype(np.float64) ** (1.0 / temperature)
+    return powered / powered.sum()
+
+
+def forced_short(priors: np.ndarray, visits: np.ndarray, k: float) -> float:
+    """The visits that a root's visited actions are short of ``ceil(sqrt(k * prior * N))`` after its
+    N simulations. Forced playouts (k) are owed to a visited action only: an unvisited one counts
+    for nothing here."""
+    wanted = np.ceil(np.sqrt(k * priors.astype(np.float64) * visits.sum()))
+    return float(np.maximum(wanted - visits, 0.0)[visits > 0].sum())
+
+
+@pytest.mark.parametrize("reuse", [False, True])
+def test_root_exploration_shapes_the_full_searches_only(reuse, monkeypatch):
+    """Self-play on a peaked prior without Dirichlet noise, full and fast searches at one budget,
+    with the two pools and with reuse's one (the trees kept). With both keys set a full search's
+    root selects by the network's priors at the temperature, a re-rooted root as a new one (from
+    the network's priors again, so nothing compounds), and the actions it visited are, on average
+    (over the new roots, and over all), less than a visit short of the counts forced playouts ask
+    for (:func:`forced_short`), while some full roots keep actions with a prior and no visit:
+    forced playouts open none. A fast search's root selects by the network's priors as they are,
+    and its visited actions are on average more than five visits short. With the keys unset no
+    pool and no search has them."""
+    import catanrl.train.alphazero as az
+
+    monkeypatch.setattr(az, "BatchEvaluator", Peaked)
+    common = {"root": "puct", "sims": 96, "fast_sims": 96, "pending": 8, "fast_pending": 8, "full_search_prob": 0.5,
+              "dirichlet_noise": False, "temperature_moves": 6, **({"reuse": True} if reuse else {})}
+    plain = selfplay(**common)[0]
+    assert all({key: getattr(pool.config, key) for key in UNSET} == UNSET for pool in plain.pools)
+    assert [{key: options[key] for key in UNSET} for options in plain.options] == [UNSET, UNSET]
+    torch.manual_seed(0)
+    play, replay, _ = selfplay(**common, **EXPLORE)
+    assert {key: getattr(play.full_pool.config, key) for key in UNSET} == EXPLORE
+    if reuse:  # one pool: the full searches' settings in its config, each search with its own
+        assert [{key: options[key] for key in UNSET} for options in play.options] == [EXPLORE, UNSET]
+    else:
+        assert repr(play.fast_pool.config) == repr(plain.fast_pool.config)
+    watched, started, search = watch(play), {}, play._search
+
+    def tracked(pool, env, full, seed, stats):  # reuse: what each search began with
+        sid = search(pool, env, full, seed, stats)
+        started[sid] = (full, int(pool.visits(sid).sum()))
+        return sid
+
+    play._search = tracked
+    rng, stats = np.random.default_rng(1), {"leaves": 0.0, "full": 0.0, "depth": 0.0, "max_depth": 0.0}
+    rows = []  # (full, carried visits, the priors in use are not the network's, visits short, unvisited actions)
+    for step in range(20):
+        started.clear()
+        for pool in watched:
+            pool.roots.clear()
+        play.step(0, step, rng, replay, stats)
+        for k, pool in enumerate(watched):
+            for sid, (used, network, visits) in pool.roots.items():
+                full, carried = started[sid] if reuse else (k == 0, 0)
+                if full:
+                    assert np.allclose(used, tempered(network, 1.25), atol=1e-6)
+                else:
+                    assert np.array_equal(used, network)
+                rows.append((full, carried, not np.array_equal(used, network), forced_short(used, visits, 2.0),
+                             ((used > 0) & (visits == 0)).sum()))
+    full, carried, moved, short, unvisited = np.array(rows, dtype=np.float64).T
+    new = (full == 1) & (carried == 0)
+    assert play.games > 5 and (full == 0).sum() > 30 and (full == 1).sum() > 25 and moved[full == 1].sum() > 25
+    assert new.sum() > 5 and short[new].mean() < 1.0 and short[full == 1].mean() < 1.0
+    assert short[full == 0].mean() > 5.0 and (unvisited[full == 1] > 0).sum() > 2
+    assert ((full == 1) & (carried > 0)).sum() > (10 if reuse else -1)  # re-rooted full searches
+
+
+def test_root_exploration_under_reuse_is_the_two_pools(monkeypatch):
+    """With both keys set (and Dirichlet noise) a new search under reuse, the keys its own options,
+    is the search of the two pools, the keys the full pool's config: with the trees dropped before
+    every step the same seeds play the same moves and file the same rows and targets. They are not
+    the targets of the keys unset."""
+    import catanrl.train.alphazero as az
+
+    monkeypatch.setattr(az, "BatchEvaluator", Peaked)
+    common = {"root": "puct", "sims": 32, "fast_sims": 8, "pending": 4, "fast_pending": 2, "full_search_prob": 0.5,
+              "temperature_moves": 6}
+    boards, replays = {}, {}
+    for name, extra in (("pools", EXPLORE), ("reuse", {**EXPLORE, "reuse": True}), ("unset", {})):
+        torch.manual_seed(0)  # the same weights
+        play, replay, _ = selfplay(**common, **extra)
+        rng, stats = np.random.default_rng(1), {"leaves": 0.0, "full": 0.0, "depth": 0.0, "max_depth": 0.0}
+        boards[name] = []
+        for step in range(16):
+            play.drop_trees()
+            play.step(0, step, rng, replay, stats)
+            boards[name].append(play.buffers["observations"].copy())
+        assert stats.get("reused", 0.0) == 0.0
+        replays[name] = replay
+    for a, b in zip(boards["pools"], boards["reuse"], strict=True):
+        assert np.array_equal(a, b)
+    off, on, unset = replays["pools"], replays["reuse"], replays["unset"]
+    assert on.size == off.size > 0 and int(off.has_policy[: off.size].sum()) > 10
+    for key in ("obs", "has_policy", "value", "present", "policy"):
+        assert np.array_equal(getattr(on, key)[: on.size], getattr(off, key)[: off.size])
+    assert unset.size != off.size or not np.array_equal(unset.policy[: unset.size], off.policy[: off.size])
+
+
+def test_pruned_visits_take_forced_playouts_back():
+    """A hand-made root of 600 visits at c_puct 0.75 that forced playouts (k = 2) shaped: every
+    action but the first sits at the ``ceil(sqrt(2 * P * 600))`` visits they force. Action 0, the
+    most visited, keeps its visits and sets the bar. 1 (a worse Q) is cut to the visits its value
+    earns; 2 (a Q just under the bar) has earned more than it was forced to and keeps them; 3 (Q
+    above the bar) keeps all; 4 and 5 (small priors, worse Qs: forced visits and nothing else)
+    lose all."""
+    c, k = 0.75, 2.0
+    weights = {0: 0.894, 1: 0.05, 2: 0.03, 3: 0.02, 4: 0.004, 5: 0.002}
+    q = {0: 0.60, 1: 0.30, 2: 0.59, 3: 0.90, 4: 0.20, 5: 0.55}
+    forced = {a: int(np.ceil(np.sqrt(k * weights[a] * 600))) for a in range(1, 6)}
+    assert forced == {1: 8, 2: 6, 3: 5, 4: 3, 5: 2}
+    visits = {0: 600 - sum(forced.values()), **forced}
+    logits, legal, n, values, prior = hand_root(weights, visits, q)
+
+    def score(action: int, count: float) -> float:
+        return q[action] + c * prior[action] * np.sqrt(601.0) / (1.0 + count)
+
+    bar = score(0, visits[0])
+    kept = pruned_visits(logits, legal, n, values, c_puct=c)
+    assert kept[0] == visits[0] == 576
+    assert kept[1] == 2 and score(1, 2) <= bar < score(1, 1)
+    assert kept[2] == 6 and score(2, 6) > bar  # PUCT was about to visit it anyway
+    assert q[3] >= bar and kept[3] == 5
+    assert kept[4] == 0 and score(4, 0) < bar and kept[5] == 0 and score(5, 0) < bar  # not worth a visit
+    assert kept.sum() == 576 + 2 + 6 + 5
+
+
+def test_a_pruned_target_drops_forced_playouts_and_keeps_the_most_visited(monkeypatch):
+    """Real PUCT searches with forced playouts and nothing else (no Dirichlet noise, no root
+    temperature) on a peaked prior, policy_target: pruned, through SelfPlay.step. The forced
+    playouts put visits on the visited actions that the same self-play without them leaves several
+    short of ``ceil(sqrt(2 * prior * visits))`` (:func:`forced_short`), and open no action: some
+    with a prior stay unvisited. The pruned targets keep the most visited action's visits and are
+    distributions inside the visit distributions; with forced playouts they cut the visits of far
+    more of the other visited actions and take a larger share of the visits out."""
+    import catanrl.train.alphazero as az
+
+    monkeypatch.setattr(az, "BatchEvaluator", Peaked)
+    common = {"root": "puct", "sims": 96, "fast_sims": 8, "pending": 8, "fast_pending": 8, "full_search_prob": 0.5,
+              "dirichlet_noise": False, "policy_target": "pruned", "temperature_moves": 6}
+    found = {}
+    for name, extra in (("plain", {}), ("forced", {"forced_playouts": 2.0})):
+        torch.manual_seed(0)  # the same weights
+        play, replay, _ = selfplay(**common, **extra)
+        play.monitor = seen = Seen()
+        rng, stats = np.random.default_rng(1), {"leaves": 0.0, "full": 0.0, "depth": 0.0, "max_depth": 0.0}
+        for step in range(20):
+            play.step(0, step, rng, replay, stats)
+        obs, raw, pruned, share = (np.concatenate(part) for part in zip(*seen.steps, strict=True))
+        assert len(obs) > 25
+        legal = obs[:, play.mask] > 0
+        logits, _ = play.evaluator(obs)
+        z = np.where(legal, logits.astype(np.float64), -np.inf)
+        prior = np.exp(z - z.max(1, keepdims=True))
+        prior /= prior.sum(1, keepdims=True)
+        raw, pruned = raw.astype(np.float64), pruned.astype(np.float64)
+        assert np.all(pruned[~legal] == 0) and np.allclose(pruned.sum(1), 1.0, atol=2e-3)
+        assert np.all(pruned[raw == 0] == 0)  # nothing is added
+        rows = np.arange(len(raw))
+        top = np.where(raw == raw.max(1, keepdims=True), prior, -1.0).argmax(1)  # most visited, then the larger prior
+        assert np.all(pruned[rows, top] >= raw[rows, top])  # keeps its visits
+        assert np.all((share >= 0) & (share < 1))
+        visits = np.rint(raw * 96)
+        short = np.array([forced_short(p[ok], n[ok], 2.0) for p, n, ok in zip(prior, visits, legal, strict=True)])
+        side = (raw > 0) & (np.arange(raw.shape[1]) != top[:, None])  # visited, not the one that sets the bar
+        found[name] = (share, short, (pruned[side] < raw[side] - 1e-6).mean(), legal & (prior > 1e-30) & (raw == 0))
+    share, short, cut, unvisited = found["forced"]
+    plain_share, plain_short, plain_cut, _ = found["plain"]
+    assert short.mean() < 1.0 and plain_short.mean() > 5.0  # forced: the visited actions have their counts
+    assert unvisited.any(1).sum() > 5  # and no action was opened for them
+    assert cut > 0.3 and plain_cut < 0.1  # the forced visits are taken back out of the target
+    assert share.mean() > plain_share.mean() + 0.05
+
+
+def test_a_run_with_root_exploration_trains_and_logs(monkeypatch):
+    """Through RunWriter, both keys set (a peaked prior, Dirichlet noise, pruned targets), with the
+    two pools and with reuse: the runs finish, their full searches (and only they) carry the keys,
+    and the pruned targets and the losses are logged."""
+    import catanrl.train.alphazero as az
+
+    monkeypatch.setattr(az, "BatchEvaluator", Peaked)
+    plays, init = [], SelfPlay.__init__
+
+    def built(self, *args, **kwargs):
+        init(self, *args, **kwargs)
+        plays.append(self)
+
+    monkeypatch.setattr(SelfPlay, "__init__", built)
+    common = {"root": "puct", "sims": 16, "fast_sims": 4, "pending": 2, "policy_target": "pruned", "iterations": 3}
+    for name, extra in (("pools", {}), ("reuse", {"reuse": True})):
+        writer = run(variant(name, **common, **EXPLORE, **extra))
+        run_ = load_experiment(f"az/{name}")
+        assert writer.status == "finished" and [c.epoch for c in run_.checkpoints()] == [0, 1, 2, 3]
+        assert EXPLORE.items() <= run_.config["train"].items()
+        play = plays[-1]
+        assert {key: getattr(play.full_pool.config, key) for key in UNSET} == EXPLORE
+        assert [{key: options[key] for key in UNSET} for options in play.options] == [EXPLORE, UNSET]
+        assert play.reuse or {key: getattr(play.fast_pool.config, key) for key in UNSET} == UNSET
+        metrics = run_.metrics()
+        assert [m["epoch"] for m in metrics] == [1, 2, 3] and metrics[-1]["replay"] > 0
+        assert all(0.0 < m["target/pruned"] < 1.0 and m["selfplay/leaves_per_s"] > 0 for m in metrics)
+        assert "train/policy_loss" in metrics[-1] and np.isfinite(metrics[-1]["train/policy_loss"])
+    assert load_experiment("az/pools").config_hash != load_experiment("az/reuse").config_hash

@@ -1,0 +1,59 @@
+# graph-m-2p-luck-warm with train.luck_moves (marco: "we should subtract out for all
+# stochastic elements"): besides the chance luck, every seat's return loses the luck of the other
+# seat's sampled move, the value after the action played minus the policy-weighted mean over its
+# legal actions (catanrl.train.luck). copied from graph-m-2p-luck-warm; the start (init_from), the
+# length and the learning-rate lines are placeholders until the live run (graph-m-2p-luck-warm)
+# ends: see the TODO(main session) lines. not launched.
+name: graph-m-2p-luck-moves
+seed: 42
+env:
+  scenarios: [{game: base-2p-fr, turn_limit: 1000, maps: 4096}]
+  num_envs: 1032
+model: {preset: graph-m, args: {shared: true}}
+obs: {level: full}
+train:
+  algo: ppo
+  total_timesteps: 528_384_000    # TODO(main session): the length, once the live run has ended (copied: 4,000 epochs)
+  optimizer: muon               # heavyball ForeachMuon(heavyball_momentum=True), as puffer-graph2
+  learning_rate: 0.00188        # TODO(main session): the start of the schedule (copied from graph-m-2p-luck-warm)
+  lr_schedule: constant         # catanrl's KL schedule off; the cosine is PuffeRL's anneal_lr
+  anneal_lr: true               # TODO(main session): with learning_rate
+  min_lr_ratio: 0.676           # TODO(main session): the end of the schedule (copied)
+  adam_beta1: 0.95              # Muon's momentum
+  adam_beta2: 0.999             # not read by Muon
+  adam_eps: 1.0e-12             # not read by Muon
+  gamma: 1.0                    # no discount (discount-2p: same strength, longer games)
+  gae_lambda: 0.95
+  update_epochs: 2
+  clip_coef: 0.2
+  vf_coef: 2.0
+  vf_clip_coef: 0.2             # not read (per-seat value loss)
+  ent_coef: 0.005
+  max_grad_norm: 2.0
+  bptt_horizon: 64
+  minibatch_size: 16384
+  max_minibatch_size: 2048      # header: memory
+  prio_alpha: 0.8
+  prio_beta0: 0.2
+  vtrace_rho_clip: 1.0
+  vtrace_c_clip: 1.0
+  critic_targets: lambda
+  critic_gamma: 1.0
+  luck_baseline: true
+  luck_moves: true              # the other seat's sampled move is luck too (needs luck_baseline)
+  precision: float32
+  amp: false
+  checkpoint_interval: 100
+# TODO(main session): the checkpoint to start from, once the live run has ended (copied from graph-m-2p-luck-warm)
+init_from: {ckpt: "graph-m-2p-lr/main@e8000#6e80cb86264a", parts: [actor, critic]}
+eval:
+  champion: "ppo-2p-fr3/full@e4350#43eca7ffdd41"   # the fixed reference (header)
+  select: {from: champion}
+  monitor:
+    - {name: champion, suite: select-2p-fr, lineup: ["POLICY:ckpt=${self}", "POLICY:ckpt=${champion}"], every: 100,
+       metric: score_rate}
+  final:
+    - {suite: heldout-2p-fr, lineup: ["POLICY:ckpt=${run}@latest", "POLICY:ckpt=${champion}"]}
+meta:
+  wandb: {project: catanrl-v2, entity: myang2-california-institute-of-technology-caltech}
+runtime: {device: cuda, threads: 12, num_envs: 512, compile: true}

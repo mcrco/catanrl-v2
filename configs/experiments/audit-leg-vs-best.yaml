@@ -1,0 +1,21 @@
+# the audit leg's net against 2p-graph-m-3, head to head, both inside the standard search.
+# (gemini's second check, marco 2026-12-08: "ok let's do both")
+#
+# why: on the common-opponent row the leg scored 69.90% against 2p-graph-m-3's 70.10%
+# (paired p = 0.90). that row may hide a difference between two nets; a direct match shows
+# one about twice as clearly (1,600 sims beat 100 sims 57.9% head to head).
+#
+# row: 2,000 heldout-2p-fr games (first 1,000 boards, both seat orders), +-2.2 pp at 50%.
+# both sides run the standard 1,024-sim puct search.
+# cost: about 2.7 h (two searching sides; the one-sided standard row takes 83 min).
+name: audit-leg-vs-best
+kind: eval
+eval:
+  final:
+    - suite: {name: heldout-2p-fr, boards: 1000}
+      lineup:
+        - "MCTS:ckpt=az-2p-graph-m-uniform/main+1500-audit@e2400#e1779781eb09:sims=1024:dets=1:pending=64:reuse=true:transpositions=true:kernels=fused16:groups=2"
+        - "MCTS:ckpt=az-2p-graph-m-uniform/main+900@e1800#313282dc2c53:sims=1024:dets=1:pending=64:reuse=true:transpositions=true:kernels=fused16:groups=2"
+runtime: {device: cuda, threads: 12, num_envs: 256, infer_rows: 512}
+meta:
+  wandb: {project: catanrl-v2, entity: myang2-california-institute-of-technology-caltech}

@@ -1,0 +1,28 @@
+# how much stronger is 2p-graph-m-3's deep search than its shallow search and its raw policy?
+# (gemini's check, marco 2026-12-08: "ok let's do both")
+#
+# why: self-play teaches the net to copy a search stronger than itself. four legs from
+# 2p-graph-m-3 gained nothing, and the search's value predicts results no better than the net's.
+# if 1,600 sims (the recorded searches of self-play) barely beat 100 sims (its fast searches),
+# there is little left to copy and no policy target, gumbel's included, would change that.
+#
+# rows, each 2,000 heldout-2p-fr games (first 1,000 boards, both seat orders), +-2.2 pp at 50%:
+#   1. 1,600-sim puct search against the 100-sim puct search, same net, head to head
+#   2. 100-sim puct search against the net's raw policy
+# the 100-sim search runs 4 leaves a forward, as self-play's fast searches do.
+# cost: about 2.5 h for row 1 (1,600 sims a move on one side), about 20 min for row 2.
+name: best-search-headroom
+kind: eval
+eval:
+  final:
+    - suite: {name: heldout-2p-fr, boards: 1000}
+      lineup:
+        - "MCTS:ckpt=az-2p-graph-m-uniform/main+900@e1800#313282dc2c53:sims=1600:dets=1:pending=64:reuse=true:transpositions=true:kernels=fused16:groups=2"
+        - "MCTS:ckpt=az-2p-graph-m-uniform/main+900@e1800#313282dc2c53:sims=100:dets=1:pending=4:reuse=true:transpositions=true:kernels=fused16:groups=2"
+    - suite: {name: heldout-2p-fr, boards: 1000}
+      lineup:
+        - "MCTS:ckpt=az-2p-graph-m-uniform/main+900@e1800#313282dc2c53:sims=100:dets=1:pending=4:reuse=true:transpositions=true:kernels=fused16:groups=2"
+        - "POLICY:ckpt=az-2p-graph-m-uniform/main+900@e1800#313282dc2c53"
+runtime: {device: cuda, threads: 12, num_envs: 256, infer_rows: 512}
+meta:
+  wandb: {project: catanrl-v2, entity: myang2-california-institute-of-technology-caltech}

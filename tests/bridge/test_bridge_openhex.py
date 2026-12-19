@@ -10,10 +10,12 @@ replayed again on a larger bank or the agent fails, and goes with the game at
 from __future__ import annotations
 
 import json
+import time
 from collections import Counter
 from pathlib import Path
 
 import cppanatron as cpp
+import numpy as np
 import pytest
 
 pytest.importorskip("catanatron")
@@ -22,12 +24,13 @@ from bridge_games import tiny_agent
 from eval_helpers import agent as eval_agent
 from eval_helpers import tiny_model as eval_model
 
-from catanrl.bridge.openhex import Board, OpenHexSeat, color_of, native_for
+from catanrl.bridge.openhex import KNIGHT_ROBBER_RESERVE, Board, OpenHexSeat, color_of, native_for
 from catanrl.bridge.replay import ReplayError
 
 FIXTURE = Path(__file__).parent.parent / "fixtures" / "openhex" / "game-004a8250.json"
 #: A ladder game (aborted at turn 95) whose turn 89 produced 7 wood with 5 in
-#: the bank: OpenHex paid in full, the engine's rule would pay nobody.
+#: the bank: OpenHex (before its short-bank rule of 2026-10-18) paid in full; the
+#: rule replayed, OpenHex's since, pays two claimants nothing.
 OVERPAID = Path(__file__).parent.parent / "fixtures" / "openhex" / "game-881a71bc.json"
 DATA = Path(__file__).parent.parent / "data"
 RESOURCE_NAMES = ("wood", "brick", "sheep", "wheat", "ore")
@@ -117,7 +120,7 @@ def _assert_state(seat, bank, players):
 @pytest.mark.parametrize("color", ["blue", "red"])
 def test_a_roll_the_bank_cannot_cover_pays_what_the_game_paid(color):
     # Turn 89 (seq 374): 7 wood produced with 5 in the bank. OpenHex paid in
-    # full; the engine's rule pays nobody. The replay starts over on a bank
+    # full; the rule replayed pays its two claimants nothing. The replay starts over on a bank
     # two cards larger and follows the game exactly (the checkpoint is the
     # public record's state after seq 379).
     game = _fair(json.loads(OVERPAID.read_text()))
@@ -266,10 +269,13 @@ def test_a_reusing_search_follows_the_seats_own_moves(color):
     assert [a["first"] for a in log] == \
         [True] + [log[i - 1]["raised"] or id(log[i - 1]) in ends for i in range(1, len(log))]
     assert c["reused"] + c["refused_diverged"] + c["refused_engine"] == sum(not a["first"] for a in log)
-    knights = discards = reused_knights = 0
+    knights = discards = reused_knights = won = 0
     for _seq, plan, acts in plans:
         kind = plan.actions[0]["type"]
         if kind == "playKnight":
+            if len(acts) == 1:
+                won += 1  # (a knight that would win the game: no robber to decide)
+                continue
             assert [a["prompt"] for a in acts] == ["PLAY_TURN", "MOVE_ROBBER"]
             # (The agent raises at the game's last moves: no search there to re-root.)
             assert acts[1].get("reused") == 1 or acts[1]["raised"]
@@ -279,7 +285,7 @@ def test_a_reusing_search_follows_the_seats_own_moves(color):
             assert len(acts) >= 2 and all(a["prompt"] == "DISCARD" for a in acts)
             assert all(a.get("reused") == 1 for a in acts[1:])
             discards += 1
-    assert knights > 0 and reused_knights > 0 and discards == (1 if color == "blue" else 0)
+    assert won <= 2 and knights > 0 and reused_knights > 0 and discards == (1 if color == "blue" else 0)
     assert len(native.pool) == 1 and set(native._live) == {seat.env * 2 + seat.seat}
     assert all(entry[1] is not seat.replay.game for entry in native._live.values())
     assert seat.search == dict(c)
@@ -338,7 +344,9 @@ def test_the_robber_after_a_knight_reuses_the_knights_search():
     seat = OpenHexSeat(native, "fixture", game, "red")
     knights = [acts for _seq, plan, acts in _record(seat, game, log=log) if plan.actions[0]["type"] == "playKnight"]
     assert len(knights) > 10 and seat.fallbacks == sum(a["raised"] for a in log)
-    for acts in knights:
+    winning = [acts for acts in knights if len(acts) == 1]  # (no robber to decide after a win)
+    assert len(winning) <= 2
+    for acts in (acts for acts in knights if len(acts) == 2):
         assert [a["prompt"] for a in acts] == ["PLAY_TURN", "MOVE_ROBBER"]
         # (The agent raises at the game's last moves, as above: no search there to re-root.)
         assert acts[1].get("reused") == 1 or acts[1]["raised"]
@@ -355,10 +363,13 @@ def test_a_deadline_is_one_openhex_moves_budget():
     native = _mcts(reuse=True)
     native.deadline = 30.0
     seen: list[tuple[str, float, float]] = []
+    timed: list[tuple[bool, float]] = []  # per decision: a knight could be played, the time it began
     real = native.act
 
     def act(rows, masks, seeds, **kwargs):
         seen.append((kwargs["games"][0].current_prompt.name, seat.move_started, native.stop_at))
+        timed.append((any(a.action_type.name == "PLAY_KNIGHT_CARD" for a in kwargs["games"][0].playable_actions),
+                      time.monotonic()))
         return real(rows, masks, seeds, **kwargs)
 
     native.act = act
@@ -374,6 +385,94 @@ def test_a_deadline_is_one_openhex_moves_budget():
     knights = [i for i, entry in enumerate(seen) if entry[0] == "MOVE_ROBBER" and i
                and seen[i - 1][0] == "PLAY_TURN" and seen[i - 1][1] == entry[1]]
     assert knights and any(plan.actions[0]["type"] == "playKnight" for _s, plan, _a in plans)
+    # A decision that may play a knight keeps KNIGHT_ROBBER_RESERVE of what the move has left for the
+    # knight's robber, the second decision of the same move: it stops that much before the move's end,
+    # and the robber, with all that is left then, has at least that reserve (before, the knight's
+    # decision ran to the move's end and the robber had one round). Every other decision of a turn
+    # may search to the move's end.
+    assert KNIGHT_ROBBER_RESERVE == 0.25
+    turns = [(entry, *timed[i]) for i, entry in enumerate(seen) if entry[0] == "PLAY_TURN"]
+    held = [(entry, now) for entry, knight, now in turns if knight]
+    assert len(held) >= len(knights) and len(held) < len(turns)
+    for (_prompt, started, stop), now in held:
+        left = started + 30.0 - now  # (now: just after _choose read the clock)
+        assert stop == pytest.approx(now + 0.75 * left, abs=0.05) and stop < started + 30.0 - 0.2 * left
+    for (_prompt, started, stop), knight, _now in turns:
+        assert knight or stop == pytest.approx(started + 30.0, abs=1e-6)
+    for i in knights:
+        (_p, started, knight_stop), (_r, _started, robber_stop) = seen[i - 1], seen[i]
+        assert timed[i - 1][0] and robber_stop == pytest.approx(started + 30.0, abs=1e-6)
+        assert robber_stop - knight_stop >= 0.2 * (started + 30.0 - timed[i - 1][1])
+    seat.close()
+
+
+@pytest.mark.parametrize("reuse", [False, True], ids=["plain", "reuse"])
+def test_a_search_answers_within_the_mask_it_is_handed(reuse):
+    """An MCTS agent searches the game as it is and is handed a mask that may allow fewer actions
+    than the game does (the bridge leaves out the one-card Year of Plenty of a short bank, no
+    move in OpenHex): its answer was the search's choice whatever the mask said, and the seat then
+    played its default move (the 2026-12-01 audit, 3.5). Now a choice the mask rules out gives
+    way to the most visited root action the mask allows (with none visited, the largest prior),
+    and a mask that allows the choice changes nothing. With and without tree reuse."""
+    game = _game()
+    native = _mcts(**({"reuse": True} if reuse else {}))
+    seat = OpenHexSeat(native, "fixture", game, "blue")
+    position = None
+    for item in _redacted(game["events"], "blue"):
+        seat.feed([item])
+        position = seat.replay.game
+        if (position.current_player_index == seat.seat and position.current_prompt.name == "PLAY_TURN"
+                and len(position.playable_actions) >= 5):
+            break
+    space = native.action_space
+    legal = [int(space.index(position, action)) for action in position.playable_actions]
+    assert len(set(legal)) >= 5
+    full = np.zeros(int(space.size), dtype=np.float32)
+    full[legal] = 1.0
+    seen = []
+    real = native._allowed
+
+    def allowed(pool, sid, choice, mask):
+        seen.append((choice, pool.visits(sid).copy(), pool.root_priors(sid).copy()))
+        return real(pool, sid, choice, mask)
+
+    native._allowed = allowed
+
+    def act(mask, first):
+        row = native.encode(position, seat.seat).copy()
+        row[-mask.size:] = mask
+        extra = {"streams": np.array([seat.seat], dtype=np.int64), "first": np.array([first])} if reuse else {}
+        return int(native.act(row[None], mask[None], np.array([7], dtype=np.uint64), games=[position.copy()],
+                              trackers=[cpp.HandTracker(position, seat.seat)], **extra)[0])
+
+    chosen = act(full, True)
+    choice, visits, _priors = seen[-1]
+    assert chosen == choice and full[chosen] > 0 and native.counters["masked"] == 0
+    assert visits[chosen] == visits.max() > 0  # (temperature 0: the most visited)
+    # the same search, its choice ruled out: the most visited of the rest
+    narrow = full.copy()
+    narrow[chosen] = 0.0
+    second = act(narrow, True)
+    choice, visits, _priors = seen[-1]
+    assert choice == chosen and second != chosen and narrow[second] > 0 and native.counters["masked"] == 1
+    rest = np.where(narrow > 0, visits, -1)
+    assert rest.max() > 0 and second == int(np.argmax(rest))
+    # only unvisited actions allowed: the one with the largest prior
+    unvisited = [index for index in legal if visits[index] == 0]
+    if unvisited:
+        only = np.zeros_like(full)
+        only[unvisited] = 1.0
+        third = act(only, True)
+        _choice, _visits, priors = seen[-1]
+        priors = priors.reshape(-1, only.size).sum(axis=0)
+        assert only[third] > 0 and priors[third] == max(priors[index] for index in unvisited)
+        assert native.counters["masked"] == 2
+    # a mask that allows nothing, or is not over the pool's actions, leaves the choice alone
+    masked = native.counters["masked"]
+    assert real(native.pool, 0, chosen, np.zeros_like(full)) == chosen
+    assert real(native.pool, 0, chosen, None) == chosen
+    assert real(native.pool, 0, chosen, full[:-1]) == chosen and native.counters["masked"] == masked
+    assert len(seen) >= 2
     seat.close()
 
 
@@ -510,6 +609,7 @@ def _idle_bot(stop=None):
     bot.mode = "1v1"
     bot.name = "test"
     bot.poll_s = 0.0
+    bot.judge, bot.trade_times = None, {}
     bot.stop = stop if stop is not None else threading.Event()
     return bot
 
@@ -543,7 +643,7 @@ def test_a_draining_bot_with_no_game_in_play_stops_without_queueing(monkeypatch)
 class _TimedSeat:
     """A seat whose one plan (two actions) takes 7 s of a fake clock to decide."""
 
-    last_seq = 0
+    last_seq, left_game = 0, False
     stats: dict = {}  # noqa: RUF012
 
     def __init__(self, clock, *_args):
@@ -567,6 +667,9 @@ class _TimedSeat:
 
     def mismatches(self, _state):
         return []
+
+    def sent(self, _action, _reply):
+        pass
 
     def close(self):
         pass
@@ -603,7 +706,7 @@ def test_a_plans_first_action_reports_the_search_time(monkeypatch):
     clock = [100.0]
     monkeypatch.setattr("catanrl.bridge.openhex.time.monotonic", lambda: clock[0])
     monkeypatch.setattr("catanrl.bridge.openhex.time.sleep", lambda _s: None)
-    monkeypatch.setattr("catanrl.bridge.openhex.OpenHexSeat", lambda *a: _TimedSeat(clock, *a))
+    monkeypatch.setattr("catanrl.bridge.openhex.OpenHexSeat", lambda *a, **_k: _TimedSeat(clock, *a))
     bot = _idle_bot()
     bot.client = _TimedClient(clock)
     bot.native = None

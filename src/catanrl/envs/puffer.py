@@ -164,17 +164,31 @@ class CatanPufferEnv(pufferlib.PufferEnv):
         log_interval: int = 32,
         buf=None,
         seed: int | None = 0,
+        dice_state: bool = False,
+        luck: bool = False,
+        luck_fraction: float = 1.0,
+        luck_moves: bool = False,
     ) -> None:
         dims = check_dims(dims)
         kwargs: dict[str, Any] = {}
         if critic_level_of(level, critic_level) is not None:
             kwargs["critic_level"] = info_level(critic_level)  # E5
+        if dice_state:
+            kwargs["dice_state"] = True  # the dice input: the balanced dice state, globally and per tile
+        if luck:
+            # train.luck_baseline: every step records its chance events with all outcomes encoded
+            kwargs["chance_outcomes"] = True
+            if float(luck_fraction) != 1.0:
+                kwargs["chance_fraction"] = float(luck_fraction)
+        if luck_moves:
+            # train.luck_moves: every step records where each legal action of its decision leads
+            kwargs["move_outcomes"] = True
         self.vec = cpp.VecEnv(
             list(scenarios), num_envs=num_envs, dims=encoder_dims(dims), level=info_level(level),
             seed=0 if seed is None else int(seed), num_threads=threads, vp_reward=vp_reward, **kwargs,
         )
         if hasattr(self.vec, "layout"):
-            expected = row_layout(dims, level, critic_level_of(level, critic_level))
+            expected = row_layout(dims, level, critic_level_of(level, critic_level), bool(dice_state))
             actual = {name: (int(off), tuple(int(x) for x in shape))
                       for name, (off, shape) in self.vec.layout().items()}
             if actual != expected:
@@ -233,8 +247,12 @@ class CatanPufferEnv(pufferlib.PufferEnv):
                 continue
             total = self._totals.setdefault(prefix, {})
             total["episodes"] = total.get("episodes", 0.0) + episodes
-            for key in _MEAN_KEYS:
+            for key in (*_MEAN_KEYS, *STYLE_KEYS):
                 total[key] = total.get(key, 0.0) + float(bucket[key]) * episodes
+            won = round(episodes * (1.0 - float(bucket["truncated"])))
+            total["won"] = total.get("won", 0.0) + won
+            for key in POINTS_KEYS:  # means over the episodes with a winner
+                total[key] = total.get(key, 0.0) + float(bucket[key]) * won
             for seat, rate in enumerate(bucket["seat_win"]):
                 key = f"seat_win_{seat}"
                 total[key] = total.get(key, 0.0) + float(rate) * episodes
@@ -243,14 +261,18 @@ class CatanPufferEnv(pufferlib.PufferEnv):
         """Episodes finished since the last call: per bucket the count and the means over
         those episodes (rates for truncated, stuck, learner_win and seat wins), overall and
         per scenario (``<name>/<key>``). ``learner_win`` is per episode; divide by
-        ``learner_seats`` for a per-learner-seat rate."""
+        ``learner_seats`` for a per-learner-seat rate. The final victory points
+        (``POINTS_KEYS``) are means over the episodes somebody won, 0.0 when none was."""
         self._accumulate(self.vec.pop_stats())
         out: dict[str, float] = {}
         for prefix, total in self._totals.items():
             episodes = total["episodes"]
+            won = total.pop("won")
             out[f"{prefix}episodes"] = episodes
             for key, value in total.items():
-                if key != "episodes":
+                if key in POINTS_KEYS:
+                    out[f"{prefix}{key}"] = value / won if won else 0.0
+                elif key != "episodes":
                     out[f"{prefix}{key}"] = value / episodes
         self._totals = {}
         return out
@@ -261,6 +283,15 @@ class CatanPufferEnv(pufferlib.PufferEnv):
 
 #: The engine's per-episode means, added back up into counts by take_stats.
 _MEAN_KEYS = ("truncated", "length", "decisions", "learner_win", "learner_seats", "stuck")
+#: How the games were played (the style, not the strength), as pop_stats names it: the
+#: development cards bought and the share of episodes that ended with the deck empty, the
+#: times Largest Army and Longest Road passed from one seat to another and the share that
+#: ended with a seat holding each. Means over every episode, the truncated ones too.
+STYLE_KEYS = ("dev_bought", "dev_deck_empty", "army_changes", "road_changes", "army_awarded",
+              "road_awarded")
+#: The final victory points of the winner, of a seat that lost (the mean over them) and of
+#: every seat together: means over the episodes with a winner, which a truncated one is not.
+POINTS_KEYS = ("winner_vp", "loser_vp", "total_vp")
 
 
 @dataclass
@@ -295,13 +326,23 @@ def plan_env(env_cfg: Mapping[str, Any], *, pool_seed: int) -> EnvPlan:
 
 
 def make_vecenv(plan: EnvPlan, *, num_envs: int, level: str, critic_level: str | None, threads: int,
-                seed: int, vp_reward: float = 0.0, log_interval: int = 32):
-    """A ``pufferlib.vector.Serial`` over one :class:`CatanPufferEnv`."""
+                seed: int, vp_reward: float = 0.0, log_interval: int = 32, dice_state: bool = False,
+                luck: bool = False, luck_fraction: float = 1.0, luck_moves: bool = False):
+    """A ``pufferlib.vector.Serial`` over one :class:`CatanPufferEnv` (``dice_state``: rows with
+    the dice input, ``obs.dice_state``; ``luck``: the VecEnv records its chance events for
+    ``train.luck_baseline``, ``luck_fraction`` of them; ``luck_moves``: and where every legal
+    action of a decision leads, for ``train.luck_moves``)."""
     kwargs = {
         "scenarios": plan.scenarios, "names": [s.name for s in plan.specs], "num_envs": num_envs, "dims": plan.dims,
         "level": level, "critic_level": critic_level, "threads": threads, "vp_reward": vp_reward,
         "log_interval": log_interval,
     }
+    if dice_state:
+        kwargs["dice_state"] = True
+    if luck:
+        kwargs.update(luck=True, luck_fraction=luck_fraction)
+    if luck_moves:
+        kwargs["luck_moves"] = True
     return pufferlib.vector.make(
         CatanPufferEnv, env_kwargs=kwargs, num_envs=1, backend=pufferlib.vector.Serial, seed=seed
     )

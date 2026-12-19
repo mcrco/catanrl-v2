@@ -1,0 +1,22 @@
+# does the best 1v1 bot (2p-graph-m-3 in its 1,024-sim puct search) play better if the search
+# plays the best-valued of its final candidates (pick=value: the actions with at least 3/4 of the
+# most visits) instead of the most visited move? (marco, 2026-12-04: "yeah run that row".)
+#
+# why: on the site's gumbel search pick=value scored 65.95% against 61.80% on the same 2,000 games
+# (site-pick-value; 401 against 318 games that differ, p = 0.002). a puct root concentrates its
+# visits, so the rule should change fewer moves here: 3.6% of 7,374 recorded self-play searches.
+#
+# row: the standard row (2,000 heldout-2p-fr games against fr3's fair raw bot) with pick=value,
+# paired by game with 2p-graph-m-3's record 00823d23 (70.10%). +-2.0 pp; a paired gap of about
+# 2.7 pp is detectable. cost: about 82 min on the gpu.
+name: best-pick-value
+kind: eval
+eval:
+  final:
+    - suite: {name: heldout-2p-fr, boards: 1000}
+      lineup:
+        - "MCTS:ckpt=az-2p-graph-m-uniform/main+900@e1800#313282dc2c53:sims=1024:dets=1:pending=64:reuse=true:transpositions=true:kernels=fused16:groups=2:pick=value"
+        - "BELIEF:ckpt=ppo-2p-fr3/full@e4350#43eca7ffdd41:worlds=16"
+runtime: {device: cuda, threads: 12, num_envs: 256, infer_rows: 512}
+meta:
+  wandb: {project: catanrl-v2, entity: myang2-california-institute-of-technology-caltech}

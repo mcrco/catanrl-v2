@@ -36,9 +36,12 @@ The keys live only in `/etc/catanrl/openhex.env` on the OCI VM (root-readable,
 
 ## Versioning
 
-A registration cannot change (name and description are fixed at `POST
-/api/bots`; there is no endpoint to rename, edit or delete one) and its Elo,
-record and head-to-head belong to it. So **each model we deploy is a new
+A registration cannot be deleted, and its id, key, Elo, record and head-to-head
+belong to it. Its name and description can be edited (`PATCH /api/bots/me` with
+the bot's key; a rename once in 24 hours, unique per mode): after a rename,
+change `name` in `deploy/openhex.yaml` too (the key check compares names) and
+move the bot's state directory. Since 2026-11-16 the names are
+`catanrl-<mode>-<greedy|search>-v<N>`. So **each model we deploy is a new
 registration, a version**, and `deploy/openhex.yaml` keeps every version ever
 registered. Retired versions stay in the file, marked `retired: true`, for the
 record and for `stats`; the runner skips them. The code lives in
@@ -70,7 +73,28 @@ bots:
     deployed: 2026-10-26          # optional, free-form
     retired: false                # optional, default false
     retired_at: 2026-11-02        # optional, free-form; only with retired: true
+    trades: true                  # optional: trade with the other players (below)
+    device: cpu                   # optional: this bot's device, in place of the runner's --device
 ```
+
+**Devices.** The bots are threads of one process. A search with CUDA graphs
+(`kernels=fused`) captures a graph per batch size as it meets it, and CUDA
+refuses another thread's allocations during a capture: both fail (`CUDA error:
+operation not permitted when stream is capturing`, seen live 2026-11-24: 30
+moves in an hour once the 4p bot traded, each played as the default move).
+Keep every other bot off that GPU: `device: cpu` on the small networks.
+
+**Trades.** Every seat follows the trades between the other players. With
+`trades: true` a seat also makes them, by its own network's value
+(`catanrl.bridge.trading.TradeJudge`): it answers the current player's
+offers, and on its own move it may offer, wait for the answers and confirm
+one or cancel, before the move itself. `trades` may instead be a mapping of
+the judge's keywords (`margin`, `accept_margin`, `dets`, `offers`, ...) and of
+the seat's `wait` (seconds to wait for answers, default 6) and `budget`
+(seconds of a move the trading may take, default 20; OpenHex does not restart
+the 60 seconds for trading). Trading changes what a version plays: it is part
+of the stamp, and turning it on is a new version. It needs an agent with a
+value head (POLICY, BELIEF, MCTS).
 
 **What the runner checks before it queues** (`catanrl openhex deploy/openhex.yaml`):
 
@@ -342,8 +366,37 @@ record. Games still `active` are only counted as ongoing. Names from OpenHex
   `{"action": {...}, "duration_ms": n}`. A refused action can come back as HTTP 200
   with an error body; `/state` lags `/events` slightly.
 - **60 seconds per action; a missed deadline aborts the game** (a loss).
+- **A 3p/4p seat can leave** (three deadlines missed in a row, or `leaveGame`): the
+  event `playerLeft` returns its hand to the bank and the game goes on among the
+  seats in play (at least two; a 1v1 game still aborts). Its buildings stay and
+  produce nothing, it is no robber victim and no trade partner, its turn (or
+  placement) passes to the next seat in play, the awards are decided again among
+  the seats in play, and the balanced dice share the sevens among them. The
+  engine follows it (`Game.leave`), the bridge replays it (`Replay.leave`); a
+  game our seat was taken out of is recorded with `status: left`. A seat that
+  leaves after moving the robber and before its steal leaves the robber moved
+  (`Game.leave(seat, robber=)`); another seat's pending steal stays pending.
+- **Only the seat on turn wins; roads are OpenHex's.** OpenHex checks victory
+  after every action for the seat then on turn only: a seat that reaches the
+  points on another's turn (Longest Road falling to it after a cut or a leave)
+  wins when its turn comes. Its road may end at an opponent's building as well
+  as start at one (Catanatron's may only start there, so it counts some roads
+  one shorter), and Longest Road is decided again after every road and
+  settlement: the one longest road of five or more; on a tie the holder if it
+  is one of the tied, nobody otherwise (Catanatron gives a cut award to the
+  first longest road, even below five). The bridge plays OpenHex's forms:
+  `GameRules(win_on_turn=True, openhex_roads=True)`; the engine's defaults and
+  the nets' training are Catanatron's.
 - Rules: 1v1 is 15 VP, discard limit 9 (discard when holding 10+), friendly
-  robber, balanced dice; 4p is 10 VP, limit 7, normal robber, random dice. The
+  robber, balanced dice; 4p is 10 VP, limit 7, normal robber, random dice.
+  Both engines carry OpenHex's forms of these as of open-hex `57e47d0`
+  (2026-11-22): the balanced deck is refilled when fewer than 13 cards are
+  left; the friendly robber shields every seat of at most two public points
+  (the mover's too), and stays where it is when every tile is shielded; a
+  resource the bank cannot pay in full goes to a sole claimant as far as it
+  lasts and to nobody otherwise. Players trade with each other
+  (`proposeTrade`, `acceptTrade`, `rejectTrade`, `confirmTrade`,
+  `cancelTrade`; a counter-offer names `counterTo`). The
   board is a standard 19-hex layout with cube coordinates; the bridge maps
   vertices to Catanatron nodes by geometry. No dev card may be played before the
   roll (the policy sometimes wants to; the bridge rolls first).
@@ -431,6 +484,7 @@ turnOrderJson, "config": configJson}, our_color)` with
 `native_for(spec)`, redact the events as `tests/bridge/test_bridge_openhex.py`
 does (drop `card` from the other seat's `devCardBought`, `resource` from steals
 we are not part of), feed them in seq order and call `seat.plan(...)` where the
-seat moves. Decisions reproduce the live ones move for move except for the
-pre-roll knights OpenHex forbids. Per-move latency is the gap between
+seat moves. Decisions reproduce the live ones move for move from `openhex-4p-v2.3`
+on; before it the bridge always rolled first (OpenHex has taken any development
+card before the roll since 2026-10-18). Per-move latency is the gap between
 consecutive events' `createdAt`.

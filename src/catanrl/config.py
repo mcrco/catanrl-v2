@@ -31,9 +31,28 @@ eval (resolution copies its suite, lineup, every, metric and fill into
 ``eval.select``), so ``best`` follows it. A PPO variant's ``train.stop_epoch``
 is optional the same way (:data:`TRAIN_OPTIONAL`): absent from
 ``configs/train/ppo.yaml``, so a config without it keeps its hash. So is an
-AlphaZero variant's ``train.reuse`` (absent from ``configs/train/alphazero.yaml``).
+AlphaZero variant's ``train.reuse`` (absent from ``configs/train/alphazero.yaml``),
+its ``train.forced_playouts`` and ``train.root_policy_temperature``,
+its ``train.collision_retries`` and ``train.exclude_inflight``,
+its ``train.full_root`` (a Gumbel root in self-play's full searches alone),
+and its ``train.outcome_vp_coef`` / ``outcome_turns_coef`` with the optional
+``model.args.outcome`` (the outcome head: :data:`catanrl.models.OPTIONAL_ARGS`),
+its ``train.soft_policy_coef`` / ``soft_policy_temperature`` with the optional
+``model.args.soft_policy`` (the soft policy head), and its ``train.value_search_blend``
+/ ``value_blend_iterations``, ``train.surprise_weight`` / ``surprise_cap`` and
+``train.decided_value`` / ``decided_lookback`` / ``decided_full_search_prob`` /
+``decided_fast_sims`` and ``train.record_fast_prob`` (:func:`check_alphazero_kata`),
+and its ``train.revive_dead_units`` (a continued run's first launch restarts the network's
+dead ReLU units: :mod:`catanrl.train.revive`) and ``train.widen_from_parent`` (a continued
+run's first launch widens the parent's network into its own: :mod:`catanrl.train.widen`),
+and its ``train.weight_decay_matrices_only`` (weight decay on the weight matrices only).
 ``runtime.search_groups`` is optional too (``runtime`` is not hashed; unset,
-the AlphaZero trainer takes its default).
+the AlphaZero trainer takes its default), and ``runtime.eval_cache_mb`` (unset:
+self-play's searches have no evaluation cache). So is ``obs.dice_state``
+(:data:`OPTIONAL`), the opt-in dice input: the balanced dice state in every
+row (:data:`catanrl.envs.encoding.DICE_STATE`), with
+``init_from.zero_new_inputs`` to start such a network from a checkpoint
+without it.
 
 An AlphaZero variant that starts from a network (``init_from`` with the
 actor) gets :func:`alphazero_evals` as a layer between the defaults and the
@@ -53,6 +72,7 @@ import difflib
 import fnmatch
 import hashlib
 import itertools
+import math
 import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
@@ -101,29 +121,101 @@ ENTRY_KEYS = {
     "eval.select": {"suite", "lineup", "every", "metric", "fill", "from"},
     "eval.monitor": {"name", "suite", "lineup", "every", "metric", "fill"},
     "eval.final": {"suite", "lineup", "fill", "harness"},
-    "init_from": {"ckpt", "parts", "restore", "split_shared"},
+    "init_from": {"ckpt", "parts", "restore", "split_shared", "zero_new_inputs"},
 }
 #: Entry sections that are lists (the others are a mapping or null).
 ENTRY_LISTS = ("eval.final", "eval.monitor")
 #: Keys a config may set that defaults.yaml leaves out, with the value that means "unset": a
 #: config without them (or with them at that value, dropped at resolution) hashes as before.
-OPTIONAL: dict[str, Any] = {"eval.monitor": [], "eval.champion": None}
+OPTIONAL: dict[str, Any] = {"eval.monitor": [], "eval.champion": None, "obs.dice_state": False}
 #: ``runtime.search_groups`` (unhashed like all of ``runtime``; unset: the trainer's default): the
 #: groups AlphaZero self-play splits its searches into (catanrl.search.pipeline; 1: the serial loop).
 OPTIONAL["runtime.search_groups"] = None
+#: ``runtime.eval_cache_mb`` (unhashed too; unset: none): the megabytes of the evaluation cache
+#: AlphaZero self-play's search pools share (catanrl.search.pool.NetworkCache).
+OPTIONAL["runtime.eval_cache_mb"] = None
+#: ``runtime.luck_async`` (unhashed; unset: off): the PPO trainer values the luck rows in the
+#: background, on a device stream of their own, while the engine plays on (train.luck_kernels
+#: fused / fused16 without train.luck_moves; catanrl.train.luck.LuckBaseline, ``background``).
+OPTIONAL["runtime.luck_async"] = None
+#: ``runtime.fused_turns`` (unhashed; unset: off): the PPO update runs each graph layer's end and the
+#: next one's LayerNorm as one kernel (model.args.message_passing: kernel; the same arithmetic up to
+#: float rounding: catanrl.models.graph_sparse.kernel_stack).
+OPTIONAL["runtime.fused_turns"] = None
 #: Train keys of an algo that its ``configs/train/<algo>.yaml`` leaves out, with the value that
 #: means "unset": like :data:`OPTIONAL`, a config without them (or with them unset, dropped at
 #: resolution) hashes as it did before they existed. ``stop_epoch``: end the run after that
 #: epoch (its checkpoint, then the finals) with the schedule still the whole budget's.
 #: ``reuse`` (AlphaZero): self-play keeps a game's search tree from one decision to the next
-#: (catanrl.train.alphazero).
-TRAIN_OPTIONAL: dict[str, dict[str, Any]] = {"ppo": {"stop_epoch": None}, "alphazero": {"reuse": False}}
+#: (catanrl.train.alphazero). ``outcome_vp_coef`` / ``outcome_turns_coef`` (AlphaZero): the
+#: weights of the outcome head's two losses (``model.args.outcome``; 0: no such loss).
+TRAIN_OPTIONAL: dict[str, dict[str, Any]] = {
+    # luck_baseline / luck_fraction: catanrl.train.luck (chance luck subtracted from PPO's returns,
+    # and the share of the chance events it covers; false / 1.0: off, every event); luck_moves: with
+    # it, the other seats' sampled moves subtracted too (false: off); luck_kernels: what values the
+    # luck rows (torch: the rollout's own module, as before the key; fused / fused16: the search's
+    # CUDA kernels, catanrl.models.graph_kernels, folded from the live weights every rollout)
+    # rollout_kernels: what runs the rollout's policy forwards (the same three choices; torch: the
+    # module, as before the key)
+    # layer_products: the update's stacked matrix products in the graph layers (float32, or bf16:
+    # catanrl.models.graph_sparse.set_half_products; the weights and the optimizer stay float32)
+    "ppo": {"stop_epoch": None, "luck_baseline": False, "luck_fraction": 1.0, "luck_moves": False,
+            "luck_kernels": "torch", "rollout_kernels": "torch", "layer_products": "float32"},
+    "alphazero": {"reuse": False, "outcome_vp_coef": 0.0, "outcome_turns_coef": 0.0},
+}
+#: ``forced_playouts`` / ``root_policy_temperature`` (AlphaZero): KataGo's forced playouts and
+#: root policy temperature in self-play's full searches (catanrl.train.alphazero; 0.0 / 1.0: off).
+TRAIN_OPTIONAL["alphazero"]["forced_playouts"] = 0.0
+TRAIN_OPTIONAL["alphazero"]["root_policy_temperature"] = 1.0
+#: ``collision_retries`` / ``exclude_inflight`` (AlphaZero): how self-play's searches treat leaves
+#: awaiting evaluation (catanrl.train.alphazero; the engine's settings of the same names; 0 / false: off).
+TRAIN_OPTIONAL["alphazero"]["collision_retries"] = 0
+TRAIN_OPTIONAL["alphazero"]["exclude_inflight"] = False
+#: ``full_root`` (AlphaZero): the root of self-play's full searches when it is not ``root``'s:
+#: ``gumbel`` with ``root: puct`` searches the full-budget moves with a Gumbel root and leaves the
+#: fast ones as they are (catanrl.train.alphazero; ``puct``: unset, every search has ``root``'s).
+TRAIN_OPTIONAL["alphazero"]["full_root"] = "puct"
+#: train.luck_kernels of a PPO run: what values the luck rows (catanrl.train.luck); and
+#: train.rollout_kernels: what runs the rollout's policy forwards (catanrl.train.puffer_policy).
+#: ``fast16`` (catanrl.models.graph_fast) is for these two alone: no search or match runs it.
+LUCK_KERNELS = ("torch", "fused", "fused16", "fast16")
 #: train.precision of a PPO run: float32; bfloat16 (PuffeRL's own autocast, with train.amp);
 #: float16 (needs train.amp: catanrl.train.puffer's autocast and GradScaler).
 PRECISIONS = ("float32", "bfloat16", "float16")
 PARTS = ("actor", "critic")
+#: The parts ``init_from`` may name: the two it loads by default, and the outcome head
+#: (``model.args.outcome``), which comes along only when ``parts`` names it.
+INIT_PARTS = (*PARTS, "outcome")
 #: The parts ``train.freeze`` may name (a network's ``parts``; ``aux`` only on an aux head).
 FREEZE_PARTS = ("actor", "critic", "aux")
+#: More optional AlphaZero train keys, after KataGo (catanrl.train.alphazero says what each
+#: does; :func:`check_alphazero_kata` checks them): the value target's share of the search's own
+#: value and the iterations it ramps over, replay sampling by policy surprise and its cap, the
+#: soft policy head's loss (``model.args.soft_policy``) and its target's temperature, and the
+#: smaller searches of decided games. ``record_fast_prob``: the share of the fast-searched moves
+#: that ``record_fast: true`` stores (1.0: all of them).
+TRAIN_OPTIONAL["alphazero"].update({
+    "value_search_blend": 0.0,
+    "value_blend_iterations": 0,
+    "surprise_weight": 0.0,
+    "surprise_cap": 0.0,
+    "soft_policy_coef": 0.0,
+    "soft_policy_temperature": 4.0,
+    "decided_value": 0.0,
+    "decided_lookback": 0,
+    "decided_full_search_prob": 0.0,
+    "decided_fast_sims": 0,
+    "record_fast_prob": 1.0,
+})
+#: ``revive_dead_units`` (AlphaZero): the first launch of a continued run (catanrl fork) restarts
+#: the graph network's dead ReLU units without changing its outputs (catanrl.train.revive).
+TRAIN_OPTIONAL["alphazero"]["revive_dead_units"] = False
+#: ``widen_from_parent`` (AlphaZero): the first launch of a continued run (catanrl fork) whose
+#: graph network is wider than its parent's starts it as the parent's function (catanrl.train.widen).
+TRAIN_OPTIONAL["alphazero"]["widen_from_parent"] = False
+#: ``weight_decay_matrices_only`` (AlphaZero): ``weight_decay`` on the parameters of two or more
+#: dimensions only; biases, LayerNorm weights and other vectors get none (alphazero.build_optimizer).
+TRAIN_OPTIONAL["alphazero"]["weight_decay_matrices_only"] = False
 RESTORE = ("weights", "weights+optimizer")
 #: Execution keys: set by the runner from ``runtime``, never under ``train``.
 EXECUTION_KEYS = {"device", "seed", "data_dir", "compile", "compile_mode", "cpu_offload", "torch_deterministic",
@@ -406,11 +498,21 @@ def _check_train(train: Any) -> dict:
         _check_freeze(out.get("freeze", []))
         _check_precision(out)
         _check_stop_epoch(out.get("stop_epoch"))
+        _check_luck(out)
     if algo == "alphazero":
+        _check_alphazero_full_root(out)
         _check_alphazero_targets(out, base)
         _check_alphazero_reuse(out)
+        _check_alphazero_revive(out)
+        _check_alphazero_widen(out)
+        _check_alphazero_decay(out)
+        _check_alphazero_root(out)
+        _check_alphazero_collisions(out)
+        _check_alphazero_outcome(out)
     if algo == "distill":
         check_distill(out, base)
+    if algo == "alphazero":
+        check_alphazero_kata(out)
     return out
 
 
@@ -444,6 +546,56 @@ def _check_stop_epoch(stop: Any) -> None:
                           f"not {stop!r}")
 
 
+def _check_luck(train: Mapping[str, Any]) -> None:
+    """train.luck_baseline (optional: true), train.luck_fraction (optional: the share of
+    chance events it covers, in (0, 1), with luck_baseline), train.luck_moves (optional:
+    true, with luck_baseline) and train.luck_kernels (optional: fused or fused16, with
+    luck_baseline); and train.rollout_kernels (optional: fused or fused16, with or without)."""
+    luck = train.get("luck_baseline", False)
+    if not isinstance(luck, bool):
+        raise ConfigError(f"train.luck_baseline is true or false, not {luck!r}")
+    fraction = train.get("luck_fraction", 1.0)
+    if isinstance(fraction, bool) or not isinstance(fraction, (int, float)) or not 0.0 < fraction <= 1.0:
+        raise ConfigError(f"train.luck_fraction is the share of chance events the luck baseline covers, in "
+                          f"(0, 1], not {fraction!r}")
+    if "luck_fraction" in train and not luck:
+        raise ConfigError("train.luck_fraction needs train.luck_baseline: true")
+    moves = train.get("luck_moves", False)
+    if not isinstance(moves, bool):
+        raise ConfigError(f"train.luck_moves is true or false, not {moves!r}")
+    if moves and not luck:
+        raise ConfigError("train.luck_moves needs train.luck_baseline: true")
+    kernels = train.get("luck_kernels", "torch")
+    if not isinstance(kernels, str) or kernels not in LUCK_KERNELS:
+        raise ConfigError(f"train.luck_kernels is one of {', '.join(LUCK_KERNELS)}, not {kernels!r}")
+    if kernels != "torch" and not luck:
+        raise ConfigError("train.luck_kernels needs train.luck_baseline: true")
+    rollout = train.get("rollout_kernels", "torch")
+    if not isinstance(rollout, str) or rollout not in LUCK_KERNELS:
+        raise ConfigError(f"train.rollout_kernels is one of {', '.join(LUCK_KERNELS)}, not {rollout!r}")
+    products = train.get("layer_products", "float32")
+    if products not in ("float32", "bf16"):
+        raise ConfigError(f"train.layer_products is float32 or bf16, not {products!r}")
+    if products == "bf16" and train.get("precision", "float32") != "float32":
+        raise ConfigError("train.layer_products: bf16 needs train.precision: float32 (no autocast around it)")
+
+
+def _check_alphazero_full_root(train: Mapping[str, Any]) -> None:
+    """train.full_root (optional, hashed when gumbel): alphazero.check_full_root, at resolution."""
+    full = train.get("full_root", "puct")
+    if full not in ("puct", "gumbel"):
+        raise ConfigError(f"train.full_root must be puct or gumbel, not {full!r}")
+    if full == "gumbel" and train.get("root") == "gumbel":
+        raise ConfigError("train.full_root: gumbel gives the full searches of a PUCT run a Gumbel root; with root: "
+                          "gumbel every search has one already (drop full_root, or root: puct)")
+
+
+def _full_root(train: Mapping[str, Any]) -> Any:
+    """The root of self-play's full searches (alphazero.full_root): train.full_root when it is
+    gumbel, else train.root."""
+    return "gumbel" if train.get("full_root", "puct") == "gumbel" else train["root"]
+
+
 def _check_alphazero_reuse(train: Mapping[str, Any]) -> None:
     """train.reuse (optional, hashed when true): alphazero.check_train's refusals, at resolution."""
     reuse = train.get("reuse", False)
@@ -457,20 +609,114 @@ def _check_alphazero_reuse(train: Mapping[str, Any]) -> None:
                           "hold one seat's knowledge and do not carry over to the next seat's decision")
 
 
+def _check_alphazero_revive(train: Mapping[str, Any]) -> None:
+    """train.revive_dead_units (optional, hashed when true): a bool. :func:`_check_revive` has
+    what it needs of the rest of the config."""
+    revive = train.get("revive_dead_units", False)
+    if not isinstance(revive, bool):
+        raise ConfigError(f"train.revive_dead_units: expected bool, got {type(revive).__name__}")
+
+
+def _check_alphazero_widen(train: Mapping[str, Any]) -> None:
+    """train.widen_from_parent (optional, hashed when true): a bool. :func:`_check_widen` has
+    what it needs of the rest of the config."""
+    widen = train.get("widen_from_parent", False)
+    if not isinstance(widen, bool):
+        raise ConfigError(f"train.widen_from_parent: expected bool, got {type(widen).__name__}")
+
+
+def _check_alphazero_decay(train: Mapping[str, Any]) -> None:
+    """train.weight_decay_matrices_only (optional, hashed when true): a bool."""
+    matrices = train.get("weight_decay_matrices_only", False)
+    if not isinstance(matrices, bool):
+        raise ConfigError(f"train.weight_decay_matrices_only: expected bool, got {type(matrices).__name__}")
+
+
+def _check_alphazero_collisions(train: Mapping[str, Any]) -> None:
+    """train.collision_retries / exclude_inflight (optional, hashed when set): alphazero's
+    check_collisions, at resolution."""
+    retries = train.get("collision_retries", 0)
+    if isinstance(retries, bool) or not isinstance(retries, int) or retries < 0:
+        raise ConfigError(f"train.collision_retries is a non-negative integer, not {retries!r}")
+    exclude = train.get("exclude_inflight", False)
+    if not isinstance(exclude, bool):
+        raise ConfigError(f"train.exclude_inflight: expected bool, got {type(exclude).__name__}")
+
+
+def _check_alphazero_root(train: dict) -> None:
+    """train.forced_playouts / root_policy_temperature (optional, hashed when set): alphazero's
+    check_root_exploration, at resolution; kept as floats."""
+    for key, positive in (("forced_playouts", False), ("root_policy_temperature", True)):
+        if key not in train:
+            continue
+        value = train[key]
+        if (isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value)
+                or value < 0.0 or (positive and value == 0.0)):
+            raise ConfigError(f"train.{key} is a finite {'positive' if positive else 'non-negative'} number, "
+                              f"not {value!r}")
+        if train["root"] != "puct":
+            raise ConfigError(f"train.{key} shapes a PUCT root's selection; Sequential Halving plans a Gumbel "
+                              "root's visits itself (root: puct)")
+        if _full_root(train) != "puct":
+            raise ConfigError(f"train.{key} shapes the full searches' PUCT root (a fast search has none of it); "
+                              f"with full_root: gumbel no search would use it (drop it: train.{key}="
+                              f"{TRAIN_OPTIONAL['alphazero'][key]})")
+        train[key] = float(value)
+
+
+def _check_alphazero_outcome(train: dict) -> None:
+    """train.outcome_vp_coef / outcome_turns_coef (optional, hashed when positive): non-negative
+    numbers, kept as floats."""
+    for key in ("outcome_vp_coef", "outcome_turns_coef"):
+        if key not in train:
+            continue
+        value = train[key]
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or not value > 0.0:
+            raise ConfigError(f"train.{key} is a non-negative number (the weight of the outcome head's loss; "
+                              f"0: none), not {value!r}")
+        train[key] = float(value)
+
+
+def _check_outcome(cfg: Mapping[str, Any]) -> None:
+    """``model.args.outcome`` (the outcome head) and its losses' weights come together: the
+    AlphaZero trainer trains the head by train.outcome_vp_coef / outcome_turns_coef, and no
+    other trainer does. ``init_from`` loads the head (its ``outcome`` part) into a network that
+    has one."""
+    if cfg.get("kind") != "train":
+        return
+    head = bool(((cfg.get("model") or {}).get("args") or {}).get("outcome", False))
+    if "outcome" in init_parts(cfg.get("init_from")) and not head:
+        raise ConfigError("init_from's outcome part loads the outcome head, which the network does not have: set "
+                          "model.args.outcome: true")
+    train = cfg.get("train") or {}
+    algo = train.get("algo")
+    coefs = [key for key in ("outcome_vp_coef", "outcome_turns_coef") if train.get(key, 0.0) > 0.0]
+    if head and algo != "alphazero":
+        raise ConfigError(f"model.args.outcome (the outcome head) trains with train.algo alphazero, not {algo}")
+    if coefs and not head:
+        raise ConfigError(f"train.{coefs[0]} weighs the outcome head's loss: set model.args.outcome: true (on a "
+                          "shared graph trunk)")
+    if head and not coefs:
+        raise ConfigError("model.args.outcome adds the outcome head, which only its losses train: set "
+                          "train.outcome_vp_coef and/or train.outcome_turns_coef above 0")
+
+
 def _check_alphazero_targets(train: Mapping[str, Any], base: Mapping[str, Any]) -> None:
     """The AlphaZero trainer's root and policy-target refusals (alphazero.check_train), at resolution:
     the trainer's come only after the run dir exists, and its failed folder then holds the variant."""
     if train["root"] not in ("puct", "gumbel"):
         raise ConfigError(f"train.root must be puct or gumbel, not {train['root']!r}")
-    if train["policy_target"] not in ("engine", "gumbel", "pruned"):
-        raise ConfigError(f"train.policy_target must be engine, gumbel or pruned, not {train['policy_target']!r}")
-    if train["policy_target"] == "gumbel" and train["root"] != "gumbel":
+    pruned = ("pruned", "pruned_keep_better")  # alphazero.PRUNED_TARGETS
+    if train["policy_target"] not in ("engine", "gumbel", *pruned):
+        raise ConfigError("train.policy_target must be engine, gumbel, pruned or pruned_keep_better, not "
+                          f"{train['policy_target']!r}")
+    if train["policy_target"] == "gumbel" and _full_root(train) != "gumbel":
         raise ConfigError("train.policy_target: gumbel rebuilds a Gumbel root's improved policy; a PUCT root's "
-                          "target is its visits (policy_target: engine or pruned)")
-    if train["policy_target"] == "pruned" and train["root"] != "puct":
+                          "target is its visits (policy_target: engine or pruned; or full_root: gumbel)")
+    if train["policy_target"] in pruned and _full_root(train) != "puct":
         raise ConfigError("train.policy_target: pruned prunes a PUCT root's visits by its PUCT scores; a Gumbel "
                           "root's target is its improved policy (policy_target: engine or gumbel)")
-    if train["policy_target"] == "pruned" and train["dets"] > 1:
+    if train["policy_target"] in pruned and train["dets"] > 1:
         raise ConfigError("train.policy_target: pruned reads one root world's prior, visits and Q; with dets > 1 "
                           "every world's tree runs PUCT on its own and the pool reports their sums (dets 0 or 1)")
     if not (train["target_c_visit"] >= 0.0 and train["target_c_scale"] >= 0.0):
@@ -485,6 +731,141 @@ def _check_alphazero_targets(train: Mapping[str, Any], base: Mapping[str, Any]) 
         raise ConfigError("train.pending and train.fast_pending count a search's leaves per network round (>= 1)")
     if train["kernels"] not in ("torch", "fused", "fused16"):
         raise ConfigError(f"train.kernels must be torch, fused or fused16, not {train['kernels']!r}")
+
+
+def check_alphazero_kata(train: dict) -> None:
+    """The AlphaZero trainer's optional keys after KataGo (:data:`TRAIN_OPTIONAL`; each absent
+    or at its unset value when off), at resolution and again in the trainer
+    (alphazero.check_train): the value target's blend with the search value, replay sampling by
+    policy surprise, the soft policy loss, the smaller searches of decided games and the share of
+    the fast-searched moves stored. Numbers are kept as floats, in place."""
+    unset = TRAIN_OPTIONAL["alphazero"]
+
+    def number(key: str, rule: str, ok: Any) -> float:
+        value = train.get(key, unset[key])
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or not ok(value):
+            raise ConfigError(f"train.{key} is {rule}, not {value!r}")
+        if key in train:
+            train[key] = float(value)
+        return float(value)
+
+    def count(key: str, rule: str) -> int:
+        value = train.get(key, unset[key])
+        if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+            raise ConfigError(f"train.{key} is {rule}, not {value!r}")
+        return value
+
+    blend = number("value_search_blend", "the search value's share of the value target, in [0, 1] (0: the game "
+                   "result alone)", lambda v: 0.0 <= v <= 1.0)
+    if count("value_blend_iterations", "the iterations value_search_blend ramps up over (0: at once)") and not blend:
+        raise ConfigError("train.value_blend_iterations ramps train.value_search_blend: set that above 0")
+    surprise = number("surprise_weight", "the share of a minibatch sampled by policy surprise, in [0, 1) (0: "
+                      "uniform sampling)", lambda v: 0.0 <= v < 1.0)
+    cap = number("surprise_cap", "a cap on a position's surprise in multiples of the buffer's mean, above 1 (0: "
+                 "no cap)", lambda v: v == 0.0 or v > 1.0)
+    if cap and not surprise:
+        raise ConfigError("train.surprise_cap caps the surprise that train.surprise_weight samples by: set that "
+                          "above 0")
+    soft = number("soft_policy_coef", "a non-negative number (the weight of the soft policy head's loss; 0: none)",
+                  lambda v: v >= 0.0)
+    temperature = number("soft_policy_temperature", "the soft policy target's temperature, a positive number",
+                         lambda v: v > 0.0)
+    if temperature != unset["soft_policy_temperature"] and not soft:
+        raise ConfigError("train.soft_policy_temperature shapes the soft policy head's target: set "
+                          "train.soft_policy_coef above 0")
+    decided = number("decided_value", "the leader's value from which a game counts as decided, in (0.5, 1) (0: "
+                     "off)", lambda v: v == 0.0 or 0.5 < v < 1.0)
+    lookback = count("decided_lookback", "the searches in a row that must agree on a decided game's leader")
+    number("decided_full_search_prob", "a decided game's full-search probability, in [0, 1]",
+           lambda v: 0.0 <= v <= 1.0)
+    fast = count("decided_fast_sims", "a decided game's fast-search simulations (0: fast_sims)")
+    keep = number("record_fast_prob", "the share of the fast-searched moves that enter the replay, in (0, 1] (1: "
+                  "all of them)", lambda v: 0.0 < v <= 1.0)
+    if keep != unset["record_fast_prob"] and not train["record_fast"]:
+        raise ConfigError("train.record_fast_prob thins the fast-searched moves that record_fast: true stores; "
+                          "record_fast: false stores none (leave record_fast_prob out)")
+    if not decided:
+        extra = [key for key in ("decided_lookback", "decided_full_search_prob", "decided_fast_sims")
+                 if train.get(key, unset[key]) != unset[key]]
+        if extra:
+            raise ConfigError(f"train.{extra[0]} is for decided games: set train.decided_value in (0.5, 1)")
+        return
+    if lookback < 1:
+        raise ConfigError("train.decided_value needs train.decided_lookback, the searches in a row (1 or more) "
+                          "that must give one leader that value")
+    if fast and fast != int(train["fast_sims"]) and not train.get("reuse", False):
+        raise ConfigError("train.decided_fast_sims gives a decided game's fast searches a budget of their own, "
+                          "which searches sharing one pool have (reuse: true); without it the fast pool runs "
+                          "fast_sims (leave decided_fast_sims out)")
+
+
+def _check_revive(cfg: Mapping[str, Any]) -> None:
+    """``train.revive_dead_units`` restarts dead units at the first launch of a continued run
+    (catanrl fork: ``init_from.restore: weights+optimizer``), where the parent's replay shows
+    which units are dead and its optimizer state is there to settle; a run that starts fresh
+    has neither, and its units are not dead yet. The units are the graph network's
+    (:mod:`catanrl.train.revive`)."""
+    if cfg.get("kind") != "train" or not (cfg.get("train") or {}).get("revive_dead_units", False):
+        return
+    if (cfg.get("init_from") or {}).get("restore") != "weights+optimizer":
+        raise ConfigError("train.revive_dead_units restarts the dead units of a continued run at its first "
+                          "launch (catanrl fork RUN --as NAME --set train.revive_dead_units=true); this config "
+                          "starts a run of its own (leave it out)")
+    if (cfg.get("model") or {}).get("class") != "graph":
+        raise ConfigError("train.revive_dead_units restarts the dead units of the graph network (model.class: "
+                          f"graph), not of a {(cfg.get('model') or {}).get('class')} network")
+
+
+def _check_widen(cfg: Mapping[str, Any]) -> None:
+    """``train.widen_from_parent`` widens the parent's network at the first launch of a continued
+    run (catanrl fork: ``init_from.restore: weights+optimizer``), whose copied state has the
+    parent's weights and the replay the two networks are compared on; a run that starts fresh
+    has no parent. The network is the graph network on a shared trunk, without an aux head
+    (:mod:`catanrl.train.widen`); ``catanrl fork`` compares its widths with the parent's."""
+    if cfg.get("kind") != "train" or not (cfg.get("train") or {}).get("widen_from_parent", False):
+        return
+    if (cfg.get("init_from") or {}).get("restore") != "weights+optimizer":
+        raise ConfigError("train.widen_from_parent widens the parent's network at the first launch of a "
+                          "continued run (catanrl fork RUN --as NAME --set model.args.hidden=... --set "
+                          "train.widen_from_parent=true); this config starts a run of its own (leave it out)")
+    model = cfg.get("model") or {}
+    if model.get("class") != "graph":
+        raise ConfigError("train.widen_from_parent widens the graph network (model.class: graph), not a "
+                          f"{model.get('class')} network")
+    args = model.get("args") or {}
+    if not args.get("shared", False) or args.get("aux", False):
+        raise ConfigError("train.widen_from_parent widens a graph network on a shared trunk without an aux head "
+                          "(model.args.shared: true, aux: false)")
+
+
+def _check_kata(cfg: Mapping[str, Any]) -> None:
+    """``model.args.soft_policy`` (the soft policy head) and ``train.soft_policy_coef`` come
+    together, with the AlphaZero trainer only (as the outcome head and its weights do); and the
+    keys that read the search's value for the seat to move (``train.value_search_blend``,
+    ``train.decided_value``) are for 2-player games: the engine keeps a root action's value for
+    that seat alone, from which only a 2-player game gives the other seat's."""
+    if cfg.get("kind") != "train":
+        return
+    head = bool(((cfg.get("model") or {}).get("args") or {}).get("soft_policy", False))
+    train = cfg.get("train") or {}
+    algo = train.get("algo")
+    coef = train.get("soft_policy_coef", 0.0) > 0.0
+    if head and algo != "alphazero":
+        raise ConfigError(f"model.args.soft_policy (the soft policy head) trains with train.algo alphazero, "
+                          f"not {algo}")
+    if coef and not head:
+        raise ConfigError("train.soft_policy_coef weighs the soft policy head's loss: set model.args.soft_policy: "
+                          "true (on a shared graph trunk)")
+    if head and not coef:
+        raise ConfigError("model.args.soft_policy adds the soft policy head, which only its loss trains: set "
+                          "train.soft_policy_coef above 0")
+    if algo != "alphazero":
+        return
+    seats = max((int(entry["game"]["num_players"]) for entry in cfg["env"]["scenarios"]), default=2)
+    for key in ("value_search_blend", "decided_value"):
+        if train.get(key, 0.0) > 0.0 and seats > 2:
+            raise ConfigError(f"train.{key} reads the search's value for both seats of a 2-player game; "
+                              f"env.scenarios has a {seats}-player game")
 
 
 def check_distill(train: Mapping[str, Any], base: Mapping[str, Any] | None = None) -> None:
@@ -552,10 +933,10 @@ def _check_semantics(cfg: dict) -> None:
         if "ckpt" not in init:
             raise ConfigError("init_from needs ckpt")
         parts = init.get("parts", list(PARTS))
-        if not set(parts) <= set(PARTS) or not parts:
-            raise ConfigError(f"init_from.parts must be a non-empty subset of {PARTS}")
-        if isinstance(init["ckpt"], Mapping) and not set(init["ckpt"]) <= set(PARTS):
-            raise ConfigError(f"init_from.ckpt per part takes keys {PARTS}")
+        if not set(parts) <= set(INIT_PARTS) or not parts:
+            raise ConfigError(f"init_from.parts must be a non-empty subset of {INIT_PARTS}")
+        if isinstance(init["ckpt"], Mapping) and not set(init["ckpt"]) <= set(INIT_PARTS):
+            raise ConfigError(f"init_from.ckpt per part takes keys {INIT_PARTS}")
         if init.get("restore", "weights") not in RESTORE:
             raise ConfigError(f"init_from.restore must be one of {RESTORE}")
         if not isinstance(init.get("split_shared", False), bool):
@@ -563,6 +944,20 @@ def _check_semantics(cfg: dict) -> None:
         if init.get("split_shared") and init.get("restore", "weights") != "weights":
             raise ConfigError("init_from.split_shared copies a shared trunk's weights into separate actor and critic "
                               "networks; it restores weights only")
+        if not isinstance(init.get("zero_new_inputs", False), bool):
+            raise ConfigError("init_from.zero_new_inputs is true or false")
+        if init.get("zero_new_inputs"):
+            if init.get("restore", "weights") != "weights":
+                raise ConfigError("init_from.zero_new_inputs copies the source's weights and zeroes the dice input's; "
+                                  "it restores weights only (the source's optimizer state has no dice weights)")
+            if not (cfg.get("obs") or {}).get("dice_state"):
+                raise ConfigError("init_from.zero_new_inputs zero-initializes the dice input's weights: set "
+                                  "obs.dice_state: true")
+    _check_obs(cfg)
+    _check_outcome(cfg)
+    _check_kata(cfg)
+    _check_revive(cfg)
+    _check_widen(cfg)
     select = cfg["eval"]["select"]
     if select is not None and ("suite" not in select or "lineup" not in select):
         raise ConfigError("eval.select needs suite and lineup")
@@ -572,6 +967,19 @@ def _check_semantics(cfg: dict) -> None:
             raise ConfigError("every eval.final entry needs suite and lineup")
         if entry.get("harness", "native") not in ("native", "catanatron"):
             raise ConfigError(f"eval.final harness must be native or catanatron, not {entry['harness']!r}")
+
+
+def _check_obs(cfg: Mapping[str, Any]) -> None:
+    """``obs.dice_state`` (optional, :data:`OPTIONAL`): a bool, read by the PPO and AlphaZero
+    trainers (their VecEnv and search pools, network, replay and checkpoints); every agent and
+    harness reads it from the checkpoint."""
+    dice = (cfg.get("obs") or {}).get("dice_state", False)
+    if not isinstance(dice, bool):
+        raise ConfigError(f"obs.dice_state is true or false, not {dice!r}")
+    algo = (cfg.get("train") or {}).get("algo")
+    if dice and cfg.get("kind") == "train" and algo not in ("ppo", "alphazero"):
+        raise ConfigError(f"obs.dice_state (the dice input) trains with train.algo ppo or alphazero, not {algo}: "
+                          f"the {algo} trainer builds its rows without it")
 
 
 def _check_monitors(cfg: Mapping[str, Any]) -> None:

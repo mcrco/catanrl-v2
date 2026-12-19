@@ -7,7 +7,9 @@ agent spec (``catanrl.agents.spec.ResolvedAgent``) into one of:
   ``temperature`` from a per-decision seed (never torch's global RNG);
 * :class:`MctsAgent` (``MCTS``): one SearchPool search per decision, all of a
   batch's decisions in lockstep; ``dets = K`` samples K root worlds from the
-  deciding seat's hand tracker, ``oracle = true`` searches the true game;
+  deciding seat's hand tracker (``world_choice = likely``: the K most likely
+  deals instead, each searched by its probability), ``oracle = true`` searches
+  the true game;
 * :class:`BeliefAgent` (``BELIEF``): the policy averaged over K worlds
   sampled from the deciding seat's hand tracker;
 * :class:`PredictAgent` (``PREDICT``): a public/full policy on one row, the
@@ -30,7 +32,9 @@ The harness drives every agent the same way: ``bind(dims)`` once (graph
 networks are rebuilt at the harness's dims, which leaves their outputs
 unchanged), then ``act(rows, masks, decision_seeds, games=..., trackers=...)``
 per batch of decisions, returning indices into the
-``GraphActionSpace`` of those dims. ``rows`` are encoded at ``agent.level``;
+``GraphActionSpace`` of those dims. ``rows`` are encoded at ``agent.level``,
+with the dice input when ``agent.dice_state`` (the network's, from its
+checkpoint; BELIEF's worlds and MCTS's leaves get it from the same encoder);
 agents with ``needs_games`` also get copies of the games, and those with
 ``needs_trackers`` the deciding seats' hand trackers. A recurrent POLICY
 (``needs_memory``) also gets ``streams`` (an id per row that is stable for
@@ -63,6 +67,7 @@ from catanrl.envs.encoding import (
     action_size,
     check_dims,
     critic_level_of,
+    dice_state_of,
     hidden_feature_indices,
     make_encoder,
     row_layout,
@@ -72,7 +77,8 @@ from catanrl.models import CatanModel, build_model
 from catanrl.models.rows import feature_names
 from catanrl.search.dedup import DedupEvaluator
 from catanrl.search.evaluator import BatchEvaluator
-from catanrl.search.pool import make_pool, run_searches, search_config
+from catanrl.search.pipeline import Group, Pipeline, eval_pipeline, run_groups
+from catanrl.search.pool import NetworkCache, eval_cache_mb, make_pool, run_pools, search_config
 from catanrl.seeding import derive_seed as _derive_seed
 
 
@@ -110,6 +116,10 @@ class NativeAgent:
         #: The level of the rows the agent reads (``act``'s ``rows``, ``encode``): the
         #: network's, unless the agent builds the network's rows itself (PREDICT).
         self.level = reads_level or model.levels["level"]
+        #: Whether those rows carry the dice input (the network's ``obs.dice_state``).
+        self.dice_state = dice_state_of(model.levels)
+        if self.dice_state and reads_level is not None:
+            raise ValueError(f"{self.key} builds the network's rows itself and has no dice input yet")
         self._weights = {k: v.detach().cpu() for k, v in model.state_dict().items()}
         self._spec = model.spec
         self._levels = dict(model.levels)
@@ -131,14 +141,14 @@ class NativeAgent:
     def _rebuild(self, dims: dict) -> CatanModel:
         critic = critic_level_of(self._levels["level"], self._levels["critic_level"])
         model = build_model(self._spec, dims=dims, levels=self._levels, num_actions=action_size(dims),
-                            layout=row_layout(dims, self._levels["level"], critic))
+                            layout=row_layout(dims, self._levels["level"], critic, self.dice_state))
         model.load_state_dict(self._weights)
         return model
 
     def _set_model(self, model: CatanModel) -> None:
         self.model = model
         self.dims = dict(model.dims)
-        self.encoder = make_encoder(self.dims, self.level)
+        self.encoder = make_encoder(self.dims, self.level, self.dice_state)
         self.action_space = self.encoder.action_space
         self.evaluator = BatchEvaluator(model, device=self.device, infer_rows=self.infer_rows,
                                         mode=self.mode, heads=self.heads,
@@ -395,6 +405,14 @@ class PredictAgent(NativeAgent):
         return _choose(logits, masks, decision_seeds, sample=self.sample, temperature=self.temperature)
 
 
+#: ``kernels=fused16``: the most a half-precision value may be from the float32 kernels' value of
+#: the same row at an MCTS agent's check before a model's first searches (the tolerance of
+#: ``SelfPlay.check_kernels``; rounding moved a value by at most 1.5e-3 on 53,000 real rows).
+HALF_VALUE_TOLERANCE = 1e-2
+#: The acting rows that check takes (the first of the agent's first decision).
+HALF_CHECK_ROWS = 64
+
+
 class MctsAgent(NativeAgent):
     """``MCTS``: one SearchPool search per decision.
 
@@ -429,8 +447,49 @@ class MctsAgent(NativeAgent):
     games are replayed from a seat's views with placeholder hidden cards and an RNG of
     their own, so only what the seat sees can be compared.
 
-    ``dedup`` (execution-only, on by default) evaluates byte-identical leaf rows once
-    (:class:`~catanrl.search.dedup.DedupEvaluator`, bitwise neutral).
+    ``dedup`` (execution-only, on by default) evaluates byte-identical leaf rows once, bitwise
+    neutral under a strict evaluator: in the engine's evaluation cache (``cache``, a
+    :class:`~catanrl.search.pool.NetworkCache` of ``CATANRL_EVAL_CACHE_MB`` megabytes, 256
+    unless set; ``cache_stats`` counts its leaves), which hashes the leaves' rows on the pool's
+    threads, keeps their outputs across rounds and decisions and hands the evaluator only the
+    rows it does not know. The table is this agent's and this network's alone: every
+    ``_set_model`` (the constructor, a ``bind`` to other dims) starts an empty one, and before
+    each decision's searches it is cleared if the evaluator is another object or a weight of
+    its network was written since (``NetworkCache.sync``). ``CATANRL_EVAL_CACHE_MB=0`` is the
+    path before it: :class:`~catanrl.search.dedup.DedupEvaluator` around the evaluator, which
+    hashes in Python, only where a merge can save a forward, and also merges the roots' rows
+    (the engine gives every root a row of its own). Neither the variable nor ``dedup`` is in
+    a key.
+
+    ``kernels=fused16`` (keyed: an agent of its own) searches on the half-precision kernels,
+    whose outputs are within half's rounding of ``fused``'s. A strict evaluator's rows are
+    still their own whatever their batch (an overflowing half included:
+    ``BatchEvaluator._resolve``), so the cache above and a replay hold as they do for
+    ``fused``. Before a model's first searches the agent holds the half values of up to
+    :data:`HALF_CHECK_ROWS` of the rows it is asked to act on against the float32 kernels' own
+    (``evaluator.exact``) and refuses to search past :data:`HALF_VALUE_TOLERANCE`: weights on
+    which half's rounding is no longer small are told at once, not found in a score.
+
+    On a CUDA device the searches' rounds go through self-play's pipeline
+    (:func:`~catanrl.search.pipeline.run_groups`): the leaves are collected into page-locked
+    rows, a round's forwards are queued without a wait between them, and the outputs are
+    waited for once a round. The chunks, their padding and the graphs are the evaluator's
+    own, and a strict evaluator's half overflow is resolved row by row there too
+    (``Pipeline(resolve=True)``), so the games are those of the serial loop
+    (:func:`~catanrl.search.pool.run_pools`). That loop stays for what the pipeline does not
+    queue (:meth:`_queue`: an evaluator that is not ``BatchEvaluator`` itself, such as the
+    Python dedup's wrapper or the analyst's ONNX session, and a CPU, where nothing is
+    asynchronous), and ``CATANRL_EVAL_PIPELINE=0`` sends every search through it (``=1``:
+    the pipeline on a CPU too). The variable is in no key.
+
+    ``groups`` (execution-only, 1 unless set) splits the searches of one ``act`` over that
+    many pools (``pools``; ``pool`` is the first), all on the one cache, which the pipeline
+    runs as its groups: the device evaluates one pool's leaves while the engine collects and
+    applies the others', as self-play's searches do. With ``reuse`` a stream's searches are
+    its env's pool's (env ``%`` groups, streams being ``env * max_players + seat``), so a
+    kept tree stays where it lives; without it the rows of a batch alternate. Every search
+    is its own seed and tree, so under a strict evaluator the games are those of one group,
+    bit for bit. Where the pipeline does not serve, the pools run in lockstep (``run_pools``).
     """
 
     key = "MCTS"
@@ -439,6 +498,12 @@ class MctsAgent(NativeAgent):
     def __init__(self, model, params, *, device, infer_rows, mode="strict") -> None:
         self.reuse = bool(_param(params, "reuse", False))
         self.dedup = bool(_param(params, "dedup", True))
+        #: Search groups (the spec's ``groups``; 1: every search in one pool).
+        self.groups = int(_param(params, "groups", 1))
+        if self.groups < 1:
+            raise ValueError("MCTS: groups counts search groups (>= 1)")
+        #: The pipeline's page-locked rows by group, kept across models and binds.
+        self._batches: dict = {}
         super().__init__(model, params, device=device, infer_rows=infer_rows, mode=mode, heads="both")
         # After super().__init__, which refuses a recurrent network while needs_memory is off.
         self.needs_memory = self.reuse
@@ -446,6 +511,10 @@ class MctsAgent(NativeAgent):
         self.needs_trackers = self.config.determinizations > 0
         self.tracker_mode = tracker_mode_of(params)
         self.temperature = float(_param(params, "temperature", 0.0))
+        #: "search": the engine's choice; "value": the best-valued final candidate (the spec's ``pick``).
+        self.pick = str(_param(params, "pick", "search") or "search")
+        if self.pick not in ("search", "value"):
+            raise ValueError(f"MCTS: pick is search or value, not {self.pick!r}")
         #: Seconds a decision may search (0: none; the spec's ``deadline``).
         self.deadline = float(_param(params, "deadline", 0.0))
         #: A ``time.monotonic()`` instant a caller sets to end the next decisions' search
@@ -459,14 +528,32 @@ class MctsAgent(NativeAgent):
 
     def _set_model(self, model) -> None:
         super()._set_model(model)
-        if self.dedup:
+        #: kernels=fused16: whether this model's half values were held against the float32 ones.
+        self._halves_checked = False
+        #: The engine's evaluation cache of this network's rows (None: ``dedup`` is off, or the
+        #: Python dedup stands in). A new one per model: nothing of another network is served.
+        self.cache: NetworkCache | None = None
+        megabytes = eval_cache_mb() if self.dedup else 0.0
+        # The pool's rows are stateless (a recurrent network's are not, and NativeAgent refuses
+        # one for MCTS before this); a table of under four entries would be no cache.
+        if megabytes > 0 and not self.evaluator.recurrent:
+            self.cache = NetworkCache(self.evaluator.num_actions, self.evaluator.num_players, megabytes)
+        elif self.dedup:
             self.evaluator = DedupEvaluator(self.evaluator)
+        #: ``CATANRL_EVAL_PIPELINE`` as the agent found it (None: unset; see :meth:`_queue`).
+        self.piped = eval_pipeline()
+        self._pipeline: Pipeline | None = None  # the evaluator's, built at its first searches
         if hasattr(self, "config"):
             self._make_pool()
 
     def _make_pool(self) -> None:
         self.config.max_players = int(self.dims["max_players"])
-        self.pool = make_pool(self.dims, self.level, self.config, critic_level=self._levels["critic_level"])
+        table = self.cache.table if self.cache is not None else None
+        #: A pool per search group, all on the one cache; ``pool`` is the first (the only one
+        #: without groups).
+        self.pools = [make_pool(self.dims, self.level, self.config, critic_level=self._levels["critic_level"],
+                                dice_state=self.dice_state, cache=table) for _ in range(self.groups)]
+        self.pool = self.pools[0]
         #: stream -> (search id, the game handed, the index played): a new pool drops them all.
         self._live: dict[int, tuple[int, cpp.Game, int]] = {}
         #: Streams that had a first decision: a later decision of any other stream is a harness error.
@@ -481,7 +568,13 @@ class MctsAgent(NativeAgent):
             raise ValueError("MCTS with dets searches worlds sampled from hand trackers")
         if self.reuse:
             streams, first = self._streams(len(games), streams, first)
+        if not self._halves_checked:
+            self._check_halves(rows)
         ids: list[int | None] = [None] * len(games)
+        # Each row's pool: its stream's with reuse (a kept tree stays in its pool), else by turns.
+        every = self._pools
+        pools = [self._pool_of(stream) for stream in streams] if self.reuse else \
+            [every[i % len(every)] for i in range(len(games))]
         try:
             if self.reuse:
                 # Advance before adding: add() balances lanes by the live searches.
@@ -489,36 +582,149 @@ class MctsAgent(NativeAgent):
             for i, (game, seed) in enumerate(zip(games, decision_seeds)):
                 if ids[i] is None:
                     tracker = trackers[i] if self.needs_trackers else None
-                    ids[i] = self.pool.add(game, seed=int(seed), tracker=tracker,
-                                           deal=self.tracker_mode if tracker is not None else None)
+                    ids[i] = pools[i].add(game, seed=int(seed), tracker=tracker,
+                                          deal=self.tracker_mode if tracker is not None else None)
                     self.counters["fresh"] += 1
             stop = time.monotonic() + self.deadline if self.deadline else None
             if self.stop_at is not None:
                 stop = self.stop_at if stop is None else min(stop, self.stop_at)
-            run_searches(self.pool, self.evaluator, batch_rows=len(ids) * self.config.max_pending, stop=stop)
+            if self.cache is not None:
+                # Nothing is pending here. Clears unless the table holds this evaluator's outputs
+                # for its network's weights as they are now.
+                self.cache.sync(self.evaluator)
+            self._search(pools, stop)
             if stop is not None:
-                self.counters["cut"] += sum(not self.pool.done(sid) for sid in ids)
-            choices = [int(self.pool.select(sid, self.temperature)) for sid in ids]
+                self.counters["cut"] += sum(not pool.done(sid) for pool, sid in zip(pools, ids))
+            choices = [self._allowed(pool, sid, self._picked(pool, sid, int(pool.select(sid, self.temperature))),
+                                     None if masks is None else masks[i])
+                       for i, (pool, sid) in enumerate(zip(pools, ids))]
             self.counters["decisions"] += len(ids)
-            for sid in ids:
-                self._record(self.pool.stats(sid))
+            for pool, sid in zip(pools, ids):
+                self._record(pool.stats(sid))
             if self.reuse:
                 for i, stream in enumerate(streams):
                     self._live[stream] = (ids[i], games[i], choices[i])
             else:
-                for sid in ids:
-                    self.pool.remove(sid)
+                for pool, sid in zip(pools, ids):
+                    pool.remove(sid)
             return np.array(choices, dtype=np.int64)
         except BaseException:
-            # Leave the pool empty whatever failed (the live searches too: their streams are
-            # out of step with the pool), so the error is the real one and the agent keeps working.
-            if self.pool.pending:
-                self.pool.cancel()
-            for sid in list(self.pool.ids):
-                self.pool.remove(sid)
+            # Leave the pools empty whatever failed (the live searches too: their streams are
+            # out of step with the pools), so the error is the real one and the agent keeps working.
+            for pool in every:
+                if pool.pending:
+                    pool.cancel()
+                for sid in list(pool.ids):
+                    pool.remove(sid)
             self._live.clear()
             self._started.clear()
             raise
+
+    def _picked(self, pool: cpp.SearchPool, sid: int, choice: int) -> int:
+        """The move the search plays: its own ``choice``, or with ``pick=value`` the best-valued
+        of the root's final candidates (the actions with at least three quarters of the most
+        visits: a Gumbel root's last two survivors, whose visits are equal to within one, the
+        third having about half). The search's choice stands where it is one of the best-valued
+        (``counters['repicked']`` counts the decisions it does not)."""
+        if self.pick != "value":
+            return choice
+        visits = np.asarray(pool.visits(sid), dtype=np.int64)
+        q = np.asarray(pool.q(sid), dtype=np.float64)
+        final = (4 * visits >= 3 * max(1, int(visits.max()))) & np.isfinite(q)
+        if not final.any():
+            return choice
+        best = float(q[final].max())
+        if final[choice] and q[choice] >= best:
+            return choice
+        self.counters["repicked"] += 1
+        return int(np.flatnonzero(final & (q >= best))[0])
+
+    def _allowed(self, pool: cpp.SearchPool, sid: int, choice: int, mask: np.ndarray | None) -> int:
+        """The search's ``choice`` if the caller's ``mask`` allows it, which is every time the
+        mask is the game's own legal actions (the harness). A caller that allows fewer (the
+        OpenHex bridge leaves out the one-card Year of Plenty of a short bank, no move there)
+        gets the most visited of the root actions it allows (the first of equals), or with none
+        of them visited the one with the largest root prior; ``counters['masked']`` counts
+        these. The search itself runs on the game as it is. A mask that allows nothing, or is
+        not over the pool's actions, leaves the choice alone."""
+        if mask is None:
+            return choice
+        allowed = np.asarray(mask).reshape(-1) > 0
+        if len(allowed) != int(pool.action_size) or allowed[choice] or not allowed.any():
+            return choice
+        self.counters["masked"] += 1
+        visits = np.where(allowed, pool.visits(sid).astype(np.float64), -1.0)
+        if visits.max() > 0:
+            return int(np.argmax(visits))
+        priors = np.asarray(pool.root_priors(sid), dtype=np.float64).reshape(-1, len(allowed)).sum(axis=0)
+        return int(np.argmax(np.where(allowed, priors, -1.0)))
+
+    @property
+    def _pools(self) -> Sequence[cpp.SearchPool]:
+        """The groups' pools: ``pool`` alone without groups."""
+        return [self.pool] if self.groups == 1 else self.pools
+
+    def _pool_of(self, stream: int) -> cpp.SearchPool:
+        """The pool of ``stream``'s searches: its env's group (env ``%`` groups, as self-play's
+        games), at every decision of the stream, so its kept tree is found where it was left."""
+        return self._pools[stream // int(self.dims["max_players"]) % self.groups]
+
+    def _queue(self) -> Pipeline | None:
+        """The pipeline the next searches' forwards are queued on, or None where they run in
+        the serial loop: ``CATANRL_EVAL_PIPELINE=0``; a CPU, unless the variable is 1; and an
+        evaluator whose forwards the pipeline does not queue (anything but ``BatchEvaluator``
+        itself: the Python dedup's wrapper, the analyst's ONNX session, a subclass with a call
+        of its own). Asked at every decision, of the evaluator as it is then (callers swap
+        it), and built once per evaluator, on the agent's page-locked rows."""
+        evaluator = self.evaluator
+        if self.piped is False or not isinstance(evaluator, BatchEvaluator) or evaluator.recurrent:
+            return None
+        if self.piped is None and evaluator.device.type != "cuda":
+            return None
+        if self._pipeline is None or self._pipeline.evaluator is not evaluator:
+            # resolve: a strict half overflow row by row, as the evaluator's own call (fused16).
+            self._pipeline = Pipeline(evaluator, self._batches, resolve=True)
+        return self._pipeline if self._pipeline.queued else None
+
+    def _search(self, pools: Sequence[cpp.SearchPool], stop: float | None) -> None:
+        """Run the searches of one ``act`` (``pools``: each row's pool) to the end or to
+        ``stop``. Every pool with a row takes its searches' leaves per round: as the groups of
+        the pipeline (one group without ``groups``), or in lockstep where it does not serve
+        (``run_pools``: the one pool's serial loop without ``groups``)."""
+        every = self._pools
+        active = [pool for pool in every if any(p is pool for p in pools)] or every[:1]
+        batch_rows = [sum(p is pool for p in pools) * self.config.max_pending for pool in active]
+        pipeline = self._queue()
+        if pipeline is None:
+            run_pools(active, self.evaluator, batch_rows=batch_rows, stop=stop)
+        else:
+            run_groups([Group([pool], [rows]) for pool, rows in zip(active, batch_rows)], pipeline, stop=stop)
+
+    def _check_halves(self, rows) -> None:
+        """``kernels=fused16``, once per model and before anything is searched with it: the half
+        values of the first :data:`HALF_CHECK_ROWS` acting rows against the float32 kernels' on
+        the weights the halves were converted from (``BatchEvaluator.exact``), within
+        :data:`HALF_VALUE_TOLERANCE` or a RuntimeError (raised at every decision until a model
+        passes). The rows are the network's own: the fused kernels run networks that read no
+        critic block. Evaluations only, with the evaluator's counters put back: the games are
+        the ones of an agent that checks nothing. A row whose half overflows passes, as it
+        takes the float32 outputs."""
+        inner = self.evaluator.evaluator if isinstance(self.evaluator, DedupEvaluator) else self.evaluator
+        if getattr(inner, "kernels", "torch") == "fused16" and len(rows):
+            sample = np.ascontiguousarray(rows[:HALF_CHECK_ROWS], dtype=np.float32)
+            names = ("rows", "forwards", "exact_forwards", "exact_rows")
+            counts = [getattr(inner, name) for name in names]
+            try:
+                gap = float(np.abs(inner(sample)[1] - inner.exact(sample)[1]).max())
+            finally:
+                for name, count in zip(names, counts):
+                    setattr(inner, name, count)
+            if not gap <= HALF_VALUE_TOLERANCE:  # (a NaN is refused too)
+                raise RuntimeError(
+                    f"kernels=fused16: the half-precision values are {gap:.2g} from the float32 kernels' on "
+                    f"{len(sample)} acting rows (rounding moves them by about 1e-3; the most allowed is "
+                    f"{HALF_VALUE_TOLERANCE:g}): search this network with kernels=fused")
+        self._halves_checked = True
 
     @staticmethod
     def _streams(n: int, streams, first) -> tuple[list[int], list[bool]]:
@@ -538,7 +744,7 @@ class MctsAgent(NativeAgent):
         for i, (game, stream, fresh) in enumerate(zip(games, streams, first)):
             if fresh:
                 for stale in self._stale(stream):
-                    self.pool.remove(self._live.pop(stale)[0])
+                    self._pool_of(stale).remove(self._live.pop(stale)[0])
                     self.counters["dropped_first"] += 1
                 self._started.add(stream)
                 continue
@@ -560,12 +766,13 @@ class MctsAgent(NativeAgent):
                 same = self._same_view(prev, expected, game)
             else:
                 raise ValueError(f"reuse_check must be exact or view, not {self.reuse_check!r}")
-            if same and self.pool.advance(sid, chosen):
+            pool = self._pool_of(stream)
+            if same and pool.advance(sid, chosen):
                 ids[i] = sid
                 self.counters["reused"] += 1
             else:
                 self.counters["refused_engine" if same else "refused_diverged"] += 1
-                self.pool.remove(sid)
+                pool.remove(sid)
 
     def _same_view(self, prev: cpp.Game, expected: cpp.Game, game: cpp.Game) -> bool:
         """Whether ``game`` is ``expected`` (``prev`` plus the action played) as far as
@@ -607,7 +814,7 @@ class MctsAgent(NativeAgent):
         drops them alike; the server bridge sees the game's last message and calls this,
         so a finished game's searches do not linger until a new game takes its slot."""
         for stream in self._live_in(env):
-            self.pool.remove(self._live.pop(stream)[0])
+            self._pool_of(stream).remove(self._live.pop(stream)[0])
             self.counters["dropped_over"] += 1
         players = int(self.dims["max_players"])
         self._started -= {s for s in self._started if s // players == env}
@@ -622,6 +829,20 @@ class MctsAgent(NativeAgent):
     def _live_in(self, env: int) -> list[int]:
         players = int(self.dims["max_players"])
         return [s for s in self._live if s // players == env]
+
+    @property
+    def cache_stats(self) -> dict[str, int]:
+        """The engine cache's counts since this model was set (empty without one): ``leaves``
+        searched, ``forwarded`` (those that took a row in a batch), ``hits`` (outputs from the
+        table), ``repeats`` (another leaf's row of their round), and the table's ``stored``,
+        ``replaced``, ``entries``, ``capacity`` and ``clears``."""
+        if self.cache is None:
+            return {}
+        table, stats = self.cache.table, self.cache.table.stats
+        counts = {name: int(getattr(stats, name)) for name in ("leaves", "hits", "repeats", "stored", "replaced",
+                                                               "entries", "clears")}
+        return {**counts, "forwarded": counts["leaves"] - counts["hits"] - counts["repeats"],
+                "capacity": int(table.capacity)}
 
     def _record(self, stats: cpp.SearchStats) -> None:
         for name in ("nodes", "evaluations", "simulations", "coalesced_outcomes", "transpositions", "max_depth"):

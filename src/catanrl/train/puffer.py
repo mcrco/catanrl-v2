@@ -51,11 +51,44 @@ docs/experiments-implementation.md are handled here:
   ``amp/probe_logprob_gap_max``). The scaler's state rides in the trainer
   state. float16 needs fp16 tensor cores on CUDA (compute capability 7.0+)
   or the CPU (smoke runs and tests); float32 and bfloat16 are untouched.
+* ``obs.dice_state`` (optional, :data:`catanrl.config.OPTIONAL`) gives the VecEnv's
+  rows and the network the dice input (the balanced dice state, globally and on each
+  tile: :data:`catanrl.envs.encoding.DICE_STATE`); every epoch then
+  logs ``dice/weight_norm`` and the sensitivity probe ``dice/probe_*``
+  (:mod:`catanrl.train.dice_probe`), whose fixed batch rides in the trainer state.
 * ``train.stop_epoch`` (optional, :data:`catanrl.config.TRAIN_OPTIONAL`) ends
   the run after that epoch: its checkpoint, status finished (so the runner
   plays the finals and a relaunch does not resume it). The learning-rate
   schedule is still the whole ``total_timesteps``' (PuffeRL's cosine), so the
   run follows the first ``stop_epoch`` epochs of the full run's.
+* ``train.luck_baseline`` (optional, :data:`catanrl.config.TRAIN_OPTIONAL`; off: the plain
+  PPO, bitwise) subtracts chance luck from the returns (:mod:`catanrl.train.luck`): the
+  VecEnv records every step's chance events, the rollout values their outcomes with its own
+  network, and :meth:`CatanPuffeRL.apply_luck` subtracts each row's luck from the stored
+  rewards before the update, so the advantages and the critic's lambda targets are built
+  from luck-corrected residuals. The critic's targets are then not clamped to [0, 1].
+  ``train.luck_fraction`` (optional, in (0, 1)) covers that share of the events. Every
+  epoch logs ``luck/*``: the luck's size, the variance of the advantages and targets with
+  and without it on the same rollout, the events and outcome rows per decision and the
+  time of the extra forwards.
+* ``train.luck_moves`` (optional, with ``luck_baseline``; off: ``luck_baseline`` alone,
+  bitwise) also subtracts, from every seat that did not move, the luck of the mover's sampled
+  action: the value after the action played minus the policy-weighted mean over all its legal
+  actions (:mod:`catanrl.train.luck`). The VecEnv records where every legal action of a
+  decision leads and the rollout values those positions too. More ``luck/*``: the moves,
+  legal actions and rows per decision, the move luck's size and the variances with the chance
+  luck alone.
+* ``train.luck_kernels`` (optional, with ``luck_baseline``; ``torch`` or unset: the luck rows on
+  the rollout's own module, bitwise as before the key) ``fused`` / ``fused16`` values the luck
+  rows with the search's CUDA kernels (:class:`catanrl.train.luck.LuckKernels`), folded from
+  the live weights before every rollout, value head only; every term of a luck then comes from
+  the kernels (byte-identical rows are counted, not skipped: they are about 1%). More
+  ``luck/*``: ``duplicate_share``, ``valued_rows_per_decision``, ``exact_steps``,
+  ``refresh_s``. CUDA only.
+* ``train.rollout_kernels`` (optional; ``torch`` or unset: the module) ``fused`` / ``fused16`` runs
+  the rollout's policy forwards on the same kernels
+  (:class:`catanrl.train.puffer_policy.RolloutKernels`); the update stays the module's. Logs
+  ``rollout/exact_steps`` (steps run again in float32). CUDA only, same networks.
 """
 
 from __future__ import annotations
@@ -70,12 +103,14 @@ from typing import Any
 import torch
 
 from catanrl._puffer import import_pufferl
-from catanrl.envs.encoding import action_size, critic_level_of, dims_for, row_layout
+from catanrl.envs.encoding import action_size, critic_level_of, dice_state_of, dims_for, row_layout
 from catanrl.envs.puffer import make_vecenv, plan_env
 from catanrl.models import CatanModel, build_model, normalize_levels
 from catanrl.seeding import derive_seed as _derive_seed
 from catanrl.seeding import determinism, rng_state, set_rng_state
 from catanrl.seeding import seed_everything as _seed_everything
+from catanrl.train.dice_probe import STATE_KEY as DICE_PROBE_KEY
+from catanrl.train.dice_probe import DiceProbe
 from catanrl.train.puffer_policy import PufferPolicy
 from catanrl.train.select import Selector
 
@@ -98,7 +133,9 @@ RUNNER_KEYS = frozenset({
 })
 #: Keys of the ``train`` section that catanrl reads and PuffeRL does not.
 CATANRL_TRAIN_KEYS = frozenset({"algo", "lr_schedule", "kl_target", "lr_min", "lr_max", "log_interval",
-                                "muon_exclude", "muon_exclude_lr", "aux_coef", "freeze", "stop_epoch"})
+                                "muon_exclude", "muon_exclude_lr", "aux_coef", "freeze", "stop_epoch",
+                                "luck_baseline", "luck_fraction", "luck_moves", "luck_kernels",
+                                "rollout_kernels", "layer_products"})
 
 
 def resolve_device(device: str) -> str:
@@ -235,8 +272,12 @@ class CatanPuffeRL(pufferl.PuffeRL):
                 raise ValueError("float16 is catanrl's autocast: PuffeRL's config must be float32 with amp off "
                                  "(puffer_config)")
             self.scaler = torch.amp.GradScaler(self.amp_device)
+        #: obs.dice_state: the dice input's usage checks (dice/*), None without the input.
+        self.dice_probe: DiceProbe | None = None
         super().__init__(config, vecenv, policy, logger=self.capture)
         try:  # a refusal here must stop PuffeRL's non-daemon utilization thread, or the process never exits
+            if dice_state_of(self.model.levels):
+                self.dice_probe = DiceProbe(self.model)
             if frozen:
                 drop_frozen(self.optimizer)
             if muon_exclude:
@@ -293,6 +334,8 @@ class CatanPuffeRL(pufferl.PuffeRL):
             **self.extra_state,
             **({"grad_scaler": self.scaler.state_dict(), "amp_skipped_total": self.amp_skipped_total}
                if self.scaler is not None else {}),
+            **({DICE_PROBE_KEY: self.dice_probe.rows}
+               if self.dice_probe is not None and self.dice_probe.rows is not None else {}),
         }
 
     def restore(self, state: Mapping[str, Any]) -> None:
@@ -310,6 +353,8 @@ class CatanPuffeRL(pufferl.PuffeRL):
         if self.scaler is not None and state.get("grad_scaler") is not None:  # none: a fork of a float32 run
             self.scaler.load_state_dict(state["grad_scaler"])
             self.amp_skipped_total = int(state.get("amp_skipped_total", 0))
+        if self.dice_probe is not None:  # the probe's fixed batch, once the first epoch took it
+            self.dice_probe.restore(state)
 
     # ------------------------------------------------------------ checkpoints
 
@@ -373,7 +418,7 @@ class CatanPuffeRL(pufferl.PuffeRL):
             logits, _ = self.policy(rows, state)
             _, logprob, _ = pufferl.pufferlib.pytorch.sample_logits(logits, action=actions)
             logratio = logprob.reshape(stored.shape) - stored
-            acting = self.uncompiled_policy.acting_mask(obs)
+            acting = self.uncompiled_policy.acted(obs)  # every acting step: the probe reads no advantage
             gap = logratio[acting].abs()
             kl = ((logratio.exp() - 1.0) - logratio)[acting]
         if not gap.numel():
@@ -390,7 +435,10 @@ class CatanPuffeRL(pufferl.PuffeRL):
         decisions = env.decisions
         self.uncompiled_policy.begin_rollout()
         self.evaluate()
+        if self.uncompiled_policy.luck is not None:
+            self.uncompiled_policy.luck.finish(self.uncompiled_policy)  # runtime.luck_async: the rows still out
         collected = time.time()
+        luck = self.apply_luck(env.decisions - decisions, collected - start)
         self.decisions += env.decisions - decisions
         self.last_log_time = 0.0  # PuffeRL logs at most every 0.25 s otherwise
         self.capture.logs = None
@@ -423,6 +471,12 @@ class CatanPuffeRL(pufferl.PuffeRL):
         logs.update({f"environment/{k}": v for k, v in env.take_stats().items()})
         logs.update({f"critic/{k}": v for k, v in self.uncompiled_policy.pop_calibration().items()})
         logs.update({f"aux/{k}": v for k, v in self.uncompiled_policy.pop_aux().items()})
+        if self.dice_probe is not None:
+            logs.update(self.dice_probe.metrics(self.model, self.observations, self.epoch))
+        if luck is not None:
+            luck.update(self.uncompiled_policy.pop_luck())
+            logs.update({f"luck/{k}": v for k, v in luck.items()})
+        logs.update({f"rollout/{k}": v for k, v in self.uncompiled_policy.pop_rollout_kernels().items()})
         if self.scaler is not None:
             logs.update(probe)
             logs.update({"amp/scale": self.scaler.get_scale(), "amp/optimizer_steps": self.amp_steps,
@@ -431,6 +485,77 @@ class CatanPuffeRL(pufferl.PuffeRL):
         if self._checkpoint_due:
             self.save_checkpoint()
         return logs
+
+    def apply_luck(self, decisions: int, collect_s: float) -> dict[str, float] | None:
+        """train.luck_baseline: subtract the rollout's luck from the stored rewards, so every
+        residual PuffeRL's advantage kernel forms is ``reward + gamma V' - V - luck``, for the
+        policy's advantages and the critic's targets alike. Returns the epoch's ``luck/*``
+        metrics (None without the option, and the rewards are untouched).
+
+        On the same rollout, with and without the luck, over the steps that have a residual
+        (all but a segment's last) of the rows that acted: ``advantage_var[_raw]``, the
+        variance of the critic's advantages (lambda-returns minus values, every ratio 1, at
+        the critic's discount: the error its targets carry), ``mc_advantage_var[_raw]``, the
+        same at lambda 1 (returns to the game's end or the segment's last value), and
+        ``target_var[_raw]``, the variance of the lambda targets themselves; ``*_ratio`` is
+        corrected over raw. ``abs_mean``, ``mean`` and ``std`` are the luck's per step.
+
+        With ``train.luck_moves`` the luck is the chance luck plus the move luck of the other
+        seats' sampled actions, and "corrected" means both: ``move_abs_mean`` and
+        ``move_std`` are the move luck's per step, and ``advantage_var_chance[_ratio]`` /
+        ``mc_advantage_var_chance[_ratio]`` the variances with the chance luck alone, on the
+        same rollout."""
+        baseline = self.uncompiled_policy.luck
+        if baseline is None:
+            return None
+        config = self.config
+        luck = torch.from_numpy(baseline.luck).to(self.rewards.device)
+        gamma = config.get("critic_gamma")
+        gamma = float(config["gamma"] if gamma is None else gamma)
+        ones = torch.ones_like(self.ratio)
+
+        def advantages(lam: float, rewards: torch.Tensor | None = None) -> torch.Tensor:
+            return pufferl.compute_puff_advantage(self.values, self.rewards if rewards is None else rewards,
+                                                  self.terminals, ones, torch.zeros_like(self.values), gamma,
+                                                  lam, 1.0, 1.0)
+
+        lam = float(config["gae_lambda"])
+        steps = self.uncompiled_policy.acted(self.observations).any(dim=1, keepdim=True).expand_as(luck).clone()
+        steps[:, -1] = False
+        count = int(steps.sum())
+        raw = (advantages(lam), advantages(1.0))
+        moves = None if baseline.move_luck is None else torch.from_numpy(baseline.move_luck).to(self.rewards.device)
+        chance_only = None
+        if moves is not None:
+            without_moves = self.rewards - (luck - moves)
+            chance_only = (advantages(lam, without_moves), advantages(1.0, without_moves))
+        self.rewards.sub_(luck)
+        corrected = (advantages(lam), advantages(1.0))
+        out = baseline.pop_stats(decisions, collect_s)
+        if count > 1:
+            def var(x: torch.Tensor) -> float:
+                return float(x[steps].var())
+
+            step_luck = luck[:, 1:][steps[:, :-1]]  # the luck of the transition out of each counted step
+            out.update(abs_mean=float(step_luck.abs().mean()), mean=float(step_luck.mean()),
+                       std=float(step_luck.std()))
+            for name, before, after in (("advantage_var", raw[0], corrected[0]),
+                                        ("mc_advantage_var", raw[1], corrected[1]),
+                                        ("target_var", raw[0] + self.values, corrected[0] + self.values)):
+                a, b = var(before), var(after)
+                out[f"{name}_raw"], out[name] = a, b
+                if a > 0:
+                    out[f"{name}_ratio"] = b / a
+            if moves is not None:
+                step_moves = moves[:, 1:][steps[:, :-1]]
+                out.update(move_abs_mean=float(step_moves.abs().mean()), move_std=float(step_moves.std()))
+                for name, before, after in (("advantage_var", raw[0], chance_only[0]),
+                                            ("mc_advantage_var", raw[1], chance_only[1])):
+                    a, b = var(before), var(after)
+                    out[f"{name}_chance"] = b
+                    if a > 0:
+                        out[f"{name}_chance_ratio"] = b / a
+        return out
 
     def _adapt_lr(self, logs: dict[str, Any]) -> None:
         """rl_games' KL-adaptive step size (v1's ``kl-adaptive``), when configured."""
@@ -472,10 +597,11 @@ def check_bindable(model: CatanModel, plan: Any) -> None:
 
 def build_policy_model(cfg: Mapping[str, Any], dims: Mapping[str, int]) -> CatanModel:
     obs = cfg.get("obs") or {}
-    levels = normalize_levels({"level": obs.get("level", "private"), "critic_level": obs.get("critic_level")})
+    levels = normalize_levels({"level": obs.get("level", "private"), "critic_level": obs.get("critic_level"),
+                               "dice_state": bool(obs.get("dice_state", False))})
     critic = critic_level_of(levels["level"], levels["critic_level"])
     return build_model(cfg["model"], dims=dims, levels=levels, num_actions=action_size(dims),
-                       layout=row_layout(dims, levels["level"], critic))
+                       layout=row_layout(dims, levels["level"], critic, dice_state_of(levels)))
 
 
 def _lr_schedule(train: Mapping[str, Any]) -> dict[str, Any]:
@@ -539,7 +665,7 @@ def check_policy_frozen(model: CatanModel, games: Sequence[Any] = ()) -> None:
 
     levels = model.levels
     obs = encode_positions(select_positions(model.dims, 2, games), model.dims, levels["level"],
-                           levels.get("critic_level"))
+                           levels.get("critic_level"), dice_state_of(levels))
     device = next(model.parameters()).device
     with torch.enable_grad():
         logits = model.policy_logits(torch.from_numpy(obs).to(device))
@@ -654,19 +780,77 @@ def _train_ppo(variant, writer, cfg, seed, launch, env_cfg, train, runtime, stri
             check_policy_frozen(model, [spec.game for spec in plan.specs])
     device = resolve_device(runtime.get("device", "auto"))
     half = amp_dtype(train, device)  # float16's device check, before the VecEnv's threads start
+    luck_kernels = train.get("luck_kernels") or "torch"
+    if luck_kernels != "torch":  # refused before the VecEnv's threads start, and before the device is touched
+        from catanrl.train.luck import check_luck_kernels
+
+        if not train.get("luck_baseline", False):
+            raise ValueError("train.luck_kernels needs train.luck_baseline: true")
+        check_luck_kernels(model, luck_kernels, device)
+    if runtime.get("luck_async") and (luck_kernels == "torch" or train.get("luck_moves", False)):
+        raise ValueError("runtime.luck_async needs train.luck_kernels fused / fused16, without train.luck_moves")
+    if (train.get("layer_products") or "float32") == "bf16":
+        from catanrl.models.graph_sparse import set_half_products
+
+        set_half_products(model)  # before anything compiles it
+    if runtime.get("fused_turns"):
+        from catanrl.models.graph_sparse import set_fused_turns
+
+        set_fused_turns(model)
+    rollout_kernels = train.get("rollout_kernels") or "torch"
+    if rollout_kernels != "torch":
+        from catanrl.train.luck import check_luck_kernels
+
+        check_luck_kernels(model, rollout_kernels, device, "train.rollout_kernels")
     model.to(device)
 
     obs = cfg.get("obs") or {}
     level = obs.get("level", "private")
     rollout_seed = _derive_seed(seed, "rollout", launch)
+    luck_on = bool(train.get("luck_baseline", False))
+    luck_moves = luck_on and bool(train.get("luck_moves", False))
+    if luck_on and getattr(model, "recurrent", False):
+        raise ValueError("train.luck_baseline needs a feed-forward network (a recurrent one would need each "
+                         "chance outcome's memory)")
     vecenv = make_vecenv(
         plan, num_envs=int(env_cfg["num_envs"]), level=level, critic_level=obs.get("critic_level"),
         threads=int(runtime.get("threads", 1)), seed=rollout_seed,
-        log_interval=int(train.get("log_interval", 32)),
+        log_interval=int(train.get("log_interval", 32)), dice_state=dice_state_of(model.levels),
+        **({"luck": True, "luck_fraction": float(train.get("luck_fraction", 1.0))} if luck_on else {}),
+        **({"luck_moves": True} if luck_moves else {}),
     )
     critic_gamma = train["critic_gamma"] if train["critic_gamma"] is not None else float(train["gamma"])
+    luck = None
+    if luck_on:
+        from catanrl.train.luck import LuckBaseline
+
+        luck = LuckBaseline(vecenv.envs[0], horizon=int(train["bptt_horizon"]),
+                            chunk=int(train["max_minibatch_size"]), **({"moves": True} if luck_moves else {}),
+                            **({"own_values": True, "count_duplicates": True} if luck_kernels != "torch" else {}),
+                            **({"background": True} if runtime.get("luck_async") else {}))
+    kernels = None
+    if luck_kernels != "torch":
+        from catanrl.train.luck import LuckKernels
+
+        try:
+            kernels = LuckKernels(model, luck_kernels, device)
+        except BaseException:
+            vecenv.close()
+            raise
+    policy_kernels = None
+    if rollout_kernels != "torch":
+        from catanrl.train.puffer_policy import RolloutKernels
+
+        try:
+            policy_kernels = RolloutKernels(model, rollout_kernels, device, share=kernels)
+        except BaseException:
+            vecenv.close()
+            raise
     policy = PufferPolicy(model, num_rows=vecenv.num_agents, compile=bool(runtime.get("compile", False)),
-                          critic_gamma=critic_gamma, aux_coef=_aux_coef(train, model), amp_dtype=half)
+                          critic_gamma=critic_gamma, aux_coef=_aux_coef(train, model), amp_dtype=half,
+                          **({"luck": luck} if luck is not None else {}),
+                          **({"luck_kernels": kernels} if kernels is not None else {}),
+                          **({"rollout_kernels": policy_kernels} if policy_kernels is not None else {}))
     config = puffer_config(train, runtime, rows=vecenv.num_agents, seed=rollout_seed,
                            data_dir=str(getattr(writer, "path", ".")), strict=strict, recurrent=policy.recurrent)
     stop_epoch = train.get("stop_epoch")
