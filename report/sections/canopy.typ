@@ -4,6 +4,8 @@
 
 Marco asked for this benchmark "before anything else". Canopy is a Rust AlphaZero that calls its Catan bot the strongest public 1v1 agent, with no published win rates (@sec:az). Our bot is stronger both raw and with search (rows 3 and 2). Three rows are parked: Marco is choosing between our rules and OpenHex's 1v1 rules (Canopy's training rules) against the retrained 1v1 bot.
 
+_The `CANOPY` agent, its bridge patches (`third_party/canopy/`) and the `canopy-*` configs were removed from the tree on 2026-12-18; `fe4fafa` is the last commit that holds them. The rows below stand as played, and their records can no longer be replayed from the current tree._
+
 #figure(
   btable(
     columns: (auto, 1fr, auto, auto, auto, auto),

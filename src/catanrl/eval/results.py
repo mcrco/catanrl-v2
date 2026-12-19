@@ -15,10 +15,8 @@ stdout every 30 s says how far it is (:class:`Progress`). Each start appends a
 segment: its execution (device class, CPU capability, torch, numpy, and
 ``infer_rows`` on GPUs) and a provenance capture with patches. Resuming
 under another execution needs ``allow_mixed`` (the record is marked) or
-``restart_partial`` (the partial games are set aside). A segment of a GPU
-Canopy build also records ``canopy_detail`` (the NVRTC file, CUBECL_*
-variables, a cubecl.toml), compared like the execution when the earlier
-segment has one. A forfeit makes the record ``valid: false``.
+``restart_partial`` (the partial games are set aside). A forfeit makes the
+record ``valid: false``.
 
 ``harness="catanatron"`` plays the same schedule with Catanatron players
 (:mod:`catanrl.eval.catanatron`: the only harness for ``LLM`` agents); the
@@ -29,13 +27,7 @@ ignores. Rows of a game
 with a domestic trade (a ``TRADE`` seat at the table) carry ``trades`` (offers,
 accepts, confirms and cancels per seat: :data:`TRADE_KEYS`), an outcome the
 summary totals per slot with the cancel rate; other rows are as they always
-were. Rows of a game with a
-``CANOPY`` seat (:mod:`catanrl.canopy`, native harness) carry ``canopy``: per slot, that seat's
-decisions, Canopy's search modes, tree reuse, fallbacks (a Canopy choice the engine does not
-offer, played as its best offered one and logged), rule mismatches seen (Canopy-legal actions
-the engine refuses) and timings, totalled per slot in the summary; like ``llm`` it is not an
-outcome. Such a record's ``code`` also holds the ``canopy`` component (the adapter's code,
-:data:`catanrl.provenance.EXTRAS`), and its lineup entry the release's hashes. A record with
+were. A record with
 a real language model (not a stub) in its lineup is :class:`Unreplayable`:
 ``verify`` refuses it unless forced, since the model never answers the same
 way twice and every replayed game is paid for.
@@ -66,6 +58,7 @@ class ExecutionMismatch(RuntimeError):
 
 HARNESSES = ("native", "catanatron")
 #: Row keys that are not outcomes (dropped from games_sha256 and from verify's comparison).
+#: ``canopy``: the seat stats in the rows of the stored records against Canopy (its agent is gone).
 NOT_OUTCOME = ("segment", "llm", "canopy")
 #: The per-seat counts a trading row's ``trades`` holds, in order: the trade steps a learner
 #: seat played (the harness's ``TRADE_COUNTS`` maps the engine's action types to them).
@@ -143,53 +136,12 @@ def _play_games(agents, fill_agent, games, suite, harness, *, device, num_envs, 
     try:
         play_schedule(natives, games, fill=fill_native, device=device, num_envs=int(num_envs or 256),
                       threads=int(threads or 8), infer_rows=infer_rows, suite=suite,
-                      on_game=_with_canopy(slots, games, on_game))
+                      on_game=on_game)
     finally:
         for agent in slots:
             close = getattr(agent, "close", None)
             if close is not None:
                 close()
-
-
-def _with_canopy(slots: Sequence[Any], games: Sequence[Any], on_game):
-    """``on_game`` with each row's ``canopy`` entry (per slot: the CANOPY seat's stats in that
-    game, None for other slots) when a CANOPY agent plays; ``on_game`` itself otherwise."""
-    canopy = {slot for slot, agent in enumerate(slots) if hasattr(agent, "pop_game")}
-    if not canopy:
-        return on_game
-    from catanrl.seeding import derive_seed
-
-    by_id = {g.game_id: g for g in games}
-
-    def wrapped(row: dict) -> None:
-        scheduled = by_id[row["game_id"]]
-        entry: list[dict | None] = [None] * len(slots)
-        for seat, slot in enumerate(scheduled.seats):
-            if slot in canopy:
-                # The harness's first decision seed of the seat: the agent's key for the game.
-                first = derive_seed(int(scheduled.game_seed), "decide", int(scheduled.rotation), seat, 0)
-                stats = slots[slot].pop_game(first)
-                if stats is None:
-                    raise RuntimeError(f"{row['game_id']}: the CANOPY seat {seat} has no stats")
-                entry[slot] = stats if entry[slot] is None else _merge_counts(entry[slot], stats)
-        on_game({**row, "canopy": entry})
-
-    return wrapped
-
-
-def _merge_counts(a: Mapping[str, Any], b: Mapping[str, Any]) -> dict:
-    out = dict(a)
-    for k, v in b.items():
-        if isinstance(v, (int, float)) and not isinstance(v, bool):
-            out[k] = out.get(k, 0) + v
-        elif isinstance(v, list):
-            out[k] = [*out.get(k, []), *v]
-        elif isinstance(v, dict):
-            merged = dict(out.get(k, {}))
-            for kk, vv in v.items():
-                merged[kk] = merged.get(kk, 0) + vv
-            out[k] = merged
-    return out
 
 
 @dataclass(frozen=True)
@@ -228,36 +180,30 @@ class EvalRecord:
 def _resolve(lineup: Sequence[Any], suite: Suite, fill: Any, harness: str):
     """Resolved agents for this suite's games (a resolved agent is re-resolved from its
     canonical spec, so its fairness is judged on these games)."""
-    from catanrl.canopy import resolve
+    from catanrl.agents import ResolvedAgent, resolve_agent
 
     def one(spec: Any):
-        return resolve(spec, harness=harness, games=suite.games())
+        if isinstance(spec, ResolvedAgent):
+            spec = spec.canonical
+        return resolve_agent(spec, harness=harness, games=suite.games())
 
     return [one(a) for a in lineup], (one(fill) if fill is not None else None)
 
 
-def code_extras(entries: Sequence[Any]) -> tuple[str, ...]:
-    """The :data:`catanrl.provenance.EXTRAS` components a lineup runs (agents or key dicts)."""
-    from catanrl.canopy import lineup_has_canopy
-
-    return ("canopy",) if lineup_has_canopy(entries) else ()
-
-
-def _code_id(harness: str, extras: tuple[str, ...]) -> dict:
+def _code_id(harness: str) -> dict:
     from catanrl.provenance import code_id
 
-    # Without extras, the call every record made before extras existed.
-    return code_id("eval", harness, extras=extras) if extras else code_id("eval", harness)
+    return code_id("eval", harness)
 
 
 def key_code_id(key: Mapping[str, Any]) -> dict:
-    """This checkout's ``code`` for a record key (its harness, its lineup's extras)."""
-    return _code_id(key["harness"], code_extras([*key.get("lineup", []), key.get("fill")]))
+    """This checkout's ``code`` for a record key (its harness)."""
+    return _code_id(key["harness"])
 
 
 def eval_key(lineup: Sequence[Any], suite: Suite, *, harness: str, fill: Any = None) -> dict:
     return {"schema": SCHEMA, "harness": harness, "determinism": suite.determinism,
-            "code": _code_id(harness, code_extras([*lineup, fill])),
+            "code": _code_id(harness),
             "suite": suite.key(len(lineup), fill=fill is not None),
             "lineup": [a.key_dict() for a in lineup], "fill": fill.key_dict() if fill is not None else None}
 
@@ -344,11 +290,6 @@ def summarize(rows: Sequence[Mapping[str, Any]], labels: Sequence[str]) -> dict:
         trading = [r for r in mine if r.get("trades")]  # written only by trading lineups, and only when non-zero
         if trading:
             info["trades"] = trade_totals(trading, slot, n)
-        canopy = [r["canopy"][slot] for r in mine if r.get("canopy") and slot < len(r["canopy"]) and r["canopy"][slot]]
-        if canopy:
-            from catanrl.canopy.agent import summary_totals
-
-            info["canopy"] = summary_totals(canopy)
         slots.append(info)
     return {"games": len(rows), "score_rate": slots[0]["score_rate"], "wilson": slots[0]["wilson"],
             "truncated": sum(1 for r in rows if r.get("truncated")),
@@ -401,112 +342,6 @@ def _execution(device: str, infer_rows: int) -> dict:
     # Strict CPU evaluation runs one row at a time, so infer_rows does not matter there.
     return {"device_class": "cpu", "cpu_capability": torch.backends.cpu.get_cpu_capability(),
             "torch": torch.__version__, "numpy": np.__version__}
-
-
-def _canopy_execution(agents: Sequence[Any]) -> dict:
-    """``{"canopy": ...}`` when a CANOPY agent of the lineup plays a GPU build, else nothing (a
-    CPU build's records keep the execution they always had).
-
-    A CUDA bridge loads the driver's libcuda and the toolkit's NVRTC at run time and compiles its
-    kernels there for the GPU it finds (headers from ``$CUDA_PATH``, else /usr/local/cuda or
-    /opt/cuda, as cubecl looks), so besides the binary (in the key) its bits can move with the
-    GPU, the driver and NVRTC: those are recorded per segment like ``device_class`` (finer
-    inputs, such as NVRTC's patch version, in the segment's ``canopy_detail``: :func:`_canopy_detail`)."""
-    backends = _gpu_canopy_backends(agents)
-    if not backends:
-        return {}
-    return {"canopy": {"backend": backends if len(backends) > 1 else backends[0], **_cuda_runtime()}}
-
-
-def _gpu_canopy_backends(agents: Sequence[Any]) -> list[str]:
-    """The non-CPU backends of the Canopy builds the lineup's CANOPY agents play, sorted."""
-    return sorted({str(a.release.manifest.get("backend")) for a in agents
-                   if a is not None and getattr(a, "release", None) is not None} - {"cpu-ndarray"})
-
-
-def _canopy_detail(agents: Sequence[Any]) -> dict:
-    """``canopy_detail`` of a segment when a CANOPY agent of the lineup plays a GPU build, else
-    ``{}``: what else can move its compiled kernels, too fine for ``execution`` (which segments
-    written before this field existed compare by, so they resume as they were).
-
-    * ``nvrtc_library``: the NVRTC file the bridge loads, resolved (``libnvrtc.so``, cudarc's
-      first name, through the same dlopen search the bridge does), so its full version, not
-      just ``nvrtc``'s major.minor: a 13.2.x update can compile other kernels.
-    * ``cubecl_env``: every ``CUBECL_*`` variable (cubecl-runtime reads CUBECL_DEBUG_LOG,
-      CUBECL_DEBUG_OPTION and CUBECL_AUTOTUNE_LEVEL; the bridges inherit this environment).
-    * ``cubecl_toml``: the first ``cubecl.toml`` / ``CubeCL.toml`` from the working directory up
-      (the bridges inherit it; cubecl reads the first one it finds), as [path, sha256], or None.
-    """
-    if not _gpu_canopy_backends(agents):
-        return {}
-    toml = None
-    for folder in (Path.cwd(), *Path.cwd().parents):
-        found = next((folder / n for n in ("cubecl.toml", "CubeCL.toml") if (folder / n).is_file()), None)
-        if found is not None:
-            toml = [str(found), canon.sha256_file(found)]
-            break
-    return {"nvrtc_library": _nvrtc_library(), "cubecl_env": {k: v for k, v in sorted(os.environ.items())
-                                                               if k.startswith("CUBECL_")}, "cubecl_toml": toml}
-
-
-def _nvrtc_library() -> str | None:
-    """The file ``dlopen("libnvrtc.so")`` loads here (cudarc's first name, so the bridge's),
-    resolved through its symlinks: e.g. /opt/cuda/targets/x86_64-linux/lib/libnvrtc.so.13.2.78."""
-    import ctypes
-
-    try:
-        nvrtc = ctypes.CDLL("libnvrtc.so")
-
-        class _LinkMap(ctypes.Structure):
-            _fields_ = [("l_addr", ctypes.c_void_p), ("l_name", ctypes.c_char_p)]
-
-        link = ctypes.POINTER(_LinkMap)()
-        if ctypes.CDLL(None).dlinfo(ctypes.c_void_p(nvrtc._handle), 2, ctypes.byref(link)) == 0:  # RTLD_DI_LINKMAP
-            return os.path.realpath(link.contents.l_name.decode())
-    except (OSError, AttributeError, ValueError):
-        pass
-    return None
-
-
-def _segment_differs(segment: Mapping[str, Any], execution: dict, detail: dict) -> bool:
-    """``segment`` ran under another execution than ``execution`` (+ ``detail``, the
-    ``canopy_detail``): compared by ``canopy_detail`` too when the segment recorded one."""
-    return segment["execution"] != execution or ("canopy_detail" in segment and segment["canopy_detail"] != detail)
-
-
-def _cuda_runtime() -> dict:
-    """The GPU the bridge runs on (CUDA ordinal 0: the first of ``$CUDA_VISIBLE_DEVICES``), the
-    NVIDIA driver, NVRTC and the toolkit whose headers NVRTC compiles with. From nvidia-smi and
-    NVRTC, so the harness process opens no CUDA context of its own for it."""
-    import ctypes
-    import subprocess
-
-    info: dict[str, Any] = {"gpu": None, "capability": None, "driver": None}
-    visible = os.environ.get("CUDA_VISIBLE_DEVICES", "0").split(",")[0].strip() or "0"
-    smi = subprocess.run(["nvidia-smi", "-i", visible, "--query-gpu=name,compute_cap,driver_version",
-                          "--format=csv,noheader"], capture_output=True, text=True, check=False)
-    if smi.returncode == 0 and smi.stdout.strip():
-        fields = [f.strip() for f in smi.stdout.strip().splitlines()[0].split(",")]
-        info.update(zip(("gpu", "capability", "driver"), fields))
-    try:
-        nvrtc = ctypes.CDLL("libnvrtc.so")  # cudarc's first candidate name
-        major, minor = ctypes.c_int(), ctypes.c_int()
-        nvrtc.nvrtcVersion(ctypes.byref(major), ctypes.byref(minor))
-        info["nvrtc"] = f"{major.value}.{minor.value}"
-    except (OSError, AttributeError):
-        info["nvrtc"] = None
-    cuda_path = os.environ.get("CUDA_PATH") or next(
-        (p for p in ("/usr/local/cuda", "/opt/cuda") if os.path.exists(p)), None)
-    info["cuda_path"] = cuda_path
-    info["toolkit"] = None  # CUDA_VERSION of the headers NVRTC compiles against
-    try:
-        for line in Path(cuda_path, "include", "cuda.h").read_text(errors="replace").splitlines():
-            if line.startswith("#define CUDA_VERSION "):
-                info["toolkit"] = int(line.split()[2])
-                break
-    except (TypeError, OSError, ValueError):
-        pass
-    return info
 
 
 def _strict(suite: Suite):
@@ -567,7 +402,7 @@ def evaluate(lineup: Sequence[Any], suite: str | Mapping | Suite, *, fill: Any =
         os.close(lock)
 
 
-def _segment(path: Path, eval_id: str, segment: int, execution: dict, detail: dict | None = None) -> dict:
+def _segment(path: Path, eval_id: str, segment: int, execution: dict) -> dict:
     """Record this start: provenance (with patches and keep refs) in its own file, a small row."""
     from catanrl import provenance
 
@@ -581,8 +416,6 @@ def _segment(path: Path, eval_id: str, segment: int, execution: dict, detail: di
     canon.write_once_json(folder / f"{name}.json", prov)
     row = {"segment": segment, "execution": execution, "time": time.time(), "dirty": provenance.any_dirty(prov),
            "git": prov["git"]["repos"]["catanrl-v2"]["head"], "provenance": f"provenance/{name}.json"}
-    if detail:
-        row["canopy_detail"] = detail
     canon.append_jsonl(path.with_suffix(".segments.jsonl"), row)
     return row
 
@@ -590,10 +423,9 @@ def _segment(path: Path, eval_id: str, segment: int, execution: dict, detail: di
 def _play(agents, fill_agent, suite, key, eval_id, path, *, harness="native", allow_mixed, restart_partial, device,
           num_envs, threads, infer_rows) -> EvalRecord:
     games_path, segments_path = path.with_suffix(".games.jsonl"), path.with_suffix(".segments.jsonl")
-    execution = {**_execution(device, infer_rows), **_canopy_execution([*agents, fill_agent])}
-    detail = _canopy_detail([*agents, fill_agent])
+    execution = _execution(device, infer_rows)
     segments = canon.read_jsonl(segments_path)
-    if any(_segment_differs(s, execution, detail) for s in segments):
+    if any(s["execution"] != execution for s in segments):
         if restart_partial:  # nothing cites a partial record: set its games aside and start over
             stamp = int(time.time())
             for p in (games_path, segments_path):
@@ -601,11 +433,10 @@ def _play(agents, fill_agent, suite, key, eval_id, path, *, harness="native", al
                     p.rename(p.with_name(f"{p.name}.discarded-{stamp}"))
             segments = []
         elif not allow_mixed:
-            raise ExecutionMismatch(f"{eval_id} was started under {segments[0]['execution']} "
-                                    f"{segments[0].get('canopy_detail') or ''}, now {execution} {detail or ''}; "
+            raise ExecutionMismatch(f"{eval_id} was started under {segments[0]['execution']}, now {execution}; "
                                     "pass allow_mixed to finish it here (the record is marked mixed)")
     segment = len(segments)
-    _segment(path, eval_id, segment, execution, detail)
+    _segment(path, eval_id, segment, execution)
     schedule = suite.schedule(len(agents), fill=fill_agent is not None)
     done = _latest_rows(games_path)
     missing = [g for g in schedule if g.game_id not in done]
@@ -635,8 +466,7 @@ def _play(agents, fill_agent, suite, key, eval_id, path, *, harness="native", al
         "critics": [str(a.critic) if getattr(a, "critic", None) else None for a in agents],
         "fair": [a.fair for a in agents], "labels": labels,
         "allow_drift": any(bool(getattr(a.params, "allow_drift", False)) for a in agents),
-        "valid": summary["forfeits"] == 0, "mixed": len({canon.digest(s["execution"]) for s in segments}) > 1 or len(
-            {canon.digest(s["canopy_detail"]) for s in segments if "canopy_detail" in s}) > 1,
+        "valid": summary["forfeits"] == 0, "mixed": len({canon.digest(s["execution"]) for s in segments}) > 1,
         "games_sha256": canon.digest([_strip(r) for r in ordered], 64),
         "segments": segments, "created": time.time(),
     }
@@ -656,11 +486,7 @@ def paired(a: EvalRecord, b: EvalRecord, *, slot_a: int = 0, slot_b: int = 0) ->
     for part in ("determinism", "harness"):
         if a.key[part] != b.key[part]:
             raise ValueError(f"paired records differ in {part}")
-    # An extra component (catanrl.provenance.EXTRAS) runs only in the lineups holding its agent:
-    # compared when both records hold it, ignored when only the slot that differs does.
-    code_a, code_b = a.key["code"], b.key["code"]
-    if any(code_a[k] != code_b[k] for k in set(code_a) & set(code_b)) or not (
-            (set(code_a) ^ set(code_b)) <= set(_extra_names())):
+    if a.key["code"] != b.key["code"]:
         raise ValueError("paired records differ in code")
     others_a = [d for i, d in enumerate(a.key["lineup"]) if i != slot_a] + [a.key["fill"]]
     others_b = [d for i, d in enumerate(b.key["lineup"]) if i != slot_b] + [b.key["fill"]]
@@ -718,12 +544,6 @@ def verify(record: EvalRecord | str | Path, *, games: int | None = 16, device: s
     differing = [g.game_id for g in chosen
                  if canon.canonical_json(_strip(found[g.game_id])) != canon.canonical_json(_strip(stored[g.game_id]))]
     return {"identical": len(chosen) - len(differing), "of": len(chosen), "differing": differing}
-
-
-def _extra_names() -> tuple[str, ...]:
-    from catanrl.provenance import EXTRAS
-
-    return tuple(EXTRAS)
 
 
 def _strip(row: Mapping[str, Any]) -> dict:

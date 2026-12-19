@@ -104,33 +104,6 @@
    },
    "sources": "59ac3fdfd65be3b0"
   },
-  "canopy-bench-2p-gpu.yaml": {
-   "full": {
-    "main": "9bbe81fa059b7a79"
-   },
-   "smoke": {
-    "main": "04aa05d5536d11a9"
-   },
-   "sources": "754fa35f3447cf75"
-  },
-  "canopy-bench-2p.yaml": {
-   "full": {
-    "main": "43b0309df0b2aed6"
-   },
-   "smoke": {
-    "main": "445137c653bcd64a"
-   },
-   "sources": "d3b7d189d0480e5d"
-  },
-  "canopy-search-2p-gpu.yaml": {
-   "full": {
-    "main": "c0e10107b51d59e9"
-   },
-   "smoke": {
-    "main": "9b009eda76dc997c"
-   },
-   "sources": "6d7d85cbd266311a"
-  },
   "critic-refit-2p.yaml": {
    "full": {
     "head": "dbd9be2a37ff031a",

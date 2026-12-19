@@ -865,44 +865,6 @@ Examples: `POLICY:arch-lineage/graph-s-s42.g1@ref`,
   Catanatron mirror returns one action and the server bridge cannot negotiate,
   so both harnesses refuse it. A game with a trade writes `trades` (offers,
   accepts, confirms, cancels per seat) on its row; other rows are unchanged.
-* **CANOPY** (`catanrl.canopy`) is the released Canopy (cullback/canopy,
-  `catan-nexus-v3` iteration 315) through its Rust bridge:
-  `CANOPY:sims=1600` (`0` plays its raw policy), Canopy's `c_puct` 2.5,
-  `c_visit` 50, `c_scale` 1, Dirichlet off, `reuse` (re-root the game's
-  search when the moves since the seat's last decision replay exactly: its
-  own move and moves it knows were forced whatever the opponent's hidden
-  cards); `procs` and `timeout` are execution-only (`$CATANRL_CANOPY_PROCS`
-  overrides `procs`, e.g. for a verify). The bridge build lives in
-  `$CATANRL_CANOPY_DIR` (default `<runs>/_canopy`) and is verified against
-  the pinned commit, patch, binary and checkpoint hashes, which its
-  `key_dict()` carries; `third_party/canopy/build_bridge.sh` rebuilds it
-  from the committed patches to the same binary (paths remapped, the pinned
-  rustc). `build_bridge.sh --backend cuda` builds the same source on burn's
-  CUDA backend, which batches the network on the GPU: another binary with
-  `backend: cuda` in the key, picked by pointing `$CATANRL_CANOPY_DIR` at
-  its directory (or a plan's `runtime.canopy_dir`, which the runner sets as
-  that variable for its evals; relative to the runs root), so CPU-build
-  records keep their keys and the two never mix. It is not bit-reproducible (cubecl's kernel macro expands in hash
-  order; three builds played identically), so the installed build is kept:
-  the script installs only a build matching the committed manifest and never
-  overwrites a release directory holding another binary, and
-  `third_party/canopy/fingerprint.py` checks any build against what the
-  installed one answers on 64 fixed positions (raw, and 16 at 1600 sims).
-  Its outputs do not depend on the batch (a position alone or among 7 to
-  300 others, raw or at 1600 simulations, bit for bit) and repeat across
-  runs, so rows depend on neither `num_envs` nor `procs`; the kernels are
-  compiled at run time by NVRTC for the GPU found, so a GPU record's
-  segment execution adds `canopy` (GPU, driver, NVRTC, toolkit headers;
-  the segment's `canopy_detail` adds the NVRTC file's full version and any
-  CUBECL_* variable or cubecl.toml), and a replay on another of those may
-  differ in the last bits. Each
-  decision is serialized from the seat's view
-  (the opponent's hand dealt from its tracker, its development cards as a
-  count) and Canopy's choice is played as the engine's action with that
-  Canopy id; a choice the engine does not offer is a counted, logged
-  fallback, written with the seat's other counts in the row's `canopy`
-  entry. Native harness, base-2p rules (2 players, base supply, no friendly
-  robber) and BASE-shaped boards only. `fair`: always.
 
 `resolve_agent(spec)` does four things:
 
@@ -919,7 +881,6 @@ Examples: `POLICY:arch-lineage/graph-s-s42.g1@ref`,
    | TRADE | its policy by POLICY's rule, and not `oracle` (the critic reads private rows of worlds dealt from its tracker) |
    | built-in bots | never |
    | LLM | always: it reads only its seat's view (in 2p the opponent's hand, which is public there) |
-   | CANOPY | always: its snapshot holds the seat's view (opponent cards as counts) |
 
 4. Writes a canonical spec that is a fixed point of resolution:
    `MCTS:ckpt=arch-lineage/graph-s-s42.g1@e600#41f2a9c07d11:sims=256:dets=4:oracle=false:root=puct:c_puct=0.75:…`.
@@ -1040,9 +1001,7 @@ n, p, `eval_id`, canonical specs, `run@eN#sha`, flags), which Typst reads with
   and `agents/llm` (the prompts and the answer parser), so a native record
   does not move when they change;
 * for training, also `catanrl/train` and PufferLib's `pufferl.py`,
-  `pytorch.py` and `_C`;
-* for a record with a `CANOPY` agent in its lineup, also `catanrl/canopy`
-  (the `canopy` component, `EXTRAS`); no other record's code id holds it.
+  `pytorch.py` and `_C`.
 
 Python is hashed by AST, so comments and formatting change nothing. No key
 holds a git SHA, so unrelated commits keep every cache valid.

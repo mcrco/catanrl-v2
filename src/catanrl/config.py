@@ -104,13 +104,14 @@ MIGRATIONS: list[tuple[int, str, Any, str | None]] = [
     (5, "train.target_rescale", True, "alphazero"),
     (5, "train.target_prior_temperature", 1.0, "alphazero"),
     (6, "train.freeze", [], "ppo"),
-    # runtime is not hashed: this keeps a stored config's runtime whole (null = no Canopy build pinned).
-    (7, "runtime.canopy_dir", None, None),
     (8, "train.pending", 1, "alphazero"),
     (8, "train.fast_pending", 1, "alphazero"),
     (8, "train.record_fast", True, "alphazero"),
     (8, "train.kernels", "torch", "alphazero"),
 ]
+#: Keys that no longer exist: dropped from a stored config (schema 7's ``runtime.canopy_dir``, the
+#: Canopy build of the CANOPY agent; unhashed, like all of ``runtime``).
+REMOVED = ("runtime.canopy_dir",)
 NAME_RE = re.compile(r"^[a-z0-9][a-z0-9._+-]*$")
 KINDS = ("train", "eval")
 ALGOS = ("ppo", "imitation", "alphazero", "distill")
@@ -1140,8 +1141,16 @@ def _algo_layer(merged: Mapping[str, Any]) -> dict:
 
 
 def migrate(cfg: dict, *, from_schema: int) -> dict:
-    """A stored config of ``from_schema`` with every later key at its legacy value."""
+    """A stored config of ``from_schema`` with every later key at its legacy value, and without
+    the keys that are gone (:data:`REMOVED`)."""
     cfg = copy.deepcopy(cfg)
+    for path in REMOVED:
+        *parents, leaf = path.split(".")
+        section = cfg
+        for part in parents:
+            section = section.get(part) if isinstance(section, Mapping) else None
+        if isinstance(section, dict):
+            section.pop(leaf, None)
     algo = (cfg.get("train") or {}).get("algo")
     model_class = (cfg.get("model") or {}).get("class")
     for schema, path, legacy, scope in MIGRATIONS:
